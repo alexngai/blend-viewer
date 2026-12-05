@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use blend_dna::{BlendFile, BlockId, StructView};
 
 use crate::ir::{MaterialData, PackedImageData, UnsupportedShaderNode};
+use crate::shader_graph::{transpile_surface_graph, SocketLinkMap};
 
 /// Tracks deduplicated materials and packed images while extracting a scene.
 pub struct MaterialContext {
@@ -66,6 +67,7 @@ impl MaterialContext {
             emissive_texture: None,
             normal_texture: None,
             alpha_texture: None,
+            shader_graph: None,
         };
 
         if !use_nodes {
@@ -94,11 +96,15 @@ impl MaterialContext {
         }
 
         let mut incoming_by_socket: HashMap<BlockId, BlockId> = HashMap::new();
+        let mut incoming_full: SocketLinkMap = HashMap::new();
         for (_lbid, lview) in ntree.iter_listbase("links") {
             if let (Some(from_node), Some(to_sock)) =
                 (lview.deref_block("fromnode"), lview.deref_block("tosock"))
             {
                 incoming_by_socket.insert(to_sock, from_node);
+                if let Some(from_sock) = lview.deref_block("fromsock") {
+                    incoming_full.insert(to_sock, (from_node, from_sock));
+                }
             }
         }
 
@@ -123,7 +129,6 @@ impl MaterialContext {
             "ShaderNodeBsdfPrincipled" => {
                 self.extract_principled_bsdf(
                     blend,
-                    &name,
                     &surf_node,
                     &nodes_by_bid,
                     &incoming_by_socket,
@@ -140,7 +145,7 @@ impl MaterialContext {
                     find_input_socket_link(&surf_node, "Color", &incoming_by_socket)
                 {
                     mat.base_color_texture =
-                        self.resolve_texture_from_node(blend, &name, src_bid, &nodes_by_bid);
+                        self.try_resolve_direct_image(blend, src_bid, &nodes_by_bid);
                 }
             }
             "ShaderNodeEmission" => {
@@ -155,8 +160,24 @@ impl MaterialContext {
                     material_name: name.clone(),
                     node_idname: other.to_string(),
                 });
+                return mat;
             }
         }
+
+        // Run the bNodeTree -> GLSL subset transpiler for any non-trivial upstream graph
+        let mut unsupported_out = Vec::new();
+        let graph = transpile_surface_graph(
+            blend,
+            &name,
+            &surf_idname,
+            &surf_node,
+            &nodes_by_bid,
+            &incoming_full,
+            &mut |img_bid| self.resolve_image(blend, img_bid),
+            &mut unsupported_out,
+        );
+        self.unsupported_shader_nodes.extend(unsupported_out);
+        mat.shader_graph = graph;
 
         mat
     }
@@ -164,7 +185,6 @@ impl MaterialContext {
     fn extract_principled_bsdf(
         &mut self,
         blend: &BlendFile<'_>,
-        mat_name: &str,
         node: &StructView<'_>,
         nodes_by_bid: &HashMap<BlockId, StructView<'_>>,
         incoming_by_socket: &HashMap<BlockId, BlockId>,
@@ -197,67 +217,46 @@ impl MaterialContext {
             }
         }
 
-        // Follow texture links on supported sockets
+        // Fast-path direct TexImage links (non-trivial graphs are handled by transpile_surface_graph)
         if let Some(src) = find_input_socket_link(node, "Base Color", incoming_by_socket) {
-            mat.base_color_texture =
-                self.resolve_texture_from_node(blend, mat_name, src, nodes_by_bid);
+            mat.base_color_texture = self.try_resolve_direct_image(blend, src, nodes_by_bid);
         }
         if let Some(src) = find_input_socket_link(node, "Metallic", incoming_by_socket) {
-            mat.metallic_texture =
-                self.resolve_texture_from_node(blend, mat_name, src, nodes_by_bid);
+            mat.metallic_texture = self.try_resolve_direct_image(blend, src, nodes_by_bid);
         }
         if let Some(src) = find_input_socket_link(node, "Roughness", incoming_by_socket) {
-            mat.roughness_texture =
-                self.resolve_texture_from_node(blend, mat_name, src, nodes_by_bid);
+            mat.roughness_texture = self.try_resolve_direct_image(blend, src, nodes_by_bid);
         }
         if let Some(src) = find_input_socket_link(node, "Emission Color", incoming_by_socket)
             .or_else(|| find_input_socket_link(node, "Emission", incoming_by_socket))
         {
-            mat.emissive_texture =
-                self.resolve_texture_from_node(blend, mat_name, src, nodes_by_bid);
+            mat.emissive_texture = self.try_resolve_direct_image(blend, src, nodes_by_bid);
         }
         if let Some(src) = find_input_socket_link(node, "Alpha", incoming_by_socket) {
-            mat.alpha_texture =
-                self.resolve_texture_from_node(blend, mat_name, src, nodes_by_bid);
+            mat.alpha_texture = self.try_resolve_direct_image(blend, src, nodes_by_bid);
         }
         if let Some(src) = find_input_socket_link(node, "Normal", incoming_by_socket) {
             if let Some(nview) = nodes_by_bid.get(&src) {
-                let idname = nview.get_str("idname").unwrap_or_default();
-                if idname == "ShaderNodeNormalMap" {
+                if nview.get_str("idname").as_deref() == Some("ShaderNodeNormalMap") {
                     if let Some(img_node) =
                         find_input_socket_link(nview, "Color", incoming_by_socket)
                     {
-                        mat.normal_texture = self.resolve_texture_from_node(
-                            blend,
-                            mat_name,
-                            img_node,
-                            nodes_by_bid,
-                        );
+                        mat.normal_texture =
+                            self.try_resolve_direct_image(blend, img_node, nodes_by_bid);
                     }
-                } else {
-                    self.unsupported_shader_nodes.push(UnsupportedShaderNode {
-                        material_name: mat_name.to_string(),
-                        node_idname: idname,
-                    });
                 }
             }
         }
     }
 
-    fn resolve_texture_from_node(
+    fn try_resolve_direct_image(
         &mut self,
         blend: &BlendFile<'_>,
-        mat_name: &str,
         node_bid: BlockId,
         nodes_by_bid: &HashMap<BlockId, StructView<'_>>,
     ) -> Option<usize> {
         let nview = nodes_by_bid.get(&node_bid)?;
-        let idname = nview.get_str("idname").unwrap_or_default();
-        if idname != "ShaderNodeTexImage" {
-            self.unsupported_shader_nodes.push(UnsupportedShaderNode {
-                material_name: mat_name.to_string(),
-                node_idname: idname,
-            });
+        if nview.get_str("idname").as_deref() != Some("ShaderNodeTexImage") {
             return None;
         }
         let img_bid = nview.deref_block("id")?;

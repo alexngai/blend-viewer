@@ -1,6 +1,8 @@
 export { NoopBakeProvider } from "./bake-provider.js";
 export type { BakeProvider, BakeRequest, BakeResult } from "./bake-provider.js";
 export { BlendViewerElement, registerBlendViewer } from "./element.js";
+export { evaluateFCurve, SceneAnimator } from "./renderer/animation.js";
+export type { EvaluatedFrame } from "./renderer/animation.js";
 export { parseGlb } from "./renderer/glb-loader.js";
 export type { GlbPrimitive, ParsedGlbScene } from "./renderer/glb-loader.js";
 export { WebGL2Renderer } from "./renderer/webgl2-renderer.js";

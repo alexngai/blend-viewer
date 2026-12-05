@@ -58,6 +58,7 @@ pub struct SceneDiagnostics {
     pub unsupported_object_types: Vec<UnsupportedObjectType>,
     pub unsupported_shader_nodes: Vec<UnsupportedShaderNode>,
     pub missing_external_files: Vec<String>,
+    pub unsupported_animation: Vec<UnsupportedAnimation>,
     pub truncated_by_budget: bool,
 }
 
@@ -77,6 +78,7 @@ pub enum ObjectKind {
     Mesh,
     Curve,
     Font,
+    Armature,
     Camera,
     Light,
     Empty,
@@ -138,6 +140,11 @@ pub enum ModifierSpec {
         angle_limit_rad: Option<f32>,
         profile: f32,
     },
+    Armature {
+        /// Name of the target armature object.
+        object_name: Option<String>,
+        use_vertex_groups: bool,
+    },
     Unsupported {
         modifier_type: String,
     },
@@ -150,6 +157,137 @@ pub struct ObjectModifier {
     pub modifier_type: String,
     pub stack_index: usize,
     pub spec: ModifierSpec,
+}
+
+/// Blender object-local transform channels (`Object.loc/rot/quat/size` + deltas + `parentinv`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransformChannels {
+    pub location: [f32; 3],
+    pub rotation_euler: [f32; 3],
+    /// `(w, x, y, z)`
+    pub rotation_quaternion: [f32; 4],
+    /// `(angle, x, y, z)`
+    pub rotation_axis_angle: [f32; 4],
+    /// Blender `rotmode`: `0` = quaternion, `1..=6` = Euler XYZ..ZYX, `-1` = axis-angle.
+    pub rotation_mode: i16,
+    pub scale: [f32; 3],
+    pub delta_location: [f32; 3],
+    pub delta_rotation_euler: [f32; 3],
+    pub delta_scale: [f32; 3],
+}
+
+impl Default for TransformChannels {
+    fn default() -> Self {
+        Self {
+            location: [0.0; 3],
+            rotation_euler: [0.0; 3],
+            rotation_quaternion: [1.0, 0.0, 0.0, 0.0],
+            rotation_axis_angle: [0.0, 0.0, 1.0, 0.0],
+            rotation_mode: 1,
+            scale: [1.0; 3],
+            delta_location: [0.0; 3],
+            delta_rotation_euler: [0.0; 3],
+            delta_scale: [1.0; 3],
+        }
+    }
+}
+
+/// Pose-channel (`bPoseChannel`) rest values for one bone of an armature object.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoseChannelData {
+    pub name: String,
+    /// Index into the owning [`ArmatureData::bones`].
+    pub bone_index: Option<usize>,
+    pub channels: TransformChannels,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoneData {
+    pub name: String,
+    /// Parent bone index (always smaller than this bone's index).
+    pub parent: Option<usize>,
+    /// Rest matrix in armature space (column-major, Blender Z-up).
+    pub arm_mat: [f32; 16],
+    pub length: f32,
+    pub deform: bool,
+}
+
+/// Extracted `bArmature` datablock with bones flattened parent-before-child.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArmatureData {
+    pub name: String,
+    pub bones: Vec<BoneData>,
+}
+
+/// One keyframe (`BezTriple`) of an F-Curve.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Keyframe {
+    pub co: [f32; 2],
+    pub handle_left: [f32; 2],
+    pub handle_right: [f32; 2],
+    /// `0` = constant, `1` = linear, `2` = bezier, `3+` = easing presets (approximated).
+    pub interpolation: u8,
+}
+
+/// Typed animation channel target resolved from an F-Curve `rna_path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ChannelTarget {
+    Object,
+    PoseBone { bone_name: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChannelProperty {
+    Location,
+    RotationEuler,
+    RotationQuaternion,
+    RotationAxisAngle,
+    Scale,
+    DeltaLocation,
+    DeltaRotationEuler,
+    DeltaScale,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FCurveData {
+    pub target: ChannelTarget,
+    pub property: ChannelProperty,
+    pub array_index: usize,
+    /// `0` = constant extrapolation, `1` = linear extrapolation.
+    pub extend: u8,
+    pub keys: Vec<Keyframe>,
+}
+
+/// Extracted `bAction` (legacy flat F-Curves or Blender 4.4+ layered channelbag for one slot).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionData {
+    pub name: String,
+    pub fcurves: Vec<FCurveData>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Timeline {
+    pub fps: f32,
+    pub frame_start: i32,
+    pub frame_end: i32,
+    pub frame_current: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnsupportedAnimation {
+    pub owner_name: String,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -172,6 +310,20 @@ pub struct SceneObject {
     pub modifiers: Vec<ObjectModifier>,
     pub instance_collection: Option<String>,
     pub instance_collection_index: Option<usize>,
+    /// Parent scene-object index (top-level scene objects only).
+    pub parent_index: Option<usize>,
+    /// Blender `partype` (`0` = object, `7` = bone).
+    pub parent_type: i16,
+    pub parent_bone: Option<String>,
+    /// `Object.parentinv` (column-major, Blender Z-up).
+    pub parent_inverse: [f32; 16],
+    pub transform: TransformChannels,
+    /// Active action driving this object (index into `SceneIR.actions`).
+    pub action_index: Option<usize>,
+    /// Armature datablock (for `OB_ARMATURE` objects).
+    pub armature_index: Option<usize>,
+    /// Pose-channel rest values (for `OB_ARMATURE` objects).
+    pub pose: Vec<PoseChannelData>,
 }
 
 /// Extracted collection targeted by one or more `OB_EMPTY` collection instances.
@@ -201,6 +353,11 @@ pub struct MeshData {
     pub materials: Vec<Option<usize>>,
     /// Which Blender mesh storage era produced this mesh (1 = legacy, 2 = CustomData, 3 = AttributeStorage).
     pub mesh_era: u8,
+    /// Vertex group names (`Mesh.vertex_group_names` or legacy `Object.defbase`).
+    pub vertex_group_names: Vec<String>,
+    /// Sparse per-vertex `(group_index, weight)` lists (`MDeformVert`); empty when unweighted.
+    #[serde(skip_serializing)]
+    pub deform_weights: Vec<Vec<(u32, f32)>>,
 }
 
 impl MeshData {
@@ -309,6 +466,21 @@ pub struct MaterialData {
     pub emissive_texture: Option<usize>,
     pub normal_texture: Option<usize>,
     pub alpha_texture: Option<usize>,
+    /// Transpiled GLSL subset of the material's `bNodeTree` (when any BSDF input is linked).
+    pub shader_graph: Option<ShaderGraphData>,
+}
+
+/// GLSL ES 3.0 code transpiled from a material node tree. The `glsl` source defines helper
+/// functions plus `void bvGraph(inout BVSurface s)`, which the viewer splices into its PBR
+/// fragment template.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShaderGraphData {
+    pub glsl: String,
+    /// Packed image indices bound to samplers `uGTex0..N` in order.
+    pub textures: Vec<usize>,
+    /// Number of transpiled nodes.
+    pub node_count: usize,
 }
 
 impl Default for MaterialData {
@@ -327,6 +499,7 @@ impl Default for MaterialData {
             emissive_texture: None,
             normal_texture: None,
             alpha_texture: None,
+            shader_graph: None,
         }
     }
 }
@@ -409,6 +582,9 @@ pub struct SceneIR {
     pub packed_images: Vec<PackedImageData>,
     pub cameras: Vec<CameraData>,
     pub lights: Vec<LightData>,
+    pub armatures: Vec<ArmatureData>,
+    pub actions: Vec<ActionData>,
+    pub timeline: Option<Timeline>,
     #[serde(skip_serializing)]
     pub thumbnail: Option<ThumbnailData>,
     pub diagnostics: SceneDiagnostics,

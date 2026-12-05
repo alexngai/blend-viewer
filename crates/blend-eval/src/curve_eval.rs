@@ -103,6 +103,8 @@ pub fn evaluate_curve(curve: &CurveData) -> MeshData {
         face_material_indices,
         materials: curve.materials.clone(),
         mesh_era: 2,
+        vertex_group_names: Vec::new(),
+        deform_weights: Vec::new(),
     }
 }
 
@@ -657,6 +659,8 @@ pub fn evaluate_font(font: &FontData) -> MeshData {
         face_material_indices,
         materials: font.materials.clone(),
         mesh_era: 2,
+        vertex_group_names: Vec::new(),
+        deform_weights: Vec::new(),
     }
 }
 

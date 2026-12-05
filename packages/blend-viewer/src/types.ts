@@ -31,6 +31,10 @@ export interface SceneDiagnostics {
     nodeIdname: string;
   }>;
   missingExternalFiles: string[];
+  unsupportedAnimation?: Array<{
+    ownerName: string;
+    detail: string;
+  }>;
   truncatedByBudget: boolean;
 }
 
@@ -46,14 +50,103 @@ export interface CollectionNode {
   children: CollectionNode[];
 }
 
+export interface TransformChannels {
+  location: [number, number, number];
+  rotationEuler: [number, number, number];
+  rotationQuaternion: [number, number, number, number];
+  rotationAxisAngle: [number, number, number, number];
+  rotationMode: number;
+  scale: [number, number, number];
+  deltaLocation: [number, number, number];
+  deltaRotationEuler: [number, number, number];
+  deltaScale: [number, number, number];
+}
+
+export interface PoseChannelData {
+  name: string;
+  boneIndex: number | null;
+  channels: TransformChannels;
+}
+
+export interface BoneData {
+  name: string;
+  parent: number | null;
+  armMat: number[];
+  length: number;
+  deform: boolean;
+}
+
+export interface ArmatureData {
+  name: string;
+  bones: BoneData[];
+}
+
+export interface Keyframe {
+  co: [number, number];
+  handleLeft: [number, number];
+  handleRight: [number, number];
+  interpolation: number;
+}
+
+export type ChannelTarget =
+  | { kind: "object" }
+  | { kind: "poseBone"; bone_name: string };
+
+export type ChannelProperty =
+  | "location"
+  | "rotationEuler"
+  | "rotationQuaternion"
+  | "rotationAxisAngle"
+  | "scale"
+  | "deltaLocation"
+  | "deltaRotationEuler"
+  | "deltaScale";
+
+export interface FCurveData {
+  target: ChannelTarget;
+  property: ChannelProperty;
+  arrayIndex: number;
+  extend: number;
+  keys: Keyframe[];
+}
+
+export interface ActionData {
+  name: string;
+  fcurves: FCurveData[];
+}
+
+export interface Timeline {
+  fps: number;
+  frameStart: number;
+  frameEnd: number;
+  frameCurrent: number;
+}
+
 export interface ManifestObject {
   index: number;
   name: string;
-  kind: "MESH" | "CURVE" | "FONT" | "CAMERA" | "LIGHT" | "EMPTY" | "UNSUPPORTED";
+  kind:
+    | "MESH"
+    | "CURVE"
+    | "FONT"
+    | "ARMATURE"
+    | "CAMERA"
+    | "LIGHT"
+    | "EMPTY"
+    | "UNSUPPORTED";
   blenderTypeName: string;
   visible: boolean;
   drawCallIndices: number[];
   instanceCollection: string | null;
+  parentIndex: number | null;
+  parentType: number;
+  parentBone: string | null;
+  parentInverse: number[];
+  restMatrixZup: number[];
+  transform: TransformChannels;
+  actionIndex: number | null;
+  armatureIndex: number | null;
+  pose: PoseChannelData[];
 }
 
 export interface PrimitiveBufferDesc {
@@ -61,6 +154,8 @@ export interface PrimitiveBufferDesc {
   posOffset: number;
   normOffset: number;
   uvOffset: number;
+  jointsOffset: number | null;
+  weightsOffset: number | null;
   idxOffset: number;
   wireIdxOffset: number;
   vertCount: number;
@@ -76,7 +171,14 @@ export interface DrawCallDesc {
   matrixWorld: number[];
   negativeScale: boolean;
   materialIndex: number | null;
+  skinArmatureObjectIndex: number | null;
   primitive: PrimitiveBufferDesc;
+}
+
+export interface ShaderGraphData {
+  glsl: string;
+  textures: number[];
+  nodeCount: number;
 }
 
 export interface MaterialData {
@@ -93,6 +195,7 @@ export interface MaterialData {
   emissiveTexture: number | null;
   normalTexture: number | null;
   alphaTexture: number | null;
+  shaderGraph?: ShaderGraphData | null;
 }
 
 export interface ManifestImage {
@@ -140,6 +243,9 @@ export interface ViewerManifest {
   packedImages: ManifestImage[];
   cameras: ManifestCamera[];
   lights: ManifestLight[];
+  armatures: ArmatureData[];
+  actions: ActionData[];
+  timeline: Timeline | null;
   thumbnail: ManifestThumbnail | null;
   diagnostics: SceneDiagnostics;
 }

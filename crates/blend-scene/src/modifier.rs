@@ -12,6 +12,7 @@ const MODIFIER_MODE_REALTIME: i64 = 1;
 // `eModifierType` enum values
 const MOD_TYPE_SUBSURF: i32 = 1;
 const MOD_TYPE_MIRROR: i32 = 5;
+const MOD_TYPE_ARMATURE: i32 = 8;
 const MOD_TYPE_ARRAY: i32 = 12;
 const MOD_TYPE_BEVEL: i32 = 24;
 const MOD_TYPE_SOLIDIFY: i32 = 33;
@@ -97,6 +98,10 @@ pub fn extract_object_modifiers(
                 .unwrap_or(ModifierSpec::Unsupported {
                     modifier_type: mod_type_str.clone(),
                 }),
+            MOD_TYPE_ARMATURE => extract_armature(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
             _ => ModifierSpec::Unsupported {
                 modifier_type: mod_type_str.clone(),
             },
@@ -110,6 +115,23 @@ pub fn extract_object_modifiers(
         });
     }
     out
+}
+
+// `ArmatureModifierData.deformflag`: `ARM_DEF_VGROUP = 1`
+const ARM_DEF_VGROUP: i64 = 1;
+
+fn extract_armature(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "ArmatureModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let object_name = view
+        .deref_struct("object")
+        .and_then(|o| o.id_name());
+    let deformflag = view.get_int_any("deformflag").unwrap_or(ARM_DEF_VGROUP);
+    Some(ModifierSpec::Armature {
+        object_name,
+        use_vertex_groups: (deformflag & ARM_DEF_VGROUP) != 0,
+    })
 }
 
 fn extract_mirror(

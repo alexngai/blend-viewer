@@ -5,8 +5,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use blend_scene::{
-    CameraProjection, CollectionNode, Fidelity, LightKind, MaterialData, MeshData, ObjectKind,
-    PackedImageData, SceneDiagnostics, SceneIR, SceneObject, UnsupportedModifier,
+    ActionData, ArmatureData, CameraProjection, CollectionNode, Fidelity, LightKind, MaterialData,
+    MeshData, ModifierSpec, ObjectKind, PackedImageData, PoseChannelData, SceneDiagnostics,
+    SceneIR, SceneObject, Timeline, TransformChannels, UnsupportedModifier,
 };
 use serde::Serialize;
 
@@ -47,6 +48,10 @@ pub struct PrimitiveBufferDesc {
     pub pos_offset: usize,
     pub norm_offset: usize,
     pub uv_offset: usize,
+    /// Optional 4x`f32` bone indices per vertex for GPU LBS skinning.
+    pub joints_offset: Option<usize>,
+    /// Optional 4x`f32` normalized bone weights per vertex for GPU LBS skinning.
+    pub weights_offset: Option<usize>,
     pub idx_offset: usize,
     pub wire_idx_offset: usize,
     pub vert_count: usize,
@@ -66,6 +71,8 @@ pub struct DrawCallDesc {
     /// True if `det(matrix_world) < 0` (mirrored object; flip front-face culling in WebGL).
     pub negative_scale: bool,
     pub material_index: Option<usize>,
+    /// Target armature scene-object index when skinned by an `Armature` modifier.
+    pub skin_armature_object_index: Option<usize>,
     pub primitive: PrimitiveBufferDesc,
 }
 
@@ -79,6 +86,17 @@ pub struct ManifestObject {
     pub visible: bool,
     pub draw_call_indices: Vec<usize>,
     pub instance_collection: Option<String>,
+    pub parent_index: Option<usize>,
+    pub parent_type: i16,
+    pub parent_bone: Option<String>,
+    /// `Object.parentinv` (column-major, Blender Z-up).
+    pub parent_inverse: [f32; 16],
+    /// Static `Object.matrix_world` (column-major, Blender Z-up) for rest/fallback evaluation.
+    pub rest_matrix_zup: [f32; 16],
+    pub transform: TransformChannels,
+    pub action_index: Option<usize>,
+    pub armature_index: Option<usize>,
+    pub pose: Vec<PoseChannelData>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -139,6 +157,9 @@ pub struct ViewerManifest {
     pub packed_images: Vec<ManifestImage>,
     pub cameras: Vec<ManifestCamera>,
     pub lights: Vec<ManifestLight>,
+    pub armatures: Vec<ArmatureData>,
+    pub actions: Vec<ActionData>,
+    pub timeline: Option<Timeline>,
     pub thumbnail: Option<ManifestThumbnail>,
     pub diagnostics: SceneDiagnostics,
 }
@@ -158,6 +179,7 @@ struct PackState<'a> {
     arena: Vec<u8>,
     total_triangles: usize,
     truncated: bool,
+    armature_obj_by_name: HashMap<String, (usize, usize)>,
     // Lazy caches for unmodified datablocks so shared meshes & collection instances are zero-copy
     cached_mesh_prims: HashMap<usize, Vec<PrimitiveBufferDesc>>,
     cached_curve_meshes: HashMap<usize, MeshData>,
@@ -173,6 +195,46 @@ struct PackState<'a> {
 }
 
 impl<'a> PackState<'a> {
+    fn resolve_skin_armature(&self, obj: &SceneObject) -> Option<(usize, usize)> {
+        for m in &obj.modifiers {
+            if let ModifierSpec::Armature {
+                object_name: Some(ref aname),
+                use_vertex_groups,
+            } = m.spec
+            {
+                if use_vertex_groups {
+                    if let Some(&pair) = self.armature_obj_by_name.get(aname) {
+                        return Some(pair);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn build_vgroup_to_bone_map(&self, mesh: &MeshData, arm_data_idx: usize) -> Option<Vec<Option<usize>>> {
+        if mesh.deform_weights.is_empty() || mesh.vertex_group_names.is_empty() {
+            return None;
+        }
+        let arm = self.scene.armatures.get(arm_data_idx)?;
+        let bone_by_name: HashMap<&str, usize> = arm
+            .bones
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.name.as_str(), i))
+            .collect();
+        let map: Vec<Option<usize>> = mesh
+            .vertex_group_names
+            .iter()
+            .map(|n| bone_by_name.get(n.as_str()).copied())
+            .collect();
+        if map.iter().any(|b| b.is_some()) {
+            Some(map)
+        } else {
+            None
+        }
+    }
+
     fn get_base_datablock_mesh(&mut self, obj: &SceneObject) -> Option<(MeshData, bool)> {
         if let Some(mi) = obj.mesh_index {
             return Some((self.scene.meshes.get(mi)?.clone(), false));
@@ -197,7 +259,7 @@ impl<'a> PackState<'a> {
     fn eval_object_primitives(
         &mut self,
         obj: &SceneObject,
-    ) -> Option<(Vec<PrimitiveBufferDesc>, Vec<Option<usize>>)> {
+    ) -> Option<(Vec<PrimitiveBufferDesc>, Vec<Option<usize>>, Option<usize>)> {
         if obj.modifiers.is_empty() {
             // Fast path: reuse cached unmodified GPU buffers (crucial for instancing!)
             if let Some(mi) = obj.mesh_index {
@@ -206,6 +268,7 @@ impl<'a> PackState<'a> {
                 if !self.cached_mesh_prims.contains_key(&mi) {
                     let prims = evaluate_mesh_to_arena(
                         mesh,
+                        None,
                         &mut self.arena,
                         &mut self.total_triangles,
                         self.options.max_triangles,
@@ -213,7 +276,7 @@ impl<'a> PackState<'a> {
                     );
                     self.cached_mesh_prims.insert(mi, prims);
                 }
-                return Some((self.cached_mesh_prims[&mi].clone(), mats));
+                return Some((self.cached_mesh_prims[&mi].clone(), mats, None));
             }
             if let Some(ci) = obj.curve_index {
                 let c = self.scene.curves.get(ci)?;
@@ -224,6 +287,7 @@ impl<'a> PackState<'a> {
                     }
                     let prims = evaluate_mesh_to_arena(
                         &self.cached_curve_meshes[&ci],
+                        None,
                         &mut self.arena,
                         &mut self.total_triangles,
                         self.options.max_triangles,
@@ -231,7 +295,7 @@ impl<'a> PackState<'a> {
                     );
                     self.cached_curve_prims.insert(ci, prims);
                 }
-                return Some((self.cached_curve_prims[&ci].clone(), mats));
+                return Some((self.cached_curve_prims[&ci].clone(), mats, None));
             }
             if let Some(fi) = obj.font_index {
                 let f = self.scene.fonts.get(fi)?;
@@ -242,6 +306,7 @@ impl<'a> PackState<'a> {
                     }
                     let prims = evaluate_mesh_to_arena(
                         &self.cached_font_meshes[&fi],
+                        None,
                         &mut self.arena,
                         &mut self.total_triangles,
                         self.options.max_triangles,
@@ -249,7 +314,7 @@ impl<'a> PackState<'a> {
                     );
                     self.cached_font_prims.insert(fi, prims);
                 }
-                return Some((self.cached_font_prims[&fi].clone(), mats));
+                return Some((self.cached_font_prims[&fi].clone(), mats, None));
             }
             return None;
         }
@@ -268,15 +333,28 @@ impl<'a> PackState<'a> {
             }
             self.skipped_modifiers.extend(stack_res.skipped);
         }
+
+        let (skin_arm_obj_idx, vgroup_map) =
+            if let Some((arm_obj_idx, arm_data_idx)) = self.resolve_skin_armature(obj) {
+                if let Some(map) = self.build_vgroup_to_bone_map(&stack_res.mesh, arm_data_idx) {
+                    (Some(arm_obj_idx), Some(map))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+
         let mats = stack_res.mesh.materials.clone();
         let prims = evaluate_mesh_to_arena(
             &stack_res.mesh,
+            vgroup_map.as_deref(),
             &mut self.arena,
             &mut self.total_triangles,
             self.options.max_triangles,
             &mut self.truncated,
         );
-        Some((prims, mats))
+        Some((prims, mats, skin_arm_obj_idx))
     }
 
     fn emit_object_draw_calls(
@@ -293,7 +371,7 @@ impl<'a> PackState<'a> {
         }
 
         // 1. Direct geometry (Mesh, Curve, or Font)
-        if let Some((prims, datablock_mats)) = self.eval_object_primitives(obj) {
+        if let Some((prims, datablock_mats, skin_arm_obj_idx)) = self.eval_object_primitives(obj) {
             let mat_yup = mesh_matrix_zup_to_yup(world_zup);
             let negative_scale = mat4_det3(&mat_yup) < 0.0;
             for prim in prims {
@@ -321,6 +399,7 @@ impl<'a> PackState<'a> {
                     matrix_world: mat_yup,
                     negative_scale,
                     material_index: mat_index,
+                    skin_armature_object_index: skin_arm_obj_idx,
                     primitive: prim,
                 });
                 obj_dc_indices.push(dc_idx);
@@ -359,12 +438,20 @@ impl<'a> PackState<'a> {
 
 /// Evaluates a [`SceneIR`] into GPU-ready buffers in WebGL Y-up coordinate space.
 pub fn evaluate_scene(mut scene: SceneIR, options: &EvalOptions) -> EvaluatedScene {
+    let mut armature_obj_by_name = HashMap::new();
+    for (idx, obj) in scene.objects.iter().enumerate() {
+        if let Some(ai) = obj.armature_index {
+            armature_obj_by_name.insert(obj.name.clone(), (idx, ai));
+        }
+    }
+
     let mut state = PackState {
         scene: &scene,
         options,
         arena: Vec::new(),
         total_triangles: 0,
         truncated: false,
+        armature_obj_by_name,
         cached_mesh_prims: HashMap::new(),
         cached_curve_meshes: HashMap::new(),
         cached_curve_prims: HashMap::new(),
@@ -398,6 +485,15 @@ pub fn evaluate_scene(mut scene: SceneIR, options: &EvalOptions) -> EvaluatedSce
             visible: obj.visible,
             draw_call_indices: obj_dc_indices,
             instance_collection: obj.instance_collection.clone(),
+            parent_index: obj.parent_index,
+            parent_type: obj.parent_type,
+            parent_bone: obj.parent_bone.clone(),
+            parent_inverse: obj.parent_inverse,
+            rest_matrix_zup: obj.matrix_world,
+            transform: obj.transform.clone(),
+            action_index: obj.action_index,
+            armature_index: obj.armature_index,
+            pose: obj.pose.clone(),
         });
     }
 
@@ -500,6 +596,9 @@ pub fn evaluate_scene(mut scene: SceneIR, options: &EvalOptions) -> EvaluatedSce
         packed_images: packed_image_descs,
         cameras,
         lights,
+        armatures: scene.armatures,
+        actions: scene.actions,
+        timeline: scene.timeline,
         thumbnail: thumbnail_desc,
         diagnostics: scene.diagnostics,
     };
@@ -512,8 +611,43 @@ pub fn evaluate_scene(mut scene: SceneIR, options: &EvalOptions) -> EvaluatedSce
     }
 }
 
+fn compute_vertex_skin_pair(
+    mesh: &MeshData,
+    vi: usize,
+    vgroup_to_bone: &[Option<usize>],
+) -> ([f32; 4], [f32; 4]) {
+    let Some(list) = mesh.deform_weights.get(vi) else {
+        return ([0.0; 4], [1.0, 0.0, 0.0, 0.0]);
+    };
+    let mut pairs: Vec<(usize, f32)> = list
+        .iter()
+        .filter_map(|&(g, w)| {
+            if w <= 0.0 {
+                return None;
+            }
+            let bone = vgroup_to_bone.get(g as usize).copied().flatten()?;
+            Some((bone.min(63), w))
+        })
+        .collect();
+    if pairs.is_empty() {
+        return ([0.0; 4], [1.0, 0.0, 0.0, 0.0]);
+    }
+    pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    pairs.truncate(4);
+    let sum: f32 = pairs.iter().map(|p| p.1).sum();
+    let inv = if sum > 1e-6 { 1.0 / sum } else { 0.0 };
+    let mut j = [0.0f32; 4];
+    let mut w = [0.0f32; 4];
+    for (k, &(bi, wt)) in pairs.iter().enumerate() {
+        j[k] = bi as f32;
+        w[k] = wt * inv;
+    }
+    (j, w)
+}
+
 fn evaluate_mesh_to_arena(
     mesh: &MeshData,
+    vgroup_to_bone: Option<&[Option<usize>]>,
     arena: &mut Vec<u8>,
     total_triangles: &mut usize,
     max_triangles: usize,
@@ -580,6 +714,8 @@ fn evaluate_mesh_to_arena(
         let mut out_pos: Vec<[f32; 3]> = Vec::new();
         let mut out_norm: Vec<[f32; 3]> = Vec::new();
         let mut out_uv: Vec<[f32; 2]> = Vec::new();
+        let mut out_joints: Vec<[f32; 4]> = Vec::new();
+        let mut out_weights: Vec<[f32; 4]> = Vec::new();
         let mut out_idx: Vec<u32> = Vec::new();
         let mut out_wire_idx: Vec<u32> = Vec::new();
         let mut smooth_dedup: HashMap<(u32, u32, u32), u32> = HashMap::new();
@@ -641,6 +777,11 @@ fn evaluate_mesh_to_arena(
                         out_pos.push(p);
                         out_norm.push(n);
                         out_uv.push(uv);
+                        if let Some(vg) = vgroup_to_bone {
+                            let (j, w) = compute_vertex_skin_pair(mesh, vi as usize, vg);
+                            out_joints.push(j);
+                            out_weights.push(w);
+                        }
                         expand_aabb(&mut local_min, &mut local_max, p);
                         id
                     })
@@ -649,6 +790,11 @@ fn evaluate_mesh_to_arena(
                     out_pos.push(p);
                     out_norm.push(n);
                     out_uv.push(uv);
+                    if let Some(vg) = vgroup_to_bone {
+                        let (j, w) = compute_vertex_skin_pair(mesh, vi as usize, vg);
+                        out_joints.push(j);
+                        out_weights.push(w);
+                    }
                     expand_aabb(&mut local_min, &mut local_max, p);
                     id
                 };
@@ -678,6 +824,14 @@ fn evaluate_mesh_to_arena(
         let pos_offset = append_f32x3_slice(arena, &out_pos);
         let norm_offset = append_f32x3_slice(arena, &out_norm);
         let uv_offset = append_f32x2_slice(arena, &out_uv);
+        let (joints_offset, weights_offset) = if !out_joints.is_empty() {
+            (
+                Some(append_f32x4_slice(arena, &out_joints)),
+                Some(append_f32x4_slice(arena, &out_weights)),
+            )
+        } else {
+            (None, None)
+        };
         let idx_offset = append_u32_slice(arena, &out_idx);
         let wire_idx_offset = append_u32_slice(arena, &out_wire_idx);
 
@@ -686,6 +840,8 @@ fn evaluate_mesh_to_arena(
             pos_offset,
             norm_offset,
             uv_offset,
+            joints_offset,
+            weights_offset,
             idx_offset,
             wire_idx_offset,
             vert_count: out_pos.len(),
@@ -761,6 +917,19 @@ fn append_f32x2_slice(arena: &mut Vec<u8>, data: &[[f32; 2]]) -> usize {
     for v in data {
         arena.extend_from_slice(&v[0].to_le_bytes());
         arena.extend_from_slice(&v[1].to_le_bytes());
+    }
+    offset
+}
+
+fn append_f32x4_slice(arena: &mut Vec<u8>, data: &[[f32; 4]]) -> usize {
+    align4(arena);
+    let offset = arena.len();
+    arena.reserve(data.len() * 16);
+    for v in data {
+        arena.extend_from_slice(&v[0].to_le_bytes());
+        arena.extend_from_slice(&v[1].to_le_bytes());
+        arena.extend_from_slice(&v[2].to_le_bytes());
+        arena.extend_from_slice(&v[3].to_le_bytes());
     }
     offset
 }

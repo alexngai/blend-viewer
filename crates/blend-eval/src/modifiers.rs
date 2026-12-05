@@ -134,6 +134,10 @@ pub fn evaluate_modifier_stack(
                 );
                 applied_any = true;
             }
+            ModifierSpec::Armature { .. } => {
+                // Evaluated in real time via GPU linear-blend skinning in <blend-viewer>.
+                applied_any = true;
+            }
             ModifierSpec::Unsupported { .. } => {
                 // Graceful stack stop: record this modifier and all subsequent ones
                 let skipped = modifiers[pos_idx..]

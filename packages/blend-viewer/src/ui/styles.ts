@@ -384,4 +384,47 @@ export const VIEWER_STYLES = `
   color: #d7dce5;
   font-size: 14px;
 }
+
+.bv-timeline {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  display: none;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(24, 26, 31, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  z-index: 12;
+  min-width: 250px;
+  max-width: min(460px, calc(100% - 260px));
+}
+
+.bv-timeline.visible {
+  display: flex;
+}
+
+.bv-timeline-play {
+  min-width: 28px;
+  padding: 3px 8px;
+  font-weight: 600;
+}
+
+.bv-timeline-slider {
+  flex: 1;
+  accent-color: #e87d2e;
+  cursor: pointer;
+  height: 4px;
+}
+
+.bv-timeline-label {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: #b7c0cf;
+  white-space: nowrap;
+}
 `;

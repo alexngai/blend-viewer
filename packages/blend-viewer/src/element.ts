@@ -65,6 +65,10 @@ export class BlendViewerElement extends BaseElement {
   private statusEl!: HTMLDivElement;
   private emptyHintEl!: HTMLDivElement;
   private dropOverlayEl!: HTMLDivElement;
+  private timelineEl!: HTMLDivElement;
+  private timelinePlayBtn!: HTMLButtonElement;
+  private timelineSliderEl!: HTMLInputElement;
+  private timelineLabelEl!: HTMLSpanElement;
   private shadingButtons = new Map<ShadingMode, HTMLButtonElement>();
 
   private shadingAttr: ShadingMode = "auto";
@@ -99,6 +103,9 @@ export class BlendViewerElement extends BaseElement {
   connectedCallback(): void {
     if (!this.renderer) {
       this.renderer = new WebGL2Renderer(this.canvas);
+      this.renderer.onFrameChange = (frame) => {
+        this.syncTimelineFrame(frame);
+      };
     }
     this.resizeObserver = new ResizeObserver(() => this.renderer?.resize());
     this.resizeObserver.observe(this);
@@ -183,6 +190,7 @@ export class BlendViewerElement extends BaseElement {
 
       this.populateOutliner(session.manifest);
       this.populateCameras(session.manifest);
+      this.updateTimelineUi();
       this.renderDiagnostics();
       this.updateStatsPill(session.manifest);
       this.setStatus(
@@ -256,10 +264,29 @@ export class BlendViewerElement extends BaseElement {
     return this.enginePromise;
   }
 
+  /** Starts animation playback if the loaded `.blend` file has Actions/FCurves. */
+  play(): void {
+    this.renderer?.play();
+    this.updateTimelineUi();
+  }
+
+  /** Pauses animation playback. */
+  pause(): void {
+    this.renderer?.pause();
+    this.updateTimelineUi();
+  }
+
+  /** Seeks the scene animation to a specific Blender frame number. */
+  setFrame(frame: number): void {
+    this.renderer?.setFrame(frame);
+  }
+
   private resolveShading(manifest: ViewerManifest): ResolvedShadingMode {
     if (this.shadingAttr !== "auto") return this.shadingAttr;
     const hasMaterials = manifest.materials.length > 0;
+    const hasShaderGraph = manifest.materials.some((m) => !!m.shaderGraph);
     const allTexturesMissing =
+      !hasShaderGraph &&
       manifest.diagnostics.missingExternalFiles.length > 0 &&
       manifest.packedImages.length === 0 &&
       manifest.materials.every((m) => m.baseColorTexture === null);
@@ -356,6 +383,12 @@ export class BlendViewerElement extends BaseElement {
         <button class="bv-btn bv-pill" data-role="diag-btn" style="display:none"></button>
       </div>
 
+      <div class="bv-timeline" data-role="timeline">
+        <button class="bv-btn bv-timeline-play" data-role="timeline-play" title="Play / Pause (Space)">▶</button>
+        <input class="bv-timeline-slider" data-role="timeline-slider" type="range" min="1" max="60" step="0.1" value="1" />
+        <span class="bv-timeline-label" data-role="timeline-label">1 / 60</span>
+      </div>
+
       <div class="bv-status">Ready</div>
     `;
 
@@ -374,6 +407,21 @@ export class BlendViewerElement extends BaseElement {
     this.statusEl = root.querySelector(".bv-status")!;
     this.emptyHintEl = root.querySelector(".bv-empty-hint")!;
     this.dropOverlayEl = root.querySelector(".bv-drop-overlay")!;
+    this.timelineEl = root.querySelector('[data-role="timeline"]')!;
+    this.timelinePlayBtn = root.querySelector('[data-role="timeline-play"]')!;
+    this.timelineSliderEl = root.querySelector('[data-role="timeline-slider"]')!;
+    this.timelineLabelEl = root.querySelector('[data-role="timeline-label"]')!;
+
+    this.timelinePlayBtn.addEventListener("click", () => {
+      this.renderer?.togglePlay();
+      this.updateTimelineUi();
+    });
+    this.timelineSliderEl.addEventListener("input", () => {
+      const f = Number(this.timelineSliderEl.value);
+      this.renderer?.pause();
+      this.renderer?.setFrame(f);
+      this.updateTimelineUi();
+    });
 
     // Build shading toolbar buttons
     const shadingBar = root.querySelector('[data-role="shading-bar"]')!;
@@ -425,11 +473,15 @@ export class BlendViewerElement extends BaseElement {
       this.diagDrawerEl.classList.toggle("open");
     });
 
-    // Keyboard shortcut: F to frame scene
+    // Keyboard shortcuts: F to frame scene, Space to toggle animation playback
     this.tabIndex = 0;
     this.addEventListener("keydown", (e) => {
       if (e.key === "f" || e.key === "F") {
         this.renderer?.frameBounds(false);
+      } else if (e.key === " " && this.renderer?.getAnimationInfo().hasAnimation) {
+        e.preventDefault();
+        this.renderer.togglePlay();
+        this.updateTimelineUi();
       }
     });
 
@@ -457,6 +509,26 @@ export class BlendViewerElement extends BaseElement {
     for (const [mode, btn] of this.shadingButtons) {
       btn.classList.toggle("active", mode === this.shadingAttr);
     }
+  }
+
+  private updateTimelineUi(): void {
+    const info = this.renderer?.getAnimationInfo();
+    if (!info || !info.hasAnimation) {
+      this.timelineEl.classList.remove("visible");
+      return;
+    }
+    this.timelineEl.classList.add("visible");
+    this.timelinePlayBtn.textContent = info.playing ? "❚❚" : "▶";
+    this.timelineSliderEl.min = String(info.frameStart);
+    this.timelineSliderEl.max = String(info.frameEnd);
+    this.syncTimelineFrame(info.currentFrame);
+  }
+
+  private syncTimelineFrame(frame: number): void {
+    const info = this.renderer?.getAnimationInfo();
+    if (!info || !info.hasAnimation) return;
+    this.timelineSliderEl.value = frame.toFixed(1);
+    this.timelineLabelEl.textContent = `F ${Math.round(frame)} / ${info.frameEnd} (${Math.round(info.fps)} fps)`;
   }
 
   private updateStatsPill(manifest: ViewerManifest): void {

@@ -1,0 +1,26 @@
+{
+  "name": "@blend-viewer/bake-http",
+  "version": "0.1.0",
+  "description": "HTTP BakeProvider and stateless headless-Blender GLB bake worker for <blend-viewer>",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "worker",
+    "Dockerfile"
+  ],
+  "scripts": {
+    "build": "../blend-viewer/node_modules/.bin/tsc",
+    "typecheck": "../blend-viewer/node_modules/.bin/tsc --noEmit",
+    "test": "node test/e2e.mjs"
+  }
+}

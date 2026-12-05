@@ -98,10 +98,13 @@
   <header>
     <div class="brand">
       <h1>&lt;blend-viewer&gt; Playground</h1>
-      <span class="badge">Zero-Import Rust WASM · 181 KB gz</span>
+      <span class="badge">Zero-Import Rust WASM · 217 KB gz</span>
     </div>
     <div class="controls">
       <select id="fixture-select" title="Select corpus fixture">
+        <option value="/fixtures/generated/21_m4_procedural_shader_graph.blend">21 · M4 Procedural Shader Graph (Noise/Voronoi/ColorRamp/Bump)</option>
+        <option value="/fixtures/generated/22_m4_keyframe_animation.blend">22 · M4 Keyframe Animation (Bezier + Linear FCurves)</option>
+        <option value="/fixtures/generated/23_m4_armature_skinning.blend">23 · M4 Armature Skinning (2-Bone GPU LBS + Pose Action)</option>
         <option value="/fixtures/generated/11_showcase_mechanical_flange.blend">11 · Mechanical Flange (Zstd · Multi-part PBR)</option>
         <option value="/fixtures/generated/13_m3_collection_instances.blend">13 · M3 Collection Instances (3x Kitbash Pillars)</option>
         <option value="/fixtures/generated/14_m3_curves_and_text.blend">14 · M3 Bezier/NURBS Curves &amp; 3D Text</option>
@@ -134,7 +137,7 @@
   <main>
     <blend-viewer
       id="viewer"
-      src="/fixtures/generated/11_showcase_mechanical_flange.blend"
+      src="/fixtures/generated/21_m4_procedural_shader_graph.blend"
       wasm-src="/packages/blend-viewer/wasm/blend_wasm.wasm"
       shading="auto"
       outliner="open"

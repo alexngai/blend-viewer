@@ -173,6 +173,36 @@ def compute_scene_reference(scene):
     }
 
 
+def write_anim_samples(out_dir, name, object_names, frames):
+    """Records depsgraph-evaluated world matrices and deformed Y-up bboxes per frame."""
+    scene = bpy.context.scene
+    samples = []
+    for fr in frames:
+        scene.frame_set(fr)
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        objs = {}
+        for oname in object_names:
+            ob = bpy.data.objects[oname].evaluated_get(depsgraph)
+            mat = ob.matrix_world
+            entry = {"matrix_world_col_major": [float(mat[r][c]) for c in range(4) for r in range(4)]}
+            me = ob.to_mesh()
+            if me is not None and len(me.vertices) > 0:
+                mn = [float("inf")] * 3
+                mx = [float("-inf")] * 3
+                for v in me.vertices:
+                    yup = z_up_to_y_up(mat @ v.co)
+                    for i in range(3):
+                        mn[i] = min(mn[i], yup[i])
+                        mx[i] = max(mx[i], yup[i])
+                entry["bbox_yup"] = {"min": mn, "max": mx}
+            ob.to_mesh_clear()
+            objs[oname] = entry
+        samples.append({"frame": fr, "objects": objs})
+    with open(os.path.join(out_dir, f"{name}.anim.json"), "w") as f:
+        json.dump({"fps": scene.render.fps, "frame_start": scene.frame_start,
+                   "frame_end": scene.frame_end, "samples": samples}, f, indent=2)
+
+
 def save_fixture(out_dir, name, compress_zstd=False, also_gzip=False, export_glb=True):
     scene = bpy.context.scene
     bpy.context.view_layer.update()
@@ -685,12 +715,210 @@ def build_all_fixtures(out_dir):
     add_default_cam_and_light()
     save_fixture(out_dir, "20_m3_mod_stack_graceful_stop", compress_zstd=True)
 
+    # =========================================================================
+    # MILESTONE 4 FIXTURES — Shader graphs, keyframe animation, skinning
+    # =========================================================================
+
+    # 21. 21_m4_procedural_shader_graph
+    clear_scene()
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=48, ring_count=24, radius=1.0, location=(-1.2, 0.0, 1.0))
+    sph = bpy.context.active_object
+    sph.name = "NoiseSphere"
+    for p in sph.data.polygons:
+        p.use_smooth = True
+    mat = bpy.data.materials.new("ProceduralMarble")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    bsdf = nt.nodes.get("Principled BSDF")
+    texco = nt.nodes.new("ShaderNodeTexCoord")
+    mapping = nt.nodes.new("ShaderNodeMapping")
+    mapping.inputs["Scale"].default_value = (2.0, 2.0, 2.0)
+    mapping.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(30))
+    noise = nt.nodes.new("ShaderNodeTexNoise")
+    noise.inputs["Scale"].default_value = 3.5
+    noise.inputs["Detail"].default_value = 4.0
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].position = 0.35
+    ramp.color_ramp.elements[0].color = (0.05, 0.10, 0.30, 1.0)
+    ramp.color_ramp.elements[1].position = 0.70
+    ramp.color_ramp.elements[1].color = (0.95, 0.85, 0.60, 1.0)
+    mix = nt.nodes.new("ShaderNodeMix")
+    mix.data_type = "RGBA"
+    mix.blend_type = "MULTIPLY"
+    mix.inputs[0].default_value = 0.5
+    mix.inputs[7].default_value = (0.9, 0.5, 0.4, 1.0)
+    math_node = nt.nodes.new("ShaderNodeMath")
+    math_node.operation = "MULTIPLY_ADD"
+    math_node.inputs[1].default_value = 0.5
+    math_node.inputs[2].default_value = 0.2
+    bump = nt.nodes.new("ShaderNodeBump")
+    bump.inputs["Strength"].default_value = 0.4
+    nt.links.new(texco.outputs["Object"], mapping.inputs["Vector"])
+    nt.links.new(mapping.outputs["Vector"], noise.inputs["Vector"])
+    nt.links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
+    nt.links.new(ramp.outputs["Color"], mix.inputs[6])
+    nt.links.new(mix.outputs[2], bsdf.inputs["Base Color"])
+    nt.links.new(noise.outputs["Fac"], math_node.inputs[0])
+    nt.links.new(math_node.outputs["Value"], bsdf.inputs["Roughness"])
+    nt.links.new(noise.outputs["Fac"], bump.inputs["Height"])
+    nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+    sph.data.materials.append(mat)
+
+    bpy.ops.mesh.primitive_cube_add(size=1.6, location=(1.4, 0.0, 0.8))
+    cube = bpy.context.active_object
+    cube.name = "VoronoiCube"
+    mat2 = bpy.data.materials.new("VoronoiTiles")
+    mat2.use_nodes = True
+    nt2 = mat2.node_tree
+    bsdf2 = nt2.nodes.get("Principled BSDF")
+    uvmap = nt2.nodes.new("ShaderNodeUVMap")
+    sep = nt2.nodes.new("ShaderNodeSeparateXYZ")
+    comb = nt2.nodes.new("ShaderNodeCombineXYZ")
+    comb.inputs["Z"].default_value = 0.25
+    voro = nt2.nodes.new("ShaderNodeTexVoronoi")
+    voro.inputs["Scale"].default_value = 6.0
+    ramp2 = nt2.nodes.new("ShaderNodeValToRGB")
+    ramp2.color_ramp.interpolation = "CONSTANT"
+    ramp2.color_ramp.elements[0].color = (0.08, 0.08, 0.10, 1.0)
+    ramp2.color_ramp.elements[1].position = 0.15
+    ramp2.color_ramp.elements[1].color = (0.20, 0.70, 0.55, 1.0)
+    nt2.links.new(uvmap.outputs["UV"], sep.inputs["Vector"])
+    nt2.links.new(sep.outputs["X"], comb.inputs["X"])
+    nt2.links.new(sep.outputs["Y"], comb.inputs["Y"])
+    nt2.links.new(comb.outputs["Vector"], voro.inputs["Vector"])
+    nt2.links.new(voro.outputs["Distance"], ramp2.inputs["Fac"])
+    nt2.links.new(ramp2.outputs["Color"], bsdf2.inputs["Base Color"])
+    bsdf2.inputs["Roughness"].default_value = 0.4
+    cube.data.materials.append(mat2)
+    add_default_cam_and_light()
+    save_fixture(out_dir, "21_m4_procedural_shader_graph", compress_zstd=True)
+
+    # 22. 22_m4_keyframe_animation (object loc/rot/scale over frames 1..60)
+    clear_scene()
+    scene = bpy.context.scene
+    scene.frame_start = 1
+    scene.frame_end = 60
+    scene.render.fps = 24
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(-2.0, 0.0, 0.5))
+    ob = bpy.context.active_object
+    ob.name = "BouncingCube"
+    ob.data.materials.append(make_pbr_mat("Tangerine", (0.95, 0.45, 0.12, 1.0), 0.1, 0.35))
+    ob.keyframe_insert("location", frame=1)
+    ob.keyframe_insert("rotation_euler", frame=1)
+    ob.keyframe_insert("scale", frame=1)
+    ob.location = (0.0, 0.0, 2.0)
+    ob.rotation_euler = (0.0, 0.0, math.radians(90))
+    ob.scale = (1.3, 1.3, 0.7)
+    ob.keyframe_insert("location", frame=30)
+    ob.keyframe_insert("rotation_euler", frame=30)
+    ob.keyframe_insert("scale", frame=30)
+    ob.location = (2.0, 0.0, 0.5)
+    ob.rotation_euler = (0.0, 0.0, math.radians(180))
+    ob.scale = (1.0, 1.0, 1.0)
+    ob.keyframe_insert("location", frame=60)
+    ob.keyframe_insert("rotation_euler", frame=60)
+    ob.keyframe_insert("scale", frame=60)
+    # Make the Z rotation linear to exercise mixed interpolation modes
+    for fc in ob.animation_data.action.fcurves:
+        if fc.data_path == "rotation_euler" and fc.array_index == 2:
+            for kp in fc.keyframe_points:
+                kp.interpolation = "LINEAR"
+    bpy.ops.mesh.primitive_plane_add(size=6.0, location=(0.0, 0.0, 0.0))
+    bpy.context.active_object.name = "Ground"
+    scene.frame_set(1)
+    add_default_cam_and_light()
+    save_fixture(out_dir, "22_m4_keyframe_animation", compress_zstd=True)
+    write_anim_samples(out_dir, "22_m4_keyframe_animation", ["BouncingCube"], [1, 15, 30, 45, 60])
+
+    # 23. 23_m4_armature_skinning (2-bone arm bending a skinned column)
+    clear_scene()
+    scene = bpy.context.scene
+    scene.frame_start = 1
+    scene.frame_end = 40
+    scene.render.fps = 24
+    bpy.ops.object.armature_add(enter_editmode=True, location=(0.0, 0.0, 0.0))
+    arm_ob = bpy.context.active_object
+    arm_ob.name = "Rig"
+    arm = arm_ob.data
+    arm.name = "RigData"
+    eb = arm.edit_bones
+    b1 = eb[0]
+    b1.name = "Lower"
+    b1.head = (0.0, 0.0, 0.0)
+    b1.tail = (0.0, 0.0, 1.0)
+    b2 = eb.new("Upper")
+    b2.head = (0.0, 0.0, 1.0)
+    b2.tail = (0.0, 0.0, 2.0)
+    b2.parent = b1
+    b2.use_connect = True
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    col_mesh = bpy.data.meshes.new("SkinnedColumnMesh")
+    col = bpy.data.objects.new("SkinnedColumn", col_mesh)
+    scene.collection.objects.link(col)
+    bm = bmesh.new()
+    seg, rings = 12, 11
+    ring_verts = []
+    for r in range(rings):
+        z = 2.0 * r / (rings - 1)
+        ring_verts.append([
+            bm.verts.new((0.25 * math.cos(2 * math.pi * i / seg), 0.25 * math.sin(2 * math.pi * i / seg), z))
+            for i in range(seg)
+        ])
+    for r in range(rings - 1):
+        for i in range(seg):
+            j = (i + 1) % seg
+            bm.faces.new([ring_verts[r][i], ring_verts[r][j], ring_verts[r + 1][j], ring_verts[r + 1][i]])
+    bm.faces.new(list(reversed(ring_verts[0])))
+    bm.faces.new(ring_verts[-1])
+    bm.normal_update()
+    bm.to_mesh(col_mesh)
+    bm.free()
+    for p in col.data.polygons:
+        p.use_smooth = True
+    col.data.materials.append(make_pbr_mat("RubberSkin", (0.35, 0.75, 0.40, 1.0), 0.0, 0.5))
+    vg_lower = col.vertex_groups.new(name="Lower")
+    vg_upper = col.vertex_groups.new(name="Upper")
+    for v in col.data.vertices:
+        z = v.co.z
+        w_upper = min(1.0, max(0.0, (z - 0.7) / 0.6))
+        if w_upper < 1.0:
+            vg_lower.add([v.index], 1.0 - w_upper, "REPLACE")
+        if w_upper > 0.0:
+            vg_upper.add([v.index], w_upper, "REPLACE")
+    col.parent = arm_ob
+    am = col.modifiers.new("Armature", "ARMATURE")
+    am.object = arm_ob
+
+    bpy.context.view_layer.objects.active = arm_ob
+    bpy.ops.object.mode_set(mode="POSE")
+    pb_lower = arm_ob.pose.bones["Lower"]
+    pb_upper = arm_ob.pose.bones["Upper"]
+    for pb in (pb_lower, pb_upper):
+        pb.rotation_mode = "XYZ"
+        pb.rotation_euler = (0.0, 0.0, 0.0)
+        pb.keyframe_insert("rotation_euler", frame=1)
+    pb_lower.rotation_euler = (math.radians(25), 0.0, 0.0)
+    pb_upper.rotation_euler = (math.radians(70), 0.0, 0.0)
+    pb_lower.keyframe_insert("rotation_euler", frame=20)
+    pb_upper.keyframe_insert("rotation_euler", frame=20)
+    pb_lower.rotation_euler = (0.0, 0.0, 0.0)
+    pb_upper.rotation_euler = (0.0, 0.0, 0.0)
+    pb_lower.keyframe_insert("rotation_euler", frame=40)
+    pb_upper.keyframe_insert("rotation_euler", frame=40)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    scene.frame_set(1)
+    add_default_cam_and_light()
+    save_fixture(out_dir, "23_m4_armature_skinning", compress_zstd=True)
+    write_anim_samples(out_dir, "23_m4_armature_skinning", ["SkinnedColumn"], [1, 10, 20, 30, 40])
+    scene.frame_set(1)
+
     shutil.rmtree(tmp_dir, ignore_errors=True)
     # Remove any .blend1 backup files
     for fname in os.listdir(out_dir):
         if fname.endswith(".blend1"):
             os.remove(os.path.join(out_dir, fname))
-    print(f"Generated 20 fixtures in {out_dir}")
+    print(f"Generated 23 fixtures in {out_dir}")
 
 
 if __name__ == "__main__":

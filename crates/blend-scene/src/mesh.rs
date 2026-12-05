@@ -8,6 +8,7 @@ use blend_dna::{BlendFile, BlockId, StructView};
 use crate::ir::MeshData;
 
 // Blender CustomData / Attribute data type constants (`DNA_customdata_types.h`)
+const CD_MDEFORMVERT: i32 = 2;
 const CD_PROP_INT32: i32 = 11;
 const CD_MLOOPUV: i32 = 16;
 const CD_PROP_FLOAT3: i32 = 48;
@@ -40,18 +41,21 @@ pub fn extract_mesh(
     // Try Era 3 (Blender 5.0+ AttributeStorage) first
     if let Some(mut mesh) = try_extract_era3_attribute_storage(blend, &view, &name) {
         mesh.materials = materials;
+        attach_deform_data(blend, &view, &mut mesh);
         return Some(mesh);
     }
 
     // Try Era 2 (Blender 3.6-4.x CustomData generic layers)
     if let Some(mut mesh) = try_extract_era2_customdata(blend, &view, &name) {
         mesh.materials = materials;
+        attach_deform_data(blend, &view, &mut mesh);
         return Some(mesh);
     }
 
     // Fallback to Era 1 (Blender 2.8-3.5 legacy mvert/mpoly/mloop)
     if let Some(mut mesh) = try_extract_era1_legacy(blend, &view, &name) {
         mesh.materials = materials;
+        attach_deform_data(blend, &view, &mut mesh);
         return Some(mesh);
     }
 
@@ -66,7 +70,75 @@ pub fn extract_mesh(
         face_material_indices: Vec::new(),
         materials,
         mesh_era: 2,
+        vertex_group_names: Vec::new(),
+        deform_weights: Vec::new(),
     })
+}
+
+fn attach_deform_data(blend: &BlendFile<'_>, view: &StructView<'_>, mesh: &mut MeshData) {
+    let mut vg_names = Vec::new();
+    for (_, dg) in view.iter_listbase("vertex_group_names") {
+        vg_names.push(dg.get_str("name").unwrap_or_default());
+    }
+    mesh.vertex_group_names = vg_names;
+
+    let vert_count = mesh.positions.len();
+    if vert_count == 0 {
+        return;
+    }
+
+    // Locate MDeformVert array: check vdata CustomData layer (CD_MDEFORMVERT = 2), then Mesh.dvert
+    let vlayers = read_customdata_layers(blend, view, "vert_data", "vdata");
+    let dvert_bid = vlayers
+        .iter()
+        .find(|l| l.layer_type == CD_MDEFORMVERT)
+        .map(|l| l.data_bid)
+        .or_else(|| view.deref_block("dvert"));
+
+    let Some(dvert_bid) = dvert_bid else {
+        return;
+    };
+
+    let mut weights_per_vert: Vec<Vec<(u32, f32)>> = Vec::with_capacity(vert_count);
+    let mut any_weight = false;
+
+    for i in 0..vert_count {
+        let Some(dv) = blend
+            .block_view_at(dvert_bid, i)
+            .or_else(|| blend.block_view_as(dvert_bid, "MDeformVert", i))
+        else {
+            weights_per_vert.push(Vec::new());
+            continue;
+        };
+        let tot = dv.get_int_any("totweight").unwrap_or(0).clamp(0, 64) as usize;
+        if tot == 0 {
+            weights_per_vert.push(Vec::new());
+            continue;
+        }
+        let Some(dw_bid) = dv.deref_block("dw") else {
+            weights_per_vert.push(Vec::new());
+            continue;
+        };
+        let mut vw = Vec::with_capacity(tot);
+        for j in 0..tot {
+            if let Some(dw) = blend
+                .block_view_at(dw_bid, j)
+                .or_else(|| blend.block_view_as(dw_bid, "MDeformWeight", j))
+            {
+                let def_nr = dw.get_int_any("def_nr").unwrap_or(-1);
+                let w = sanitize(dw.get_f32("weight").unwrap_or(0.0));
+                if def_nr >= 0 && w > 0.0 {
+                    vw.push((def_nr as u32, w));
+                    any_weight = true;
+                }
+            }
+        }
+        weights_per_vert.push(vw);
+    }
+
+    if any_weight {
+        mesh.deform_weights = weights_per_vert;
+    }
 }
 
 pub fn extract_material_slots(
@@ -291,6 +363,8 @@ fn try_extract_era3_attribute_storage(
         face_material_indices: mats,
         materials: Vec::new(),
         mesh_era: 3,
+        vertex_group_names: Vec::new(),
+        deform_weights: Vec::new(),
     })
 }
 
@@ -446,6 +520,8 @@ fn try_extract_era2_customdata(
         face_material_indices,
         materials: Vec::new(),
         mesh_era: 2,
+        vertex_group_names: Vec::new(),
+        deform_weights: Vec::new(),
     })
 }
 
@@ -604,5 +680,7 @@ fn try_extract_era1_legacy(
         face_material_indices,
         materials: Vec::new(),
         mesh_era: 1,
+        vertex_group_names: Vec::new(),
+        deform_weights: Vec::new(),
     })
 }

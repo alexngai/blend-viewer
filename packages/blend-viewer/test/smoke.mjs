@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { BlendWasmEngine, NoopBakeProvider, parseGlb } from "../dist/blend-viewer.js";
+import { BlendWasmEngine, NoopBakeProvider, parseGlb, SceneAnimator } from "../dist/blend-viewer.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "../../..");
@@ -101,9 +101,117 @@ for (const [file, expectedTris] of [
   assert.equal(totalTris, 2416);
 }
 
-// 7. Verify error handling on corrupted input
+// 7. Verify M4 procedural shader graph transpilation in WASM
+{
+  const data = fs.readFileSync(path.join(fixturesDir, "21_m4_procedural_shader_graph.blend"));
+  const session = engine.load(data);
+  assert.equal(session.manifest.diagnostics.fidelity, "full");
+  const graphs = session.manifest.materials.filter((m) => m.shaderGraph?.glsl);
+  assert.equal(graphs.length, 2);
+  assert.ok(graphs[0].shaderGraph.glsl.includes("bv_noise_fac"));
+  assert.ok(graphs[0].shaderGraph.glsl.includes("bv_bump(s.normal"));
+  assert.ok(graphs[1].shaderGraph.glsl.includes("bv_voronoi"));
+  session.dispose();
+}
+
+// 8. Verify M4 keyframe animation parity against Blender depsgraph samples (.anim.json)
+{
+  const data = fs.readFileSync(path.join(fixturesDir, "22_m4_keyframe_animation.blend"));
+  const animRef = JSON.parse(
+    fs.readFileSync(path.join(fixturesDir, "22_m4_keyframe_animation.anim.json"), "utf8")
+  );
+  const session = engine.load(data);
+  assert.equal(session.manifest.diagnostics.fidelity, "full");
+  const anim = new SceneAnimator(session.manifest);
+  assert.equal(anim.hasAnimation, true);
+  const cubeIdx = session.manifest.objects.findIndex((o) => o.name === "BouncingCube");
+  assert.ok(cubeIdx >= 0);
+
+  for (const sample of animRef.samples) {
+    const ev = anim.evaluate(sample.frame);
+    const actual = ev.objectWorldZup[cubeIdx];
+    const expected = sample.objects.BouncingCube.matrix_world_col_major;
+    for (let i = 0; i < 16; i++) {
+      assert.ok(
+        Math.abs(actual[i] - expected[i]) < 2e-2,
+        `Frame ${sample.frame} mat[${i}] mismatch: ${actual[i]} vs ${expected[i]}`
+      );
+    }
+  }
+  session.dispose();
+}
+
+// 9. Verify M4 armature skinning deformed bbox parity against Blender depsgraph (.anim.json)
+{
+  const data = fs.readFileSync(path.join(fixturesDir, "23_m4_armature_skinning.blend"));
+  const animRef = JSON.parse(
+    fs.readFileSync(path.join(fixturesDir, "23_m4_armature_skinning.anim.json"), "utf8")
+  );
+  const session = engine.load(data);
+  assert.equal(session.manifest.diagnostics.fidelity, "full");
+  const anim = new SceneAnimator(session.manifest);
+  assert.equal(anim.hasAnimation, true);
+
+  const dc = session.manifest.drawCalls.find((d) => d.objectName === "SkinnedColumn");
+  assert.ok(dc && dc.skinArmatureObjectIndex !== null);
+  assert.ok(dc.primitive.jointsOffset !== null && dc.primitive.weightsOffset !== null);
+
+  const arena = session.getGeometryArena();
+  const pos = new Float32Array(
+    arena.buffer,
+    arena.byteOffset + dc.primitive.posOffset,
+    dc.primitive.vertCount * 3
+  );
+  const joints = new Float32Array(
+    arena.buffer,
+    arena.byteOffset + dc.primitive.jointsOffset,
+    dc.primitive.vertCount * 4
+  );
+  const weights = new Float32Array(
+    arena.buffer,
+    arena.byteOffset + dc.primitive.weightsOffset,
+    dc.primitive.vertCount * 4
+  );
+
+  for (const sample of animRef.samples) {
+    const ev = anim.evaluate(sample.frame);
+    const pal = anim.buildMeshSkinPalette(ev, dc.objectIndex, dc.skinArmatureObjectIndex);
+    assert.ok(pal !== null);
+    const model = ev.objectWorldYup[dc.objectIndex];
+
+    const mn = [Infinity, Infinity, Infinity];
+    const mx = [-Infinity, -Infinity, -Infinity];
+    for (let v = 0; v < dc.primitive.vertCount; v++) {
+      const px = pos[v * 3], py = pos[v * 3 + 1], pz = pos[v * 3 + 2];
+      let sx = 0, sy = 0, sz = 0;
+      for (let k = 0; k < 4; k++) {
+        const w = weights[v * 4 + k];
+        if (w <= 0) continue;
+        const off = Math.round(joints[v * 4 + k]) * 16;
+        sx += w * (pal[off] * px + pal[off + 4] * py + pal[off + 8] * pz + pal[off + 12]);
+        sy += w * (pal[off + 1] * px + pal[off + 5] * py + pal[off + 9] * pz + pal[off + 13]);
+        sz += w * (pal[off + 2] * px + pal[off + 6] * py + pal[off + 10] * pz + pal[off + 14]);
+      }
+      const wx = model[0] * sx + model[4] * sy + model[8] * sz + model[12];
+      const wy = model[1] * sx + model[5] * sy + model[9] * sz + model[13];
+      const wz = model[2] * sx + model[6] * sy + model[10] * sz + model[14];
+      mn[0] = Math.min(mn[0], wx); mn[1] = Math.min(mn[1], wy); mn[2] = Math.min(mn[2], wz);
+      mx[0] = Math.max(mx[0], wx); mx[1] = Math.max(mx[1], wy); mx[2] = Math.max(mx[2], wz);
+    }
+    const exp = sample.objects.SkinnedColumn.bbox_yup;
+    for (let i = 0; i < 3; i++) {
+      assert.ok(
+        Math.abs(mn[i] - exp.min[i]) < 5e-2 && Math.abs(mx[i] - exp.max[i]) < 5e-2,
+        `Skin frame ${sample.frame} axis ${i} bbox mismatch: [${mn[i].toFixed(3)},${mx[i].toFixed(3)}] vs [${exp.min[i].toFixed(3)},${exp.max[i].toFixed(3)}]`
+      );
+    }
+  }
+  session.dispose();
+}
+
+// 10. Verify error handling on corrupted input
 {
   assert.throws(() => engine.load(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])));
 }
 
-console.log("All M0-M3 blend-viewer JS/WASM/GLB integration tests passed!");
+console.log("All M0-M4 blend-viewer JS/WASM/GLB/ShaderGraph/Animation/Skinning tests passed!");

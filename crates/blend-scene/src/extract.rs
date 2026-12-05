@@ -2,12 +2,16 @@ use std::collections::{HashMap, HashSet};
 
 use blend_dna::{BlendFile, BlockId, StructView};
 
+use crate::anim::{
+    extract_armature, extract_object_action, extract_object_transform, extract_parent_inverse,
+    extract_pose, extract_timeline,
+};
 use crate::curve::{extract_curve, extract_font};
 use crate::ir::{
-    CameraData, CameraProjection, CollectionNode, CurveData, Fidelity, FontData,
-    InstancedCollectionData, LightData, LightKind, MeshData, ModifierSpec, ObjectKind,
-    SceneDiagnostics, SceneIR, SceneObject, SceneStats, ThumbnailData, UnsupportedModifier,
-    UnsupportedObjectType,
+    ActionData, ArmatureData, CameraData, CameraProjection, CollectionNode, CurveData, Fidelity,
+    FontData, InstancedCollectionData, LightData, LightKind, MeshData, ModifierSpec, ObjectKind,
+    SceneDiagnostics, SceneIR, SceneObject, SceneStats, ThumbnailData, UnsupportedAnimation,
+    UnsupportedModifier, UnsupportedObjectType,
 };
 use crate::material::MaterialContext;
 use crate::mesh::{extract_material_slots, extract_mesh};
@@ -59,11 +63,13 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         .and_then(|s| s.id_name())
         .unwrap_or_else(|| "Scene".to_string());
     let active_camera_ob_bid = scene_view.as_ref().and_then(|s| s.deref_block("camera"));
+    let timeline = scene_view.as_ref().and_then(extract_timeline);
 
     let mut ctx = ExtractContext {
         blend,
         objects: Vec::new(),
         object_map: HashMap::new(),
+        object_parent_bids: Vec::new(),
         instanced_collections: Vec::new(),
         instanced_col_map: HashMap::new(),
         meshes: Vec::new(),
@@ -72,6 +78,10 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         curve_map: HashMap::new(),
         fonts: Vec::new(),
         font_map: HashMap::new(),
+        armatures: Vec::new(),
+        armature_map: HashMap::new(),
+        actions: Vec::new(),
+        action_map: HashMap::new(),
         cameras: Vec::new(),
         lights: Vec::new(),
         active_camera_ob_bid,
@@ -79,6 +89,7 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         mat_ctx: MaterialContext::new(),
         unsupported_modifiers: Vec::new(),
         unsupported_object_types: Vec::new(),
+        unsupported_animation: Vec::new(),
     };
 
     // 2. Build collection hierarchy from Scene.master_collection
@@ -102,6 +113,17 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
             children: Vec::new(),
         }
     };
+
+    // 2b. Resolve top-level object parent indices
+    for (idx, pbid) in ctx.object_parent_bids.iter().enumerate() {
+        if let Some(pb) = pbid {
+            if let Some(&parent_idx) = ctx.object_map.get(pb) {
+                if parent_idx != idx {
+                    ctx.objects[idx].parent_index = Some(parent_idx);
+                }
+            }
+        }
+    }
 
     // 3. Record linked external `.blend` libraries (`LI` blocks)
     for li_bid in blend.blocks_by_code(b"LI\0\0") {
@@ -163,6 +185,7 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         unsupported_object_types: ctx.unsupported_object_types,
         unsupported_shader_nodes: ctx.mat_ctx.unsupported_shader_nodes,
         missing_external_files: ctx.mat_ctx.missing_external_files,
+        unsupported_animation: ctx.unsupported_animation,
         truncated_by_budget: false,
     };
 
@@ -179,6 +202,9 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         packed_images: ctx.mat_ctx.packed_images,
         cameras: ctx.cameras,
         lights: ctx.lights,
+        armatures: ctx.armatures,
+        actions: ctx.actions,
+        timeline,
         thumbnail,
         diagnostics,
     }
@@ -188,6 +214,7 @@ struct ExtractContext<'a> {
     blend: &'a BlendFile<'a>,
     objects: Vec<SceneObject>,
     object_map: HashMap<BlockId, usize>,
+    object_parent_bids: Vec<Option<BlockId>>,
     instanced_collections: Vec<InstancedCollectionData>,
     instanced_col_map: HashMap<BlockId, usize>,
     meshes: Vec<MeshData>,
@@ -196,6 +223,10 @@ struct ExtractContext<'a> {
     curve_map: HashMap<BlockId, usize>,
     fonts: Vec<FontData>,
     font_map: HashMap<BlockId, usize>,
+    armatures: Vec<ArmatureData>,
+    armature_map: HashMap<BlockId, usize>,
+    actions: Vec<ActionData>,
+    action_map: HashMap<(BlockId, i32), usize>,
     cameras: Vec<CameraData>,
     lights: Vec<LightData>,
     active_camera_ob_bid: Option<BlockId>,
@@ -203,6 +234,7 @@ struct ExtractContext<'a> {
     mat_ctx: MaterialContext,
     unsupported_modifiers: Vec<UnsupportedModifier>,
     unsupported_object_types: Vec<UnsupportedObjectType>,
+    unsupported_animation: Vec<UnsupportedAnimation>,
 }
 
 impl<'a> ExtractContext<'a> {
@@ -274,9 +306,14 @@ impl<'a> ExtractContext<'a> {
             return Some(existing);
         }
 
+        let parent_bid = self
+            .blend
+            .block_view(ob_bid)
+            .and_then(|v| v.deref_block("parent"));
         let obj = self.build_object(ob_bid, collection_visible, true)?;
         let idx = self.objects.len();
         self.objects.push(obj);
+        self.object_parent_bids.push(parent_bid);
         self.object_map.insert(ob_bid, idx);
         Some(idx)
     }
@@ -300,6 +337,33 @@ impl<'a> ExtractContext<'a> {
         let visible = collection_visible && self_visible;
 
         let matrix_world = read_object_matrix(&view);
+        let transform = extract_object_transform(&view);
+        let parent_inverse = extract_parent_inverse(&view);
+        let parent_type = view.get_int_any("partype").unwrap_or(0) as i16;
+        let parent_bone = view
+            .get_str("parsubstr")
+            .filter(|s| !s.is_empty());
+
+        let action_index = if register_scene_cam_lights {
+            if let Some((act_bid, slot, act)) =
+                extract_object_action(self.blend, &view, &name, &mut self.unsupported_animation)
+            {
+                let key = (act_bid, slot);
+                if let Some(&existing) = self.action_map.get(&key) {
+                    Some(existing)
+                } else {
+                    let ai = self.actions.len();
+                    self.actions.push(act);
+                    self.action_map.insert(key, ai);
+                    Some(ai)
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let modifiers = extract_object_modifiers(self.blend, &view, &matrix_world);
 
         // Pre-populate unsupported_modifiers for any modifier at or after first unsupported
@@ -325,6 +389,8 @@ impl<'a> ExtractContext<'a> {
         let mut font_index = None;
         let mut camera_index = None;
         let mut light_index = None;
+        let mut armature_index = None;
+        let mut pose = Vec::new();
         let mut instance_collection = None;
         let mut instance_collection_index = None;
 
@@ -332,6 +398,18 @@ impl<'a> ExtractContext<'a> {
             OB_MESH => {
                 if let Some(data_bid) = view.deref_block("data") {
                     mesh_index = self.resolve_mesh(data_bid);
+                    // Legacy Blender (<3.0) stored vertex group names on Object.defbase
+                    if let Some(mi) = mesh_index {
+                        if self.meshes[mi].vertex_group_names.is_empty() {
+                            let mut names = Vec::new();
+                            for (_, dg) in view.iter_listbase("defbase") {
+                                names.push(dg.get_str("name").unwrap_or_default());
+                            }
+                            if !names.is_empty() {
+                                self.meshes[mi].vertex_group_names = names;
+                            }
+                        }
+                    }
                 }
                 ObjectKind::Mesh
             }
@@ -346,6 +424,14 @@ impl<'a> ExtractContext<'a> {
                     font_index = self.resolve_font(data_bid);
                 }
                 ObjectKind::Font
+            }
+            OB_ARMATURE => {
+                if let Some(data_bid) = view.deref_block("data") {
+                    armature_index = self.resolve_armature(data_bid);
+                    let arm_ref = armature_index.and_then(|ai| self.armatures.get(ai));
+                    pose = extract_pose(&view, arm_ref);
+                }
+                ObjectKind::Armature
             }
             OB_CAMERA => {
                 if register_scene_cam_lights {
@@ -413,7 +499,26 @@ impl<'a> ExtractContext<'a> {
             modifiers,
             instance_collection,
             instance_collection_index,
+            parent_index: None,
+            parent_type,
+            parent_bone,
+            parent_inverse,
+            transform,
+            action_index,
+            armature_index,
+            pose,
         })
+    }
+
+    fn resolve_armature(&mut self, arm_bid: BlockId) -> Option<usize> {
+        if let Some(&idx) = self.armature_map.get(&arm_bid) {
+            return Some(idx);
+        }
+        let arm = extract_armature(self.blend, arm_bid)?;
+        let idx = self.armatures.len();
+        self.armatures.push(arm);
+        self.armature_map.insert(arm_bid, idx);
+        Some(idx)
     }
 
     fn resolve_instanced_collection(&mut self, col_bid: BlockId) -> Option<usize> {

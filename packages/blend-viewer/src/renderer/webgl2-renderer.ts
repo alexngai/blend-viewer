@@ -7,6 +7,7 @@ import type {
   ViewerManifest,
 } from "../types.js";
 import type { LoadedBlendSession } from "../wasm-bridge.js";
+import { type EvaluatedFrame, SceneAnimator } from "./animation.js";
 import { parseGlb } from "./glb-loader.js";
 import {
   mat3NormalFromMat4,
@@ -17,6 +18,7 @@ import {
   type Vec3,
 } from "./math.js";
 import {
+  buildGraphPbrFragmentShader,
   CLAY_FRAG,
   GRID_FRAG,
   GRID_VERT,
@@ -37,11 +39,17 @@ interface GpuDrawCall {
   normalMatrix: Float32Array;
   negativeScale: boolean;
   materialIndex: number | null;
+  skinArmatureObjectIndex: number | null;
+  bonePalette: Float32Array | null;
+  localMin: [number, number, number];
+  localSize: [number, number, number];
   vao: WebGLVertexArrayObject;
   wireVao: WebGLVertexArrayObject;
   vboPos: WebGLBuffer;
   vboNorm: WebGLBuffer;
   vboUv: WebGLBuffer;
+  vboJoints: WebGLBuffer | null;
+  vboWeights: WebGLBuffer | null;
   eboTri: WebGLBuffer;
   eboWire: WebGLBuffer;
   idxCount: number;
@@ -71,6 +79,35 @@ const DEFAULT_MAT: MaterialData = {
   alphaTexture: null,
 };
 
+const PBR_UNIFORMS = [
+  "uModel",
+  "uView",
+  "uProj",
+  "uNormalMat",
+  "uLocalMin",
+  "uLocalSize",
+  "uSkinned",
+  "uBoneMatrices",
+  "uCameraPos",
+  "uBaseColor",
+  "uMetallic",
+  "uRoughness",
+  "uEmissive",
+  "uHasBaseColorTex",
+  "uBaseColorTex",
+  "uHasMetallicTex",
+  "uMetallicTex",
+  "uHasRoughnessTex",
+  "uRoughnessTex",
+  "uHasNormalTex",
+  "uNormalTex",
+  "uHasEmissiveTex",
+  "uEmissiveTex",
+  "uLightCount",
+  "uLightPosDir",
+  "uLightColorEnergy",
+];
+
 export class WebGL2Renderer {
   private readonly canvas: HTMLCanvasElement;
   private readonly gl: WebGL2RenderingContext;
@@ -79,6 +116,7 @@ export class WebGL2Renderer {
   private readonly silhouetteProg: ProgramBundle;
   private readonly wireProg: ProgramBundle;
   private readonly gridProg: ProgramBundle;
+  private readonly graphProgs = new Map<string, ProgramBundle | null>();
 
   private gridVao: WebGLVertexArrayObject | null = null;
   private gridVbo: WebGLBuffer | null = null;
@@ -90,6 +128,12 @@ export class WebGL2Renderer {
   private lights: ManifestLight[] = [];
   private cameras: ManifestCamera[] = [];
   private sceneBounds: Aabb | null = null;
+
+  private animator: SceneAnimator | null = null;
+  private isPlaying = false;
+  private currentFrame = 1;
+  private lastTickMs = 0;
+  onFrameChange: ((frame: number) => void) | null = null;
 
   private session: LoadedBlendSession | null = null;
   private glbImageBlobs: Blob[] | null = null;
@@ -137,43 +181,30 @@ export class WebGL2Renderer {
       "uView",
       "uProj",
       "uNormalMat",
+      "uLocalMin",
+      "uLocalSize",
+      "uSkinned",
+      "uBoneMatrices",
       "uCameraPos",
       "uBaseTint",
     ]);
-    this.pbrProg = compileProgram(gl, MESH_VERT, PBR_FRAG, [
-      "uModel",
-      "uView",
-      "uProj",
-      "uNormalMat",
-      "uCameraPos",
-      "uBaseColor",
-      "uMetallic",
-      "uRoughness",
-      "uEmissive",
-      "uHasBaseColorTex",
-      "uBaseColorTex",
-      "uHasMetallicTex",
-      "uMetallicTex",
-      "uHasRoughnessTex",
-      "uRoughnessTex",
-      "uHasNormalTex",
-      "uNormalTex",
-      "uHasEmissiveTex",
-      "uEmissiveTex",
-      "uLightCount",
-      "uLightPosDir",
-      "uLightColorEnergy",
-    ]);
+    this.pbrProg = compileProgram(gl, MESH_VERT, PBR_FRAG, PBR_UNIFORMS);
     this.silhouetteProg = compileProgram(gl, MESH_VERT, SILHOUETTE_FRAG, [
       "uModel",
       "uView",
       "uProj",
       "uNormalMat",
+      "uLocalMin",
+      "uLocalSize",
+      "uSkinned",
+      "uBoneMatrices",
     ]);
     this.wireProg = compileProgram(gl, WIRE_VERT, WIRE_FRAG, [
       "uModel",
       "uView",
       "uProj",
+      "uSkinned",
+      "uBoneMatrices",
       "uWireColor",
     ]);
     this.gridProg = compileProgram(gl, GRID_VERT, GRID_FRAG, [
@@ -229,9 +260,23 @@ export class WebGL2Renderer {
         arena.byteOffset + p.wireIdxOffset,
         p.wireIdxCount
       );
+      const jointsView =
+        p.jointsOffset !== null && p.jointsOffset !== undefined
+          ? new Float32Array(arena.buffer, arena.byteOffset + p.jointsOffset, p.vertCount * 4)
+          : null;
+      const weightsView =
+        p.weightsOffset !== null && p.weightsOffset !== undefined
+          ? new Float32Array(arena.buffer, arena.byteOffset + p.weightsOffset, p.vertCount * 4)
+          : null;
 
       const matWorld = new Float32Array(dc.matrixWorld);
       const center = transformCenter(matWorld, p.localAabb);
+      const localMin: [number, number, number] = [...p.localAabb.min];
+      const localSize: [number, number, number] = [
+        Math.max(p.localAabb.max[0] - p.localAabb.min[0], 1e-4),
+        Math.max(p.localAabb.max[1] - p.localAabb.min[1], 1e-4),
+        Math.max(p.localAabb.max[2] - p.localAabb.min[2], 1e-4),
+      ];
 
       this.drawCalls.push(
         this.uploadPrimitive(
@@ -242,15 +287,27 @@ export class WebGL2Renderer {
           matWorld,
           dc.negativeScale,
           dc.materialIndex,
+          dc.skinArmatureObjectIndex ?? null,
+          localMin,
+          localSize,
           posView,
           normView,
           uvView,
+          jointsView,
+          weightsView,
           idxView,
           wireView,
           center.center,
           center.radius
         )
       );
+    }
+
+    this.animator = new SceneAnimator(manifest);
+    this.isPlaying = false;
+    this.currentFrame = manifest.timeline?.frameCurrent ?? this.animator.frameStart;
+    if (this.animator.hasAnimation) {
+      this.applyAnimationFrame(this.currentFrame);
     }
 
     this.rebuildGridForBounds();
@@ -262,6 +319,90 @@ export class WebGL2Renderer {
     this.dirty = true;
   }
 
+  getAnimationInfo(): {
+    hasAnimation: boolean;
+    fps: number;
+    frameStart: number;
+    frameEnd: number;
+    currentFrame: number;
+    playing: boolean;
+  } {
+    if (!this.animator || !this.animator.hasAnimation) {
+      return {
+        hasAnimation: false,
+        fps: 24,
+        frameStart: 1,
+        frameEnd: 1,
+        currentFrame: 1,
+        playing: false,
+      };
+    }
+    return {
+      hasAnimation: true,
+      fps: this.animator.fps,
+      frameStart: this.animator.frameStart,
+      frameEnd: this.animator.frameEnd,
+      currentFrame: this.currentFrame,
+      playing: this.isPlaying,
+    };
+  }
+
+  setFrame(frame: number): void {
+    if (!this.animator || !this.animator.hasAnimation) return;
+    const clamped = Math.max(this.animator.frameStart, Math.min(this.animator.frameEnd, frame));
+    this.currentFrame = clamped;
+    this.applyAnimationFrame(clamped);
+    this.onFrameChange?.(clamped);
+    this.dirty = true;
+  }
+
+  play(): void {
+    if (!this.animator || !this.animator.hasAnimation) return;
+    this.isPlaying = true;
+    this.lastTickMs = performance.now();
+  }
+
+  pause(): void {
+    this.isPlaying = false;
+  }
+
+  togglePlay(): boolean {
+    if (this.isPlaying) {
+      this.pause();
+    } else {
+      this.play();
+    }
+    return this.isPlaying;
+  }
+
+  private applyAnimationFrame(frame: number): void {
+    if (!this.animator) return;
+    const evalFrame: EvaluatedFrame = this.animator.evaluate(frame);
+    const paletteCache = new Map<string, Float32Array | null>();
+
+    for (const dc of this.drawCalls) {
+      const m = evalFrame.objectWorldYup[dc.objectIndex];
+      const n = evalFrame.objectNormalMat[dc.objectIndex];
+      if (m && n) {
+        dc.matrixWorld = m;
+        dc.normalMatrix = n;
+      }
+      if (dc.skinArmatureObjectIndex !== null) {
+        const key = `${dc.objectIndex}:${dc.skinArmatureObjectIndex}`;
+        let pal = paletteCache.get(key);
+        if (pal === undefined) {
+          pal = this.animator.buildMeshSkinPalette(
+            evalFrame,
+            dc.objectIndex,
+            dc.skinArmatureObjectIndex
+          );
+          paletteCache.set(key, pal);
+        }
+        dc.bonePalette = pal;
+      }
+    }
+  }
+
   /**
    * Hot-swaps the rendered geometry with a server-baked `.glb` while preserving the user's
    * exact current camera view and orbit state.
@@ -271,6 +412,8 @@ export class WebGL2Renderer {
     // Preserve camera state (target, yaw, pitch, distance, activeSceneCamera)
     this.clearGpuScene();
     this.session = null;
+    this.animator = null;
+    this.isPlaying = false;
     this.glbImageBlobs = parsed.imageBlobs;
     this.materials = parsed.materials;
 
@@ -288,9 +431,14 @@ export class WebGL2Renderer {
           prim.matrixWorld,
           prim.negativeScale,
           prim.materialIndex,
+          null,
+          [0, 0, 0],
+          [1, 1, 1],
           prim.positions,
           prim.normals,
           prim.uvs,
+          null,
+          null,
           prim.indices,
           prim.wireIndices,
           [0, 0, 0],
@@ -417,6 +565,10 @@ export class WebGL2Renderer {
     gl.deleteProgram(this.silhouetteProg.program);
     gl.deleteProgram(this.wireProg.program);
     gl.deleteProgram(this.gridProg.program);
+    for (const p of this.graphProgs.values()) {
+      if (p) gl.deleteProgram(p.program);
+    }
+    this.graphProgs.clear();
   }
 
   private uploadPrimitive(
@@ -427,9 +579,14 @@ export class WebGL2Renderer {
     matrixWorld: Float32Array,
     negativeScale: boolean,
     materialIndex: number | null,
+    skinArmatureObjectIndex: number | null,
+    localMin: [number, number, number],
+    localSize: [number, number, number],
     pos: Float32Array,
     norm: Float32Array,
     uv: Float32Array,
+    joints: Float32Array | null,
+    weights: Float32Array | null,
     idx: Uint32Array,
     wireIdx: Uint32Array,
     worldCenter: Vec3,
@@ -456,6 +613,27 @@ export class WebGL2Renderer {
     gl.enableVertexAttribArray(2);
     gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 0, 0);
 
+    let vboJoints: WebGLBuffer | null = null;
+    let vboWeights: WebGLBuffer | null = null;
+    if (joints && weights) {
+      vboJoints = gl.createBuffer()!;
+      gl.bindBuffer(gl.ARRAY_BUFFER, vboJoints);
+      gl.bufferData(gl.ARRAY_BUFFER, joints, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(3);
+      gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 0, 0);
+
+      vboWeights = gl.createBuffer()!;
+      gl.bindBuffer(gl.ARRAY_BUFFER, vboWeights);
+      gl.bufferData(gl.ARRAY_BUFFER, weights, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(4);
+      gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 0, 0);
+    } else {
+      gl.disableVertexAttribArray(3);
+      gl.disableVertexAttribArray(4);
+      gl.vertexAttrib4f(3, 0, 0, 0, 0);
+      gl.vertexAttrib4f(4, 1, 0, 0, 0);
+    }
+
     const eboTri = gl.createBuffer()!;
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, eboTri);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
@@ -468,6 +646,14 @@ export class WebGL2Renderer {
     gl.bindBuffer(gl.ARRAY_BUFFER, vboPos);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    if (vboJoints && vboWeights) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, vboJoints);
+      gl.enableVertexAttribArray(3);
+      gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vboWeights);
+      gl.enableVertexAttribArray(4);
+      gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 0, 0);
+    }
     const eboWire = gl.createBuffer()!;
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, eboWire);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, wireIdx, gl.STATIC_DRAW);
@@ -481,11 +667,17 @@ export class WebGL2Renderer {
       normalMatrix: mat3NormalFromMat4(matrixWorld),
       negativeScale,
       materialIndex,
+      skinArmatureObjectIndex,
+      bonePalette: null,
+      localMin,
+      localSize,
       vao,
       wireVao,
       vboPos,
       vboNorm,
       vboUv,
+      vboJoints,
+      vboWeights,
       eboTri,
       eboWire,
       idxCount: idx.length,
@@ -503,6 +695,8 @@ export class WebGL2Renderer {
       gl.deleteBuffer(dc.vboPos);
       gl.deleteBuffer(dc.vboNorm);
       gl.deleteBuffer(dc.vboUv);
+      if (dc.vboJoints) gl.deleteBuffer(dc.vboJoints);
+      if (dc.vboWeights) gl.deleteBuffer(dc.vboWeights);
       gl.deleteBuffer(dc.eboTri);
       gl.deleteBuffer(dc.eboWire);
     }
@@ -527,6 +721,11 @@ export class WebGL2Renderer {
       if (m.roughnessTexture !== null) needed.add(m.roughnessTexture);
       if (m.normalTexture !== null) needed.add(m.normalTexture);
       if (m.emissiveTexture !== null) needed.add(m.emissiveTexture);
+      if (m.shaderGraph) {
+        for (const tid of m.shaderGraph.textures) {
+          needed.add(tid);
+        }
+      }
     }
 
     for (const id of needed) {
@@ -708,6 +907,39 @@ export class WebGL2Renderer {
     }
   }
 
+  private getGraphProgram(mat: MaterialData): ProgramBundle {
+    const g = mat.shaderGraph;
+    if (!g || !g.glsl) return this.pbrProg;
+    const key = `${g.textures.length}:${g.glsl}`;
+    if (this.graphProgs.has(key)) {
+      return this.graphProgs.get(key) ?? this.pbrProg;
+    }
+    const fragSrc = buildGraphPbrFragmentShader(g.glsl, g.textures.length);
+    const uniformNames = [...PBR_UNIFORMS];
+    for (let i = 0; i < g.textures.length; i++) {
+      uniformNames.push(`uGTex${i}`);
+    }
+    try {
+      const bundle = compileProgram(this.gl, MESH_VERT, fragSrc, uniformNames);
+      this.graphProgs.set(key, bundle);
+      return bundle;
+    } catch {
+      // Safe fallback to standard PBR if a GPU driver rejects a generated shader
+      this.graphProgs.set(key, null);
+      return this.pbrProg;
+    }
+  }
+
+  private uploadSkinUniforms(prog: ProgramBundle, dc: GpuDrawCall): void {
+    const gl = this.gl;
+    if (dc.bonePalette && dc.vboJoints && dc.vboWeights) {
+      gl.uniform1i(prog.uniforms["uSkinned"], 1);
+      gl.uniformMatrix4fv(prog.uniforms["uBoneMatrices"], false, dc.bonePalette);
+    } else {
+      gl.uniform1i(prog.uniforms["uSkinned"], 0);
+    }
+  }
+
   private renderClay(view: Float32Array, proj: Float32Array, eye: Vec3): void {
     const gl = this.gl;
     gl.disable(gl.BLEND);
@@ -723,6 +955,7 @@ export class WebGL2Renderer {
       gl.frontFace(dc.negativeScale ? gl.CW : gl.CCW);
       gl.uniformMatrix4fv(this.clayProg.uniforms["uModel"], false, dc.matrixWorld);
       gl.uniformMatrix3fv(this.clayProg.uniforms["uNormalMat"], false, dc.normalMatrix);
+      this.uploadSkinUniforms(this.clayProg, dc);
       gl.bindVertexArray(dc.vao);
       gl.drawElements(gl.TRIANGLES, dc.idxCount, gl.UNSIGNED_INT, 0);
     }
@@ -733,12 +966,8 @@ export class WebGL2Renderer {
   private renderPbr(view: Float32Array, proj: Float32Array, eye: Vec3): void {
     const gl = this.gl;
     gl.disable(gl.CULL_FACE);
-    gl.useProgram(this.pbrProg.program);
-    gl.uniformMatrix4fv(this.pbrProg.uniforms["uView"], false, view);
-    gl.uniformMatrix4fv(this.pbrProg.uniforms["uProj"], false, proj);
-    gl.uniform3fv(this.pbrProg.uniforms["uCameraPos"], eye);
 
-    // Upload up to 4 scene lights
+    // Prepare up to 4 scene lights once per frame
     const count = Math.min(this.lights.length, 4);
     const posDir = new Float32Array(16);
     const colEnergy = new Float32Array(16);
@@ -746,7 +975,6 @@ export class WebGL2Renderer {
       const l = this.lights[i];
       const m = l.matrixWorld;
       if (l.kind === "sun") {
-        // Light emits along local -Z -> direction toward light is local +Z = (m[8], m[9], m[10])
         posDir[i * 4] = m[8];
         posDir[i * 4 + 1] = m[9];
         posDir[i * 4 + 2] = m[10];
@@ -762,19 +990,23 @@ export class WebGL2Renderer {
       colEnergy[i * 4 + 2] = l.color[2];
       colEnergy[i * 4 + 3] = l.energy;
     }
-    gl.uniform1i(this.pbrProg.uniforms["uLightCount"], count);
-    gl.uniform4fv(this.pbrProg.uniforms["uLightPosDir"], posDir);
-    gl.uniform4fv(this.pbrProg.uniforms["uLightColorEnergy"], colEnergy);
 
-    const bindTex = (unit: number, texId: number | null, hasLoc: string, samplerLoc: string) => {
+    let activeProg: ProgramBundle | null = null;
+    const bindTex = (
+      prog: ProgramBundle,
+      unit: number,
+      texId: number | null,
+      hasLoc: string,
+      samplerLoc: string
+    ) => {
       const tex = texId !== null ? this.textures.get(texId) : undefined;
       if (tex) {
         gl.activeTexture(gl.TEXTURE0 + unit);
         gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.uniform1i(this.pbrProg.uniforms[samplerLoc], unit);
-        gl.uniform1i(this.pbrProg.uniforms[hasLoc], 1);
+        gl.uniform1i(prog.uniforms[samplerLoc], unit);
+        gl.uniform1i(prog.uniforms[hasLoc], 1);
       } else {
-        gl.uniform1i(this.pbrProg.uniforms[hasLoc], 0);
+        gl.uniform1i(prog.uniforms[hasLoc], 0);
       }
     };
 
@@ -785,6 +1017,18 @@ export class WebGL2Renderer {
           ? this.materials[dc.materialIndex]
           : DEFAULT_MAT;
 
+      const prog = this.getGraphProgram(mat);
+      if (prog !== activeProg) {
+        activeProg = prog;
+        gl.useProgram(prog.program);
+        gl.uniformMatrix4fv(prog.uniforms["uView"], false, view);
+        gl.uniformMatrix4fv(prog.uniforms["uProj"], false, proj);
+        gl.uniform3fv(prog.uniforms["uCameraPos"], eye);
+        gl.uniform1i(prog.uniforms["uLightCount"], count);
+        gl.uniform4fv(prog.uniforms["uLightPosDir"], posDir);
+        gl.uniform4fv(prog.uniforms["uLightColorEnergy"], colEnergy);
+      }
+
       if (mat.alpha < 0.999) {
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -793,18 +1037,32 @@ export class WebGL2Renderer {
       }
 
       gl.frontFace(dc.negativeScale ? gl.CW : gl.CCW);
-      gl.uniformMatrix4fv(this.pbrProg.uniforms["uModel"], false, dc.matrixWorld);
-      gl.uniformMatrix3fv(this.pbrProg.uniforms["uNormalMat"], false, dc.normalMatrix);
-      gl.uniform4fv(this.pbrProg.uniforms["uBaseColor"], mat.baseColor);
-      gl.uniform1f(this.pbrProg.uniforms["uMetallic"], mat.metallic);
-      gl.uniform1f(this.pbrProg.uniforms["uRoughness"], mat.roughness);
-      gl.uniform3fv(this.pbrProg.uniforms["uEmissive"], mat.emissive);
+      gl.uniformMatrix4fv(prog.uniforms["uModel"], false, dc.matrixWorld);
+      gl.uniformMatrix3fv(prog.uniforms["uNormalMat"], false, dc.normalMatrix);
+      gl.uniform3fv(prog.uniforms["uLocalMin"], dc.localMin);
+      gl.uniform3fv(prog.uniforms["uLocalSize"], dc.localSize);
+      this.uploadSkinUniforms(prog, dc);
+      gl.uniform4fv(prog.uniforms["uBaseColor"], mat.baseColor);
+      gl.uniform1f(prog.uniforms["uMetallic"], mat.metallic);
+      gl.uniform1f(prog.uniforms["uRoughness"], mat.roughness);
+      gl.uniform3fv(prog.uniforms["uEmissive"], mat.emissive);
 
-      bindTex(0, mat.baseColorTexture, "uHasBaseColorTex", "uBaseColorTex");
-      bindTex(1, mat.metallicTexture, "uHasMetallicTex", "uMetallicTex");
-      bindTex(2, mat.roughnessTexture, "uHasRoughnessTex", "uRoughnessTex");
-      bindTex(3, mat.normalTexture, "uHasNormalTex", "uNormalTex");
-      bindTex(4, mat.emissiveTexture, "uHasEmissiveTex", "uEmissiveTex");
+      bindTex(prog, 0, mat.baseColorTexture, "uHasBaseColorTex", "uBaseColorTex");
+      bindTex(prog, 1, mat.metallicTexture, "uHasMetallicTex", "uMetallicTex");
+      bindTex(prog, 2, mat.roughnessTexture, "uHasRoughnessTex", "uRoughnessTex");
+      bindTex(prog, 3, mat.normalTexture, "uHasNormalTex", "uNormalTex");
+      bindTex(prog, 4, mat.emissiveTexture, "uHasEmissiveTex", "uEmissiveTex");
+
+      if (mat.shaderGraph && mat.shaderGraph.textures.length > 0) {
+        for (let gi = 0; gi < mat.shaderGraph.textures.length; gi++) {
+          const tid = mat.shaderGraph.textures[gi];
+          const tex = this.textures.get(tid);
+          const unit = 5 + gi;
+          gl.activeTexture(gl.TEXTURE0 + unit);
+          gl.bindTexture(gl.TEXTURE_2D, tex ?? null);
+          gl.uniform1i(prog.uniforms[`uGTex${gi}`], unit);
+        }
+      }
 
       gl.bindVertexArray(dc.vao);
       gl.drawElements(gl.TRIANGLES, dc.idxCount, gl.UNSIGNED_INT, 0);
@@ -829,6 +1087,7 @@ export class WebGL2Renderer {
       gl.frontFace(dc.negativeScale ? gl.CW : gl.CCW);
       gl.uniformMatrix4fv(this.silhouetteProg.uniforms["uModel"], false, dc.matrixWorld);
       gl.uniformMatrix3fv(this.silhouetteProg.uniforms["uNormalMat"], false, dc.normalMatrix);
+      this.uploadSkinUniforms(this.silhouetteProg, dc);
       gl.bindVertexArray(dc.vao);
       gl.drawElements(gl.TRIANGLES, dc.idxCount, gl.UNSIGNED_INT, 0);
     }
@@ -844,6 +1103,7 @@ export class WebGL2Renderer {
     for (const dc of this.drawCalls) {
       if (!dc.visible || dc.wireIdxCount === 0) continue;
       gl.uniformMatrix4fv(this.wireProg.uniforms["uModel"], false, dc.matrixWorld);
+      this.uploadSkinUniforms(this.wireProg, dc);
       gl.bindVertexArray(dc.wireVao);
       gl.drawElements(gl.LINES, dc.wireIdxCount, gl.UNSIGNED_INT, 0);
     }
@@ -854,8 +1114,23 @@ export class WebGL2Renderer {
   }
 
   private startLoop(): void {
-    const tick = () => {
+    const tick = (now: number) => {
       if (this.disposed) return;
+      if (this.isPlaying && this.animator && this.animator.hasAnimation) {
+        const dt = Math.min((now - (this.lastTickMs || now)) * 0.001, 0.1);
+        this.lastTickMs = now;
+        const span = Math.max(1, this.animator.frameEnd - this.animator.frameStart);
+        let next = this.currentFrame + dt * this.animator.fps;
+        if (next > this.animator.frameEnd) {
+          next = this.animator.frameStart + ((next - this.animator.frameStart) % span);
+        }
+        this.currentFrame = next;
+        this.applyAnimationFrame(next);
+        this.onFrameChange?.(next);
+        this.dirty = true;
+      } else {
+        this.lastTickMs = now;
+      }
       if (this.dirty) {
         this.dirty = false;
         this.render();

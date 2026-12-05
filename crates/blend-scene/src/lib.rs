@@ -1,11 +1,13 @@
 //! `blend-scene`: Version-aware `.blend` SceneIR extractor and diagnostics engine.
 
+pub mod anim;
 pub mod curve;
 pub mod extract;
 pub mod ir;
 pub mod material;
 pub mod mesh;
 pub mod modifier;
+pub mod shader_graph;
 
 pub use extract::extract_scene;
 pub use ir::*;

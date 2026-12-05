@@ -206,7 +206,7 @@ struct RefMetadata {
     objects: Vec<RefObject>,
 }
 
-const SUPPORTED_MODIFIERS: &[&str] = &["MIRROR", "ARRAY", "SOLIDIFY", "SUBSURF", "BEVEL"];
+const SUPPORTED_MODIFIERS: &[&str] = &["MIRROR", "ARRAY", "SOLIDIFY", "SUBSURF", "BEVEL", "ARMATURE"];
 
 fn expected_skipped_modifiers(meta: &RefMetadata) -> Vec<(&str, &str, &str, usize)> {
     let mut out = Vec::new();
@@ -420,11 +420,43 @@ fn cmd_corpus_test(dir: &Path) -> Result<(), String> {
             ));
         }
         if meta.fixture == "07_missing_texture_and_procedural_shader" {
-            if diag.unsupported_shader_nodes.is_empty() {
-                errs.push("expected unsupported shader node (ShaderNodeTexNoise)".into());
+            // ShaderNodeTexNoise is now transpiled into GLSL in Milestone 4!
+            if !eval.manifest.materials.iter().any(|m| m.shader_graph.is_some()) {
+                errs.push("expected transpiled shader_graph for ShaderNodeTexNoise".into());
             }
             if diag.missing_external_files.is_empty() {
                 errs.push("expected missing external texture file".into());
+            }
+        }
+        if meta.fixture == "21_m4_procedural_shader_graph" {
+            let graph_mats = eval
+                .manifest
+                .materials
+                .iter()
+                .filter(|m| m.shader_graph.is_some())
+                .count();
+            if graph_mats != 2 {
+                errs.push(format!("expected 2 transpiled shader graphs, got {graph_mats}"));
+            }
+        }
+        if meta.fixture == "22_m4_keyframe_animation" {
+            if eval.manifest.actions.is_empty() || eval.manifest.timeline.is_none() {
+                errs.push("expected extracted action and timeline".into());
+            }
+        }
+        if meta.fixture == "23_m4_armature_skinning" {
+            let skinned = eval
+                .manifest
+                .draw_calls
+                .iter()
+                .filter(|dc| {
+                    dc.skin_armature_object_index.is_some()
+                        && dc.primitive.joints_offset.is_some()
+                        && dc.primitive.weights_offset.is_some()
+                })
+                .count();
+            if skinned == 0 || eval.manifest.armatures.is_empty() || eval.manifest.actions.is_empty() {
+                errs.push("expected skinned draw call, armature, and pose action".into());
             }
         }
 
