@@ -1,0 +1,13 @@
+[package]
+name = "blend-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native CLI for inspecting .blend files, dumping SceneIR, exporting GLB, and running corpus parity tests"
+
+[dependencies]
+blend-dna.workspace = true
+blend-scene.workspace = true
+blend-eval.workspace = true
+serde.workspace = true
+serde_json.workspace = true

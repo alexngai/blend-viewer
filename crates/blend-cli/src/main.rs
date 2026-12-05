@@ -1,0 +1,405 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::Path;
+use std::process;
+use std::time::Instant;
+
+use blend_dna::{BlendFile, ParseOptions};
+use blend_eval::{evaluate_scene, export_glb, EvalOptions};
+use blend_scene::extract_scene;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize)]
+struct InspectReport {
+    path: String,
+    compression: String,
+    format_version: u8,
+    bhead_kind: String,
+    endianness: String,
+    pointer_size: usize,
+    blender_version: String,
+    decompressed_bytes: usize,
+    total_blocks: usize,
+    sdna_structs: usize,
+    thumbnail: Option<(u32, u32)>,
+    block_counts: BTreeMap<String, usize>,
+    scenes: Vec<String>,
+    objects: Vec<String>,
+    meshes: Vec<String>,
+    materials: Vec<String>,
+    images: Vec<String>,
+    libraries: Vec<String>,
+}
+
+fn cmd_inspect(path: &Path, json: bool, sdna_filter: Option<&str>) -> Result<(), String> {
+    let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let file = BlendFile::parse(&bytes, &ParseOptions::default())
+        .map_err(|e| format!("parse error in {}: {e}", path.display()))?;
+
+    if let Some(struct_name) = sdna_filter {
+        let sdef = file
+            .sdna()
+            .struct_by_name(struct_name)
+            .ok_or_else(|| format!("SDNA struct '{struct_name}' not found"))?;
+        println!(
+            "struct {} (size = {} bytes, idx = {}):",
+            sdef.name, sdef.size, sdef.index
+        );
+        for f in &sdef.fields {
+            println!(
+                "  +{:4} ({:4} B)  {:24} {}",
+                f.offset, f.size, f.type_name, f.raw_name
+            );
+        }
+        return Ok(());
+    }
+
+    let mut block_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for b in file.blocks() {
+        *block_counts.entry(b.code_str()).or_insert(0) += 1;
+    }
+
+    let collect_names = |code: &[u8; 4]| -> Vec<String> {
+        file.blocks_by_code(code)
+            .filter_map(|bid| file.block_view(bid)?.id_name())
+            .collect()
+    };
+
+    let report = InspectReport {
+        path: path.display().to_string(),
+        compression: format!("{:?}", file.compression()).to_lowercase(),
+        format_version: file.header().format_version as u8,
+        bhead_kind: format!("{:?}", file.header().bhead_kind),
+        endianness: format!("{:?}", file.header().endianness).to_lowercase(),
+        pointer_size: file.header().pointer_size,
+        blender_version: file.full_version_string(),
+        decompressed_bytes: file.decompressed_len(),
+        total_blocks: file.blocks().len(),
+        sdna_structs: file.sdna().structs.len(),
+        thumbnail: file.thumbnail().map(|t| (t.width, t.height)),
+        block_counts,
+        scenes: collect_names(b"SC\0\0"),
+        objects: collect_names(b"OB\0\0"),
+        meshes: collect_names(b"ME\0\0"),
+        materials: collect_names(b"MA\0\0"),
+        images: collect_names(b"IM\0\0"),
+        libraries: collect_names(b"LI\0\0"),
+    };
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "{} | Blender {} | v{} {:?} ({}B ptr, {}) | compression: {} | {} bytes | {} blocks | {} SDNA structs",
+            report.path,
+            report.blender_version,
+            report.format_version,
+            report.bhead_kind,
+            report.pointer_size,
+            report.endianness,
+            report.compression,
+            report.decompressed_bytes,
+            report.total_blocks,
+            report.sdna_structs
+        );
+        if let Some((w, h)) = report.thumbnail {
+            println!("  thumbnail: {w}x{h} RGBA");
+        }
+        println!("  scenes   ({}): {:?}", report.scenes.len(), report.scenes);
+        println!("  objects  ({}): {:?}", report.objects.len(), report.objects);
+        println!("  meshes   ({}): {:?}", report.meshes.len(), report.meshes);
+        println!(
+            "  materials({}): {:?}",
+            report.materials.len(),
+            report.materials
+        );
+        println!("  images   ({}): {:?}", report.images.len(), report.images);
+        if !report.libraries.is_empty() {
+            println!(
+                "  libraries({}): {:?}",
+                report.libraries.len(),
+                report.libraries
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn cmd_dump_ir(path: &Path) -> Result<(), String> {
+    let t0 = Instant::now();
+    let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let file = BlendFile::parse(&bytes, &ParseOptions::default())
+        .map_err(|e| format!("parse error: {e}"))?;
+    let ir = extract_scene(&file, t0.elapsed().as_secs_f64() * 1000.0);
+    let eval = evaluate_scene(ir, &EvalOptions::default());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&eval.manifest).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn cmd_export_glb(in_path: &Path, out_path: &Path) -> Result<(), String> {
+    let t0 = Instant::now();
+    let bytes =
+        fs::read(in_path).map_err(|e| format!("failed to read {}: {e}", in_path.display()))?;
+    let file = BlendFile::parse(&bytes, &ParseOptions::default())
+        .map_err(|e| format!("parse error: {e}"))?;
+    let ir = extract_scene(&file, t0.elapsed().as_secs_f64() * 1000.0);
+    let eval = evaluate_scene(ir, &EvalOptions::default());
+    let glb = export_glb(&eval);
+    fs::write(out_path, &glb)
+        .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+    println!(
+        "Exported {} ({} bytes, {} draw calls, {} triangles, {:.2} ms)",
+        out_path.display(),
+        glb.len(),
+        eval.manifest.draw_calls.len(),
+        eval.manifest.diagnostics.stats.triangles,
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct RefBbox {
+    min: [f32; 3],
+    max: [f32; 3],
+}
+
+#[derive(Deserialize)]
+struct RefModifier {
+    name: String,
+    #[serde(rename = "type")]
+    mod_type: String,
+    show_viewport: bool,
+}
+
+#[derive(Deserialize)]
+struct RefObject {
+    name: String,
+    #[serde(rename = "type")]
+    obj_type: String,
+    modifiers: Vec<RefModifier>,
+}
+
+#[derive(Deserialize)]
+struct RefMetadata {
+    fixture: String,
+    object_count: usize,
+    total_base_triangles: usize,
+    world_bbox_yup: Option<RefBbox>,
+    objects: Vec<RefObject>,
+}
+
+fn cmd_corpus_test(dir: &Path) -> Result<(), String> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| format!("failed to read {}: {e}", dir.display()))?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".ref.json"))
+        })
+        .collect();
+    entries.sort();
+
+    if entries.is_empty() {
+        return Err(format!("no .ref.json fixtures found in {}", dir.display()));
+    }
+
+    let mut passed = 0usize;
+    let mut failures = Vec::new();
+
+    for ref_path in entries {
+        let ref_text = fs::read_to_string(&ref_path)
+            .map_err(|e| format!("read {}: {e}", ref_path.display()))?;
+        let meta: RefMetadata = serde_json::from_str(&ref_text)
+            .map_err(|e| format!("parse {}: {e}", ref_path.display()))?;
+
+        let blend_path = dir.join(format!("{}.blend", meta.fixture));
+        let t0 = Instant::now();
+        let bytes = fs::read(&blend_path)
+            .map_err(|e| format!("read {}: {e}", blend_path.display()))?;
+        let file = BlendFile::parse(&bytes, &ParseOptions::default())
+            .map_err(|e| format!("parse {}: {e}", blend_path.display()))?;
+        let ir = extract_scene(&file, t0.elapsed().as_secs_f64() * 1000.0);
+        let eval = evaluate_scene(ir, &EvalOptions::default());
+        let diag = &eval.manifest.diagnostics;
+
+        let mut errs = Vec::new();
+
+        // Check linked library special case (linked objects are not in local OB blocks)
+        let is_linked_fixture = meta.fixture.contains("linked_library");
+        if !is_linked_fixture {
+            if eval.manifest.objects.len() != meta.object_count {
+                errs.push(format!(
+                    "object_count {} != expected {}",
+                    eval.manifest.objects.len(),
+                    meta.object_count
+                ));
+            }
+            if diag.stats.triangles != meta.total_base_triangles {
+                errs.push(format!(
+                    "triangles {} != expected {}",
+                    diag.stats.triangles, meta.total_base_triangles
+                ));
+            }
+            if let (Some(actual), Some(expected)) = (&eval.manifest.world_aabb, &meta.world_bbox_yup)
+            {
+                for i in 0..3 {
+                    let d_min = (actual.min[i] - expected.min[i]).abs();
+                    let d_max = (actual.max[i] - expected.max[i]).abs();
+                    if d_min > 1e-4 || d_max > 1e-4 {
+                        errs.push(format!(
+                            "bbox axis {i} mismatch: actual=[{}, {}] expected=[{}, {}]",
+                            actual.min[i], actual.max[i], expected.min[i], expected.max[i]
+                        ));
+                    }
+                }
+            } else if meta.world_bbox_yup.is_some() {
+                errs.push("missing world_aabb".into());
+            }
+        } else if diag.missing_external_files.is_empty() {
+            errs.push("expected linked library to be reported in missingExternalFiles".into());
+        }
+
+        // Verify viewport-enabled modifiers match diagnostics (names & exact types)
+        let expected_active_mods: Vec<(&str, &str, &str)> = meta
+            .objects
+            .iter()
+            .flat_map(|o| {
+                o.modifiers
+                    .iter()
+                    .filter(|m| m.show_viewport)
+                    .map(move |m| (o.name.as_str(), m.name.as_str(), m.mod_type.as_str()))
+            })
+            .collect();
+        let actual_mods: Vec<(&str, &str, &str)> = diag
+            .unsupported_modifiers
+            .iter()
+            .map(|m| {
+                (
+                    m.object_name.as_str(),
+                    m.modifier_name.as_str(),
+                    m.modifier_type.as_str(),
+                )
+            })
+            .collect();
+        if actual_mods != expected_active_mods {
+            errs.push(format!(
+                "unsupported_modifiers {:?} != expected {:?}",
+                actual_mods, expected_active_mods
+            ));
+        }
+
+        // Verify specific fixture diagnostic expectations
+        if meta.fixture == "05_pbr_packed_textures" && diag.stats.packed_images != 1 {
+            errs.push(format!(
+                "expected 1 packed image, got {}",
+                diag.stats.packed_images
+            ));
+        }
+        if meta.fixture == "07_missing_texture_and_procedural_shader" {
+            if diag.unsupported_shader_nodes.is_empty() {
+                errs.push("expected unsupported shader node (ShaderNodeTexNoise)".into());
+            }
+            if diag.missing_external_files.is_empty() {
+                errs.push("expected missing external texture file".into());
+            }
+        }
+        if meta.fixture == "09_unsupported_objects_and_lights" {
+            let expected_unsup = meta
+                .objects
+                .iter()
+                .filter(|o| !matches!(o.obj_type.as_str(), "MESH" | "CAMERA" | "LIGHT" | "EMPTY"))
+                .count();
+            if diag.unsupported_object_types.len() != expected_unsup {
+                errs.push(format!(
+                    "unsupported_object_types {} != expected {}",
+                    diag.unsupported_object_types.len(),
+                    expected_unsup
+                ));
+            }
+        }
+
+        if errs.is_empty() {
+            passed += 1;
+            println!(
+                "  [PASS] {:42} | {:4} tris | {:2} objs | {:2} mats | {:1} imgs | fidelity={:?} | {:.2} ms",
+                meta.fixture,
+                diag.stats.triangles,
+                diag.stats.objects,
+                diag.stats.materials,
+                diag.stats.packed_images,
+                diag.fidelity,
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        } else {
+            println!("  [FAIL] {:42} | {}", meta.fixture, errs.join("; "));
+            failures.push(format!("{}: {}", meta.fixture, errs.join("; ")));
+        }
+    }
+
+    // Also verify gzipped variant parity (01_cube_raw.blend.gz)
+    let gz_path = dir.join("01_cube_raw.blend.gz");
+    if gz_path.exists() {
+        let bytes = fs::read(&gz_path).map_err(|e| e.to_string())?;
+        let file = BlendFile::parse(&bytes, &ParseOptions::default()).map_err(|e| e.to_string())?;
+        let ir = extract_scene(&file, 0.0);
+        let eval = evaluate_scene(ir, &EvalOptions::default());
+        if eval.manifest.diagnostics.stats.triangles == 12 {
+            passed += 1;
+            println!("  [PASS] {:42} |   12 tris | gzip verified", "01_cube_raw.blend.gz");
+        } else {
+            failures.push("01_cube_raw.blend.gz triangle mismatch".into());
+        }
+    }
+
+    println!("\nCorpus parity result: {passed} passed, {} failed", failures.len());
+    if !failures.is_empty() {
+        return Err(failures.join("\n"));
+    }
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 3 {
+        eprintln!(
+            "Usage:\n  blend-cli inspect <file.blend> [--json] [--sdna <StructName>]\n  blend-cli dump-ir <file.blend>\n  blend-cli export-glb <in.blend> <out.glb>\n  blend-cli corpus-test <fixtures_dir>"
+        );
+        process::exit(2);
+    }
+    let res = match args[1].as_str() {
+        "inspect" => {
+            let path = Path::new(&args[2]);
+            let json = args.iter().any(|a| a == "--json");
+            let sdna_filter = args
+                .windows(2)
+                .find(|w| w[0] == "--sdna")
+                .map(|w| w[1].as_str());
+            cmd_inspect(path, json, sdna_filter)
+        }
+        "dump-ir" => cmd_dump_ir(Path::new(&args[2])),
+        "export-glb" => {
+            if args.len() < 4 {
+                Err("export-glb requires <in.blend> <out.glb>".into())
+            } else {
+                cmd_export_glb(Path::new(&args[2]), Path::new(&args[3]))
+            }
+        }
+        "corpus-test" => cmd_corpus_test(Path::new(&args[2])),
+        other => Err(format!("unknown subcommand '{other}'")),
+    };
+    if let Err(e) = res {
+        eprintln!("error: {e}");
+        process::exit(1);
+    }
+}

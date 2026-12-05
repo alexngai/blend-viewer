@@ -1,0 +1,23 @@
+{
+  "name": "blend-viewer",
+  "version": "0.1.0",
+  "description": "Embeddable pure-Rust/WASM + WebGL2 <blend-viewer> web component for .blend files",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "main": "dist/blend-viewer.js",
+  "module": "dist/blend-viewer.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "wasm"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "esbuild src/index.ts --bundle --format=esm --minify --sourcemap --outfile=dist/blend-viewer.js && tsc --emitDeclarationOnly --declaration --outDir dist",
+    "test": "node test/smoke.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.2"
+  }
+}

@@ -1,0 +1,150 @@
+export type CompressionKind = "none" | "gzip" | "zstd";
+export type FidelityLevel = "full" | "partial" | "base-only";
+export type ShadingMode = "auto" | "wireframe" | "clay" | "material";
+export type ResolvedShadingMode = "wireframe" | "clay" | "material";
+
+export interface SceneDiagnostics {
+  blenderVersion: string;
+  fileFormatVersion: 0 | 1;
+  compression: CompressionKind;
+  fidelity: FidelityLevel;
+  stats: {
+    objects: number;
+    meshes: number;
+    triangles: number;
+    materials: number;
+    packedImages: number;
+    parseMs: number;
+  };
+  unsupportedModifiers: Array<{
+    objectName: string;
+    modifierName: string;
+    modifierType: string;
+    stackIndex: number;
+  }>;
+  unsupportedObjectTypes: Array<{
+    objectName: string;
+    type: string;
+  }>;
+  unsupportedShaderNodes: Array<{
+    materialName: string;
+    nodeIdname: string;
+  }>;
+  missingExternalFiles: string[];
+  truncatedByBudget: boolean;
+}
+
+export interface Aabb {
+  min: [number, number, number];
+  max: [number, number, number];
+}
+
+export interface CollectionNode {
+  name: string;
+  visible: boolean;
+  objectIndices: number[];
+  children: CollectionNode[];
+}
+
+export interface ManifestObject {
+  index: number;
+  name: string;
+  kind: "MESH" | "CAMERA" | "LIGHT" | "EMPTY" | "UNSUPPORTED";
+  blenderTypeName: string;
+  visible: boolean;
+  drawCallIndices: number[];
+  instanceCollection: string | null;
+}
+
+export interface PrimitiveBufferDesc {
+  materialSlot: number;
+  posOffset: number;
+  normOffset: number;
+  uvOffset: number;
+  idxOffset: number;
+  wireIdxOffset: number;
+  vertCount: number;
+  idxCount: number;
+  wireIdxCount: number;
+  localAabb: Aabb;
+}
+
+export interface DrawCallDesc {
+  objectIndex: number;
+  objectName: string;
+  visible: boolean;
+  matrixWorld: number[];
+  negativeScale: boolean;
+  materialIndex: number | null;
+  primitive: PrimitiveBufferDesc;
+}
+
+export interface MaterialData {
+  name: string;
+  useNodes: boolean;
+  baseColor: [number, number, number, number];
+  metallic: number;
+  roughness: number;
+  emissive: [number, number, number];
+  alpha: number;
+  baseColorTexture: number | null;
+  metallicTexture: number | null;
+  roughnessTexture: number | null;
+  emissiveTexture: number | null;
+  normalTexture: number | null;
+  alphaTexture: number | null;
+}
+
+export interface ManifestImage {
+  id: number;
+  name: string;
+  mimeType: string;
+  byteLen: number;
+}
+
+export interface ManifestCamera {
+  name: string;
+  objectName: string;
+  projection: "perspective" | "orthographic";
+  lensMm: number;
+  sensorWidthMm: number;
+  orthoScale: number;
+  clipStart: number;
+  clipEnd: number;
+  matrixWorld: number[];
+}
+
+export interface ManifestLight {
+  name: string;
+  objectName: string;
+  kind: "point" | "sun" | "spot" | "area";
+  color: [number, number, number];
+  energy: number;
+  spotSizeRad: number;
+  matrixWorld: number[];
+}
+
+export interface ManifestThumbnail {
+  width: number;
+  height: number;
+}
+
+export interface ViewerManifest {
+  sceneName: string;
+  activeCamera: number | null;
+  worldAabb: Aabb | null;
+  rootCollection: CollectionNode;
+  objects: ManifestObject[];
+  drawCalls: DrawCallDesc[];
+  materials: MaterialData[];
+  packedImages: ManifestImage[];
+  cameras: ManifestCamera[];
+  lights: ManifestLight[];
+  thumbnail: ManifestThumbnail | null;
+  diagnostics: SceneDiagnostics;
+}
+
+export interface LoadOptions {
+  maxDecompressedBytes?: number;
+  maxTriangles?: number;
+}

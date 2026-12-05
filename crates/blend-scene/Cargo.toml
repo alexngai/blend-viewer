@@ -1,0 +1,10 @@
+[package]
+name = "blend-scene"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Version-aware Blender SceneIR extractor and SceneDiagnostics"
+
+[dependencies]
+blend-dna.workspace = true
+serde.workspace = true

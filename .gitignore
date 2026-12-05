@@ -1,0 +1,8 @@
+/target
+node_modules
+dist
+packages/blend-viewer/dist
+packages/blend-viewer/wasm
+fixtures/generated
+*.wasm.map
+.DS_Store

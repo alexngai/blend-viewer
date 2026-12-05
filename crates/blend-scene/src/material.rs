@@ -1,0 +1,410 @@
+//! Material & Principled BSDF fast-path extractor plus zero-decode `PackedFile` image capture.
+
+use std::collections::HashMap;
+
+use blend_dna::{BlendFile, BlockId, StructView};
+
+use crate::ir::{MaterialData, PackedImageData, UnsupportedShaderNode};
+
+/// Tracks deduplicated materials and packed images while extracting a scene.
+pub struct MaterialContext {
+    pub materials: Vec<MaterialData>,
+    pub packed_images: Vec<PackedImageData>,
+    pub unsupported_shader_nodes: Vec<UnsupportedShaderNode>,
+    pub missing_external_files: Vec<String>,
+    mat_map: HashMap<BlockId, usize>,
+    img_map: HashMap<BlockId, usize>,
+}
+
+impl MaterialContext {
+    pub fn new() -> Self {
+        Self {
+            materials: Vec::new(),
+            packed_images: Vec::new(),
+            unsupported_shader_nodes: Vec::new(),
+            missing_external_files: Vec::new(),
+            mat_map: HashMap::new(),
+            img_map: HashMap::new(),
+        }
+    }
+
+    pub fn resolve_material(&mut self, blend: &BlendFile<'_>, mat_bid: BlockId) -> usize {
+        if let Some(&idx) = self.mat_map.get(&mat_bid) {
+            return idx;
+        }
+        let mat = self.extract_material(blend, mat_bid);
+        let idx = self.materials.len();
+        self.materials.push(mat);
+        self.mat_map.insert(mat_bid, idx);
+        idx
+    }
+
+    fn extract_material(&mut self, blend: &BlendFile<'_>, mat_bid: BlockId) -> MaterialData {
+        let Some(view) = blend.block_view(mat_bid) else {
+            return MaterialData::default();
+        };
+        let name = view.id_name().unwrap_or_else(|| "Material".to_string());
+        let r = sanitize_unit(view.get_f32("r").unwrap_or(0.8));
+        let g = sanitize_unit(view.get_f32("g").unwrap_or(0.8));
+        let b = sanitize_unit(view.get_f32("b").unwrap_or(0.8));
+        let a = sanitize_unit(view.get_f32("a").or_else(|| view.get_f32("alpha")).unwrap_or(1.0));
+        let metallic = sanitize_unit(view.get_f32("metallic").unwrap_or(0.0));
+        let roughness = sanitize_unit(view.get_f32("roughness").unwrap_or(0.5));
+        let use_nodes = view.get_int_any("use_nodes").unwrap_or(0) != 0;
+
+        let mut mat = MaterialData {
+            name: name.clone(),
+            use_nodes,
+            base_color: [r, g, b, a],
+            metallic,
+            roughness,
+            emissive: [0.0, 0.0, 0.0],
+            alpha: a,
+            base_color_texture: None,
+            metallic_texture: None,
+            roughness_texture: None,
+            emissive_texture: None,
+            normal_texture: None,
+            alpha_texture: None,
+        };
+
+        if !use_nodes {
+            return mat;
+        }
+
+        let Some(ntree) = view.deref_struct("nodetree") else {
+            return mat;
+        };
+
+        // Collect all nodes keyed by BlockId and build incoming link map:
+        // tosock_block_id -> (fromnode_block_id, fromsock_block_id)
+        let mut nodes_by_bid: HashMap<BlockId, StructView<'_>> = HashMap::new();
+        let mut output_node_bid: Option<BlockId> = None;
+
+        for (nbid, nview) in ntree.iter_listbase("nodes") {
+            let idname = nview.get_str("idname").unwrap_or_default();
+            if idname == "ShaderNodeOutputMaterial" {
+                // Prefer active output (NODE_DO_OUTPUT = 1 << 7, or first found)
+                let flag = nview.get_int_any("flag").unwrap_or(0);
+                if output_node_bid.is_none() || (flag & 128) != 0 {
+                    output_node_bid = Some(nbid);
+                }
+            }
+            nodes_by_bid.insert(nbid, nview);
+        }
+
+        let mut incoming_by_socket: HashMap<BlockId, BlockId> = HashMap::new();
+        for (_lbid, lview) in ntree.iter_listbase("links") {
+            if let (Some(from_node), Some(to_sock)) =
+                (lview.deref_block("fromnode"), lview.deref_block("tosock"))
+            {
+                incoming_by_socket.insert(to_sock, from_node);
+            }
+        }
+
+        let Some(out_bid) = output_node_bid else {
+            return mat;
+        };
+        let Some(out_node) = nodes_by_bid.get(&out_bid) else {
+            return mat;
+        };
+
+        // Find the node linked into OutputMaterial's "Surface" input socket
+        let surface_node_bid = find_input_socket_link(out_node, "Surface", &incoming_by_socket);
+        let Some(surf_bid) = surface_node_bid else {
+            return mat;
+        };
+        let Some(surf_node) = nodes_by_bid.get(&surf_bid).copied() else {
+            return mat;
+        };
+
+        let surf_idname = surf_node.get_str("idname").unwrap_or_default();
+        match surf_idname.as_str() {
+            "ShaderNodeBsdfPrincipled" => {
+                self.extract_principled_bsdf(
+                    blend,
+                    &name,
+                    &surf_node,
+                    &nodes_by_bid,
+                    &incoming_by_socket,
+                    &mut mat,
+                );
+            }
+            "ShaderNodeBsdfDiffuse" => {
+                if let Some(rgba) = read_socket_rgba(&surf_node, "Color") {
+                    mat.base_color = rgba;
+                }
+                mat.roughness = read_socket_float(&surf_node, "Roughness").unwrap_or(0.8);
+                mat.metallic = 0.0;
+                if let Some(src_bid) =
+                    find_input_socket_link(&surf_node, "Color", &incoming_by_socket)
+                {
+                    mat.base_color_texture =
+                        self.resolve_texture_from_node(blend, &name, src_bid, &nodes_by_bid);
+                }
+            }
+            "ShaderNodeEmission" => {
+                let strength = read_socket_float(&surf_node, "Strength").unwrap_or(1.0);
+                if let Some(rgba) = read_socket_rgba(&surf_node, "Color") {
+                    mat.emissive = [rgba[0] * strength, rgba[1] * strength, rgba[2] * strength];
+                    mat.base_color = rgba;
+                }
+            }
+            other => {
+                self.unsupported_shader_nodes.push(UnsupportedShaderNode {
+                    material_name: name.clone(),
+                    node_idname: other.to_string(),
+                });
+            }
+        }
+
+        mat
+    }
+
+    fn extract_principled_bsdf(
+        &mut self,
+        blend: &BlendFile<'_>,
+        mat_name: &str,
+        node: &StructView<'_>,
+        nodes_by_bid: &HashMap<BlockId, StructView<'_>>,
+        incoming_by_socket: &HashMap<BlockId, BlockId>,
+        mat: &mut MaterialData,
+    ) {
+        // Defaults matched by socket NAME (resilient across Principled BSDF v1 -> v2 in Blender 4.0+)
+        if let Some(rgba) = read_socket_rgba(node, "Base Color") {
+            mat.base_color = rgba;
+        }
+        if let Some(m) = read_socket_float(node, "Metallic") {
+            mat.metallic = m.clamp(0.0, 1.0);
+        }
+        if let Some(r) = read_socket_float(node, "Roughness") {
+            mat.roughness = r.clamp(0.04, 1.0);
+        }
+        if let Some(alpha) = read_socket_float(node, "Alpha") {
+            mat.alpha = alpha.clamp(0.0, 1.0);
+            mat.base_color[3] = mat.alpha;
+        }
+        let em_strength = read_socket_float(node, "Emission Strength").unwrap_or(0.0);
+        if let Some(em) = read_socket_rgba(node, "Emission Color")
+            .or_else(|| read_socket_rgba(node, "Emission"))
+        {
+            if em_strength > 0.0 {
+                mat.emissive = [
+                    em[0] * em_strength,
+                    em[1] * em_strength,
+                    em[2] * em_strength,
+                ];
+            }
+        }
+
+        // Follow texture links on supported sockets
+        if let Some(src) = find_input_socket_link(node, "Base Color", incoming_by_socket) {
+            mat.base_color_texture =
+                self.resolve_texture_from_node(blend, mat_name, src, nodes_by_bid);
+        }
+        if let Some(src) = find_input_socket_link(node, "Metallic", incoming_by_socket) {
+            mat.metallic_texture =
+                self.resolve_texture_from_node(blend, mat_name, src, nodes_by_bid);
+        }
+        if let Some(src) = find_input_socket_link(node, "Roughness", incoming_by_socket) {
+            mat.roughness_texture =
+                self.resolve_texture_from_node(blend, mat_name, src, nodes_by_bid);
+        }
+        if let Some(src) = find_input_socket_link(node, "Emission Color", incoming_by_socket)
+            .or_else(|| find_input_socket_link(node, "Emission", incoming_by_socket))
+        {
+            mat.emissive_texture =
+                self.resolve_texture_from_node(blend, mat_name, src, nodes_by_bid);
+        }
+        if let Some(src) = find_input_socket_link(node, "Alpha", incoming_by_socket) {
+            mat.alpha_texture =
+                self.resolve_texture_from_node(blend, mat_name, src, nodes_by_bid);
+        }
+        if let Some(src) = find_input_socket_link(node, "Normal", incoming_by_socket) {
+            if let Some(nview) = nodes_by_bid.get(&src) {
+                let idname = nview.get_str("idname").unwrap_or_default();
+                if idname == "ShaderNodeNormalMap" {
+                    if let Some(img_node) =
+                        find_input_socket_link(nview, "Color", incoming_by_socket)
+                    {
+                        mat.normal_texture = self.resolve_texture_from_node(
+                            blend,
+                            mat_name,
+                            img_node,
+                            nodes_by_bid,
+                        );
+                    }
+                } else {
+                    self.unsupported_shader_nodes.push(UnsupportedShaderNode {
+                        material_name: mat_name.to_string(),
+                        node_idname: idname,
+                    });
+                }
+            }
+        }
+    }
+
+    fn resolve_texture_from_node(
+        &mut self,
+        blend: &BlendFile<'_>,
+        mat_name: &str,
+        node_bid: BlockId,
+        nodes_by_bid: &HashMap<BlockId, StructView<'_>>,
+    ) -> Option<usize> {
+        let nview = nodes_by_bid.get(&node_bid)?;
+        let idname = nview.get_str("idname").unwrap_or_default();
+        if idname != "ShaderNodeTexImage" {
+            self.unsupported_shader_nodes.push(UnsupportedShaderNode {
+                material_name: mat_name.to_string(),
+                node_idname: idname,
+            });
+            return None;
+        }
+        let img_bid = nview.deref_block("id")?;
+        self.resolve_image(blend, img_bid)
+    }
+
+    fn resolve_image(&mut self, blend: &BlendFile<'_>, img_bid: BlockId) -> Option<usize> {
+        if let Some(&idx) = self.img_map.get(&img_bid) {
+            return Some(idx);
+        }
+        let img_view = blend.block_view(img_bid)?;
+        let name = img_view.id_name().unwrap_or_else(|| "Image".to_string());
+        let filepath = img_view
+            .get_str("name")
+            .or_else(|| img_view.get_str("filepath"))
+            .unwrap_or_default();
+
+        // Check `Image.packedfile` first, then `Image.packedfiles` list (`ImagePackedFile.packedfile`)
+        let pf_view = img_view.deref_struct("packedfile").or_else(|| {
+            img_view
+                .iter_listbase("packedfiles")
+                .next()
+                .and_then(|(_, ipf)| ipf.deref_struct("packedfile"))
+        });
+
+        let Some(pf) = pf_view else {
+            let missing = if !filepath.is_empty() {
+                filepath
+            } else {
+                name
+            };
+            if !self.missing_external_files.contains(&missing) {
+                self.missing_external_files.push(missing);
+            }
+            return None;
+        };
+
+        let size = pf.get_int_any("size").unwrap_or(0).max(0) as usize;
+        let Some(data_bid) = pf.deref_block("data") else {
+            return None;
+        };
+        let raw_slice = blend.block_data(data_bid);
+        let len = size.min(raw_slice.len());
+        if len == 0 {
+            return None;
+        }
+        let bytes = raw_slice[..len].to_vec();
+        let mime_type = sniff_image_mime(&bytes, &name);
+
+        let idx = self.packed_images.len();
+        self.packed_images.push(PackedImageData {
+            name,
+            mime_type,
+            byte_len: bytes.len(),
+            bytes,
+        });
+        self.img_map.insert(img_bid, idx);
+        Some(idx)
+    }
+}
+
+fn find_input_socket_link(
+    node: &StructView<'_>,
+    socket_name: &str,
+    incoming_by_socket: &HashMap<BlockId, BlockId>,
+) -> Option<BlockId> {
+    for (sbid, sview) in node.iter_listbase("inputs") {
+        let name = sview.get_str("name").unwrap_or_default();
+        if name == socket_name {
+            if let Some(&from_node) = incoming_by_socket.get(&sbid) {
+                return Some(from_node);
+            }
+            // Also check socket's direct `link` pointer if populated
+            if let Some(lview) = sview.deref_struct("link") {
+                if let Some(from_node) = lview.deref_block("fromnode") {
+                    return Some(from_node);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_socket_rgba(node: &StructView<'_>, socket_name: &str) -> Option<[f32; 4]> {
+    for (_, sview) in node.iter_listbase("inputs") {
+        if sview.get_str("name").as_deref() == Some(socket_name) {
+            let dv = sview
+                .deref_struct("default_value")
+                .or_else(|| sview.deref_struct_as("default_value", "bNodeSocketValueRGBA"))?;
+            let v = dv.get_f32_array::<4>("value")?;
+            return Some([
+                sanitize_nonneg(v[0]),
+                sanitize_nonneg(v[1]),
+                sanitize_nonneg(v[2]),
+                sanitize_unit(v[3]),
+            ]);
+        }
+    }
+    None
+}
+
+fn read_socket_float(node: &StructView<'_>, socket_name: &str) -> Option<f32> {
+    for (_, sview) in node.iter_listbase("inputs") {
+        if sview.get_str("name").as_deref() == Some(socket_name) {
+            let dv = sview
+                .deref_struct("default_value")
+                .or_else(|| sview.deref_struct_as("default_value", "bNodeSocketValueFloat"))?;
+            let v = dv.get_f32("value")?;
+            return Some(if v.is_finite() { v } else { 0.0 });
+        }
+    }
+    None
+}
+
+fn sniff_image_mime(bytes: &[u8], name: &str) -> String {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png".into()
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg".into()
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp".into()
+    } else if bytes.starts_with(b"BM") {
+        "image/bmp".into()
+    } else {
+        let lower = name.to_lowercase();
+        if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            "image/jpeg".into()
+        } else if lower.ends_with(".webp") {
+            "image/webp".into()
+        } else {
+            "image/png".into()
+        }
+    }
+}
+
+fn sanitize_unit(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
+fn sanitize_nonneg(v: f32) -> f32 {
+    if v.is_finite() {
+        v.max(0.0)
+    } else {
+        0.0
+    }
+}
