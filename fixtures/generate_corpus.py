@@ -3,9 +3,9 @@
 Run with:
     blender --background --python fixtures/generate_corpus.py -- fixtures/generated
 
-Generates a controlled set of .blend files (raw, zstd, gzip) alongside Blender-exported
-reference .glb files and ground-truth JSON metadata (object counts, transforms, bounding
-boxes, triangle counts, materials, modifiers, missing files) for automated parity tests.
+Generates controlled .blend files (M0-M2 core + M3 progressive fidelity: collection
+instances, curves/text, and Mirror/Array/Solidify/Subsurf/Bevel modifiers + stack stop)
+alongside Blender-exported reference .glb files and ground-truth JSON metadata.
 """
 
 import gzip
@@ -18,7 +18,7 @@ import sys
 import zlib
 import bpy
 import bmesh
-from mathutils import Matrix, Vector
+from mathutils import Vector
 
 
 def parse_out_dir():
@@ -32,17 +32,16 @@ def parse_out_dir():
 
 def clear_scene():
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    # Ensure a clean Scene with master collection
     scene = bpy.context.scene
     scene.name = "Scene"
     return scene
 
 
 def make_checker_png(path, width=64, height=64):
-    """Writes a tiny valid RGB PNG checkerboard without external PIL dependency."""
+    """Writes a tiny valid RGBA PNG checkerboard without external PIL dependency."""
     raw = bytearray()
     for y in range(height):
-        raw.append(0)  # filter type 0
+        raw.append(0)
         for x in range(width):
             c = ((x // 8) + (y // 8)) % 2
             if c == 0:
@@ -74,9 +73,10 @@ def z_up_to_y_up(v):
 
 
 def compute_scene_reference(scene):
-    """Extracts ground-truth metadata (evaluated base mesh bounding boxes in Y-up,
-    base triangle counts, object transforms, modifiers, materials) for parity checks."""
+    """Extracts ground-truth metadata (both base and depsgraph-evaluated bounding boxes
+    and triangle counts) for automated parity checks."""
     bpy.context.view_layer.update()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
 
     objects_meta = []
     total_base_tris = 0
@@ -85,7 +85,6 @@ def compute_scene_reference(scene):
 
     for obj in scene.objects:
         mat = obj.matrix_world
-        # Flatten column-major matrix
         col_major = [float(mat[r][c]) for c in range(4) for r in range(4)]
 
         entry = {
@@ -105,7 +104,6 @@ def compute_scene_reference(scene):
 
         if obj.type == "MESH" and obj.data is not None:
             mesh = obj.data
-            # Count base (unmodified) triangles: each n-gon contributes (n - 2) triangles
             tris = sum(max(0, len(p.vertices) - 2) for p in mesh.polygons)
             total_base_tris += tris
             entry["base_vertices"] = len(mesh.vertices)
@@ -133,9 +131,34 @@ def compute_scene_reference(scene):
 
         objects_meta.append(entry)
 
-    bbox = None
-    if math.isfinite(world_min[0]):
-        bbox = {"min": world_min, "max": world_max}
+    # Also compute evaluated depsgraph stats (includes modifiers, curves, instances)
+    eval_tris = 0
+    eval_min = [float("inf")] * 3
+    eval_max = [float("-inf")] * 3
+    for inst in depsgraph.object_instances:
+        ob = inst.object
+        if ob.type not in {"MESH", "CURVE", "FONT"}:
+            continue
+        me = ob.to_mesh()
+        if me is None:
+            continue
+        try:
+            me.calc_loop_triangles()
+            eval_tris += len(me.loop_triangles)
+            mat = inst.matrix_world
+            for v in me.vertices:
+                wp = mat @ v.co
+                yup = z_up_to_y_up(wp)
+                for i in range(3):
+                    if yup[i] < eval_min[i]:
+                        eval_min[i] = yup[i]
+                    if yup[i] > eval_max[i]:
+                        eval_max[i] = yup[i]
+        finally:
+            ob.to_mesh_clear()
+
+    bbox = {"min": world_min, "max": world_max} if math.isfinite(world_min[0]) else None
+    eval_bbox = {"min": eval_min, "max": eval_max} if math.isfinite(eval_min[0]) else None
 
     return {
         "blender_version": ".".join(str(x) for x in bpy.app.version),
@@ -143,7 +166,9 @@ def compute_scene_reference(scene):
         "object_count": len(scene.objects),
         "mesh_object_count": sum(1 for o in scene.objects if o.type == "MESH"),
         "total_base_triangles": total_base_tris,
+        "total_evaluated_triangles": eval_tris,
         "world_bbox_yup": bbox,
+        "evaluated_bbox_yup": eval_bbox,
         "objects": objects_meta,
     }
 
@@ -172,14 +197,17 @@ def save_fixture(out_dir, name, compress_zstd=False, also_gzip=False, export_glb
             bpy.ops.export_scene.gltf(
                 filepath=glb_path,
                 export_format="GLB",
-                export_apply=False,
+                export_apply=True,
             )
         except Exception as e:
             print(f"[warn] glb export failed for {name}: {e}")
 
 
 def add_default_cam_and_light():
-    bpy.ops.object.camera_add(location=(5.0, -5.0, 4.0), rotation=(math.radians(60), 0.0, math.radians(45)))
+    bpy.ops.object.camera_add(
+        location=(5.0, -5.0, 4.0),
+        rotation=(math.radians(60), 0.0, math.radians(45)),
+    )
     cam = bpy.context.active_object
     cam.name = "MainCamera"
     bpy.context.scene.camera = cam
@@ -190,6 +218,16 @@ def add_default_cam_and_light():
     sun.data.energy = 3.0
 
 
+def make_pbr_mat(name, color, metallic=0.0, roughness=0.4):
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+    bsdf.inputs["Base Color"].default_value = color
+    bsdf.inputs["Metallic"].default_value = metallic
+    bsdf.inputs["Roughness"].default_value = roughness
+    return mat
+
+
 def build_all_fixtures(out_dir):
     os.makedirs(out_dir, exist_ok=True)
     tmp_dir = os.path.join(out_dir, "_tmp_assets")
@@ -197,13 +235,13 @@ def build_all_fixtures(out_dir):
     checker_png = os.path.join(tmp_dir, "checker.png")
     make_checker_png(checker_png)
 
-    # 1. 01_cube_raw (uncompressed)
+    # 1. 01_cube_raw
     clear_scene()
     bpy.ops.mesh.primitive_cube_add(size=2.0, location=(0.0, 0.0, 1.0))
     add_default_cam_and_light()
     save_fixture(out_dir, "01_cube_raw", compress_zstd=False, also_gzip=True)
 
-    # 2. 02_suzanne_zstd (seekable zstd compressed)
+    # 2. 02_suzanne_zstd
     clear_scene()
     bpy.ops.mesh.primitive_monkey_add(size=2.0, location=(0.0, 0.0, 1.0))
     monkey = bpy.context.active_object
@@ -213,7 +251,7 @@ def build_all_fixtures(out_dir):
     add_default_cam_and_light()
     save_fixture(out_dir, "02_suzanne_zstd", compress_zstd=True)
 
-    # 3. 03_collections_hierarchy (nested collections, parenting, hidden collection/object)
+    # 3. 03_collections_hierarchy
     clear_scene()
     scene = bpy.context.scene
     col_a = bpy.data.collections.new("Architecture")
@@ -249,17 +287,16 @@ def build_all_fixtures(out_dir):
     add_default_cam_and_light()
     save_fixture(out_dir, "03_collections_hierarchy", compress_zstd=False)
 
-    # 4. 04_ngons_sharp_smooth (concave & convex n-gons + mixed sharp/smooth faces)
+    # 4. 04_ngons_sharp_smooth
     clear_scene()
     mesh = bpy.data.meshes.new("NgonPrismMesh")
     obj = bpy.data.objects.new("NgonPrism", mesh)
     bpy.context.scene.collection.objects.link(obj)
     bm = bmesh.new()
-    # Build a 7-sided prism with a concave notch on top/bottom
     ring = [
         (1.0, 0.0),
         (0.6, 0.8),
-        (0.0, 0.35),  # concave notch
+        (0.0, 0.35),
         (-0.6, 0.8),
         (-1.0, 0.0),
         (-0.7, -0.9),
@@ -282,7 +319,7 @@ def build_all_fixtures(out_dir):
     add_default_cam_and_light()
     save_fixture(out_dir, "04_ngons_sharp_smooth", compress_zstd=False)
 
-    # 5. 05_pbr_packed_textures (multi-material + Principled BSDF + packed PNG)
+    # 5. 05_pbr_packed_textures
     clear_scene()
     bpy.ops.mesh.primitive_cube_add(size=2.0, location=(0.0, 0.0, 1.0))
     cube = bpy.context.active_object
@@ -300,22 +337,15 @@ def build_all_fixtures(out_dir):
     tex_node.image = img
     nt.links.new(tex_node.outputs["Color"], bsdf.inputs["Base Color"])
 
-    mat_metal = bpy.data.materials.new("BrushedGold")
-    mat_metal.use_nodes = True
-    bsdf2 = mat_metal.node_tree.nodes.get("Principled BSDF")
-    bsdf2.inputs["Base Color"].default_value = (0.95, 0.75, 0.25, 1.0)
-    bsdf2.inputs["Metallic"].default_value = 0.92
-    bsdf2.inputs["Roughness"].default_value = 0.22
-
+    mat_metal = make_pbr_mat("BrushedGold", (0.95, 0.75, 0.25, 1.0), metallic=0.92, roughness=0.22)
     cube.data.materials.append(mat_tex)
     cube.data.materials.append(mat_metal)
     for idx, poly in enumerate(cube.data.polygons):
         poly.material_index = 0 if idx < 3 else 1
-
     add_default_cam_and_light()
     save_fixture(out_dir, "05_pbr_packed_textures", compress_zstd=True)
 
-    # 6. 06_modifiers_geonodes (Subsurf + Geometry Nodes + Bevel -> diagnostics test)
+    # 6. 06_modifiers_geonodes (Subsurf[0] evaluated, then GeoNodes[1] stops stack!)
     clear_scene()
     bpy.ops.mesh.primitive_cube_add(size=2.0, location=(0.0, 0.0, 1.0))
     mod_obj = bpy.context.active_object
@@ -330,7 +360,7 @@ def build_all_fixtures(out_dir):
     add_default_cam_and_light()
     save_fixture(out_dir, "06_modifiers_geonodes", compress_zstd=False)
 
-    # 7. 07_missing_texture_and_procedural_shader (diagnostics coverage)
+    # 7. 07_missing_texture_and_procedural_shader
     clear_scene()
     bpy.ops.mesh.primitive_uv_sphere_add(radius=1.0, location=(0.0, 0.0, 1.0))
     sph = bpy.context.active_object
@@ -351,7 +381,7 @@ def build_all_fixtures(out_dir):
     add_default_cam_and_light()
     save_fixture(out_dir, "07_missing_texture_and_procedural_shader", compress_zstd=False)
 
-    # 8. 08_negative_scale_and_transforms (mirrored object + rotation + non-uniform scale)
+    # 8. 08_negative_scale_and_transforms
     clear_scene()
     bpy.ops.mesh.primitive_monkey_add(size=1.5, location=(-2.0, 1.0, 1.0))
     m1 = bpy.context.active_object
@@ -366,14 +396,20 @@ def build_all_fixtures(out_dir):
     add_default_cam_and_light()
     save_fixture(out_dir, "08_negative_scale_and_transforms", compress_zstd=False)
 
-    # 9. 09_unsupported_objects_and_lights (Curve, Text, Point/Spot/Area lights, Ortho cam)
+    # 9. 09_unsupported_objects_and_lights (includes Curve, Text, and Metaball as unsupported)
     clear_scene()
     bpy.ops.mesh.primitive_torus_add(location=(0.0, 0.0, 1.0))
     bpy.context.active_object.name = "CenterTorus"
     bpy.ops.curve.primitive_bezier_circle_add(location=(2.5, 0.0, 1.0))
-    bpy.context.active_object.name = "ProfileCurve"
+    c_obj = bpy.context.active_object
+    c_obj.name = "ProfileCurve"
+    c_obj.data.bevel_depth = 0.08
     bpy.ops.object.text_add(location=(-2.5, 0.0, 1.0))
-    bpy.context.active_object.name = "LabelText"
+    t_obj = bpy.context.active_object
+    t_obj.name = "LabelText"
+    t_obj.data.extrude = 0.08
+    bpy.ops.object.metaball_add(type="BALL", location=(0.0, 2.5, 1.0))
+    bpy.context.active_object.name = "MetaBlob"
     bpy.ops.object.light_add(type="POINT", location=(2.0, 2.0, 3.0))
     bpy.context.active_object.name = "FillPoint"
     bpy.ops.object.light_add(type="SPOT", location=(-3.0, -2.0, 4.0))
@@ -386,7 +422,7 @@ def build_all_fixtures(out_dir):
     add_default_cam_and_light()
     save_fixture(out_dir, "09_unsupported_objects_and_lights", compress_zstd=True)
 
-    # 10. 10_legacy_non_node_material (use_nodes = False viewport color + metallic/roughness)
+    # 10. 10_legacy_non_node_material
     clear_scene()
     bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=3, radius=1.2, location=(0.0, 0.0, 1.2))
     ico = bpy.context.active_object
@@ -400,32 +436,14 @@ def build_all_fixtures(out_dir):
     add_default_cam_and_light()
     save_fixture(out_dir, "10_legacy_non_node_material", compress_zstd=False)
 
-    # 11. 11_showcase_mechanical_flange (richer multi-part demo asset for the viewer playground)
+    # 11. 11_showcase_mechanical_flange
     clear_scene()
     scene = bpy.context.scene
     col_body = bpy.data.collections.new("FlangeAssembly")
     scene.collection.children.link(col_body)
-
-    mat_steel = bpy.data.materials.new("MachinedSteel")
-    mat_steel.use_nodes = True
-    bsdf = mat_steel.node_tree.nodes.get("Principled BSDF")
-    bsdf.inputs["Base Color"].default_value = (0.68, 0.71, 0.75, 1.0)
-    bsdf.inputs["Metallic"].default_value = 0.88
-    bsdf.inputs["Roughness"].default_value = 0.28
-
-    mat_copper = bpy.data.materials.new("CopperRing")
-    mat_copper.use_nodes = True
-    bsdf_c = mat_copper.node_tree.nodes.get("Principled BSDF")
-    bsdf_c.inputs["Base Color"].default_value = (0.85, 0.45, 0.28, 1.0)
-    bsdf_c.inputs["Metallic"].default_value = 0.92
-    bsdf_c.inputs["Roughness"].default_value = 0.22
-
-    mat_dark = bpy.data.materials.new("AnodizedBolts")
-    mat_dark.use_nodes = True
-    bsdf_d = mat_dark.node_tree.nodes.get("Principled BSDF")
-    bsdf_d.inputs["Base Color"].default_value = (0.12, 0.14, 0.18, 1.0)
-    bsdf_d.inputs["Metallic"].default_value = 0.75
-    bsdf_d.inputs["Roughness"].default_value = 0.35
+    mat_steel = make_pbr_mat("MachinedSteel", (0.68, 0.71, 0.75, 1.0), 0.88, 0.28)
+    mat_copper = make_pbr_mat("CopperRing", (0.85, 0.45, 0.28, 1.0), 0.92, 0.22)
+    mat_dark = make_pbr_mat("AnodizedBolts", (0.12, 0.14, 0.18, 1.0), 0.75, 0.35)
 
     bpy.ops.mesh.primitive_cylinder_add(vertices=48, radius=1.8, depth=0.35, location=(0, 0, 0.175))
     plate = bpy.context.active_object
@@ -469,7 +487,7 @@ def build_all_fixtures(out_dir):
     add_default_cam_and_light()
     save_fixture(out_dir, "11_showcase_mechanical_flange", compress_zstd=True)
 
-    # 12. 12_linked_library (links a mesh from 01_cube_raw.blend)
+    # 12. 12_linked_library
     clear_scene()
     lib_path = os.path.join(out_dir, "01_cube_raw.blend")
     with bpy.data.libraries.load(lib_path, link=True) as (data_from, data_to):
@@ -480,8 +498,199 @@ def build_all_fixtures(out_dir):
     add_default_cam_and_light()
     save_fixture(out_dir, "12_linked_library", compress_zstd=False)
 
+    # =========================================================================
+    # MILESTONE 3 FIXTURES — Progressive Fidelity Wave 1
+    # =========================================================================
+
+    # 13. 13_m3_collection_instances (unlinked kitbash collection instanced 3x)
+    clear_scene()
+    scene = bpy.context.scene
+    kit_col = bpy.data.collections.new("KitbashPillar")
+    kit_col.instance_offset = (0.0, 0.0, 0.0)
+    mat_stone = make_pbr_mat("Stone", (0.62, 0.60, 0.57, 1.0), 0.05, 0.72)
+    mat_brass = make_pbr_mat("BrassBand", (0.85, 0.65, 0.25, 1.0), 0.90, 0.25)
+
+    bpy.ops.mesh.primitive_cylinder_add(vertices=20, radius=0.4, depth=1.6, location=(0, 0, 0.8))
+    pillar = bpy.context.active_object
+    pillar.name = "PillarShaft"
+    pillar.data.materials.append(mat_stone)
+    scene.collection.objects.unlink(pillar)
+    kit_col.objects.link(pillar)
+
+    bpy.ops.mesh.primitive_torus_add(
+        major_radius=0.45, minor_radius=0.07, major_segments=24, minor_segments=12, location=(0, 0, 1.55)
+    )
+    cap = bpy.context.active_object
+    cap.name = "PillarRing"
+    cap.data.materials.append(mat_brass)
+    scene.collection.objects.unlink(cap)
+    kit_col.objects.link(cap)
+
+    for idx, (lx, ly, rz) in enumerate([(-2.2, 0.0, 0.0), (0.0, 0.8, 0.5), (2.2, -0.4, 1.1)]):
+        emp = bpy.data.objects.new(f"PillarInstance_{idx+1}", None)
+        emp.instance_type = "COLLECTION"
+        emp.instance_collection = kit_col
+        emp.location = (lx, ly, 0.0)
+        emp.rotation_euler = (0.0, 0.0, rz)
+        scene.collection.objects.link(emp)
+
+    add_default_cam_and_light()
+    save_fixture(out_dir, "13_m3_collection_instances", compress_zstd=True)
+
+    # 14. 14_m3_curves_and_text (3D Bezier tube, 2D filled extruded curve, NURBS pipe, 3D Text)
+    clear_scene()
+    mat_neon = make_pbr_mat("AccentOrange", (0.92, 0.44, 0.14, 1.0), 0.2, 0.35)
+    mat_teal = make_pbr_mat("TealCeramic", (0.14, 0.66, 0.68, 1.0), 0.1, 0.30)
+    mat_gold = make_pbr_mat("TextGold", (0.94, 0.78, 0.32, 1.0), 0.85, 0.22)
+
+    bpy.ops.curve.primitive_bezier_curve_add(location=(-2.2, 0.0, 1.0))
+    bez = bpy.context.active_object
+    bez.name = "BezierTube"
+    bez.data.dimensions = "3D"
+    bez.data.bevel_depth = 0.12
+    bez.data.bevel_resolution = 4
+    bez.data.resolution_u = 14
+    bez.data.use_fill_caps = True
+    bez.data.materials.append(mat_neon)
+
+    bpy.ops.curve.primitive_bezier_circle_add(location=(0.0, 0.0, 1.0))
+    circ = bpy.context.active_object
+    circ.name = "ExtrudedDisc"
+    circ.data.dimensions = "2D"
+    circ.data.fill_mode = "BOTH"
+    circ.data.extrude = 0.18
+    circ.data.resolution_u = 12
+    circ.data.materials.append(mat_teal)
+
+    bpy.ops.curve.primitive_nurbs_path_add(location=(2.2, 0.0, 1.0))
+    nurbs = bpy.context.active_object
+    nurbs.name = "NurbsPipe"
+    nurbs.data.dimensions = "3D"
+    nurbs.data.bevel_depth = 0.09
+    nurbs.data.bevel_resolution = 4
+    nurbs.data.resolution_u = 12
+    nurbs.data.use_fill_caps = True
+    nurbs.data.materials.append(mat_neon)
+
+    bpy.ops.object.text_add(location=(-1.4, -1.8, 0.3))
+    txt = bpy.context.active_object
+    txt.name = "BrandText"
+    txt.data.body = "BLEND"
+    txt.data.size = 0.9
+    txt.data.extrude = 0.08
+    txt.data.materials.append(mat_gold)
+
+    add_default_cam_and_light()
+    save_fixture(out_dir, "14_m3_curves_and_text", compress_zstd=True)
+
+    # 15. 15_m3_mod_mirror (Mirror X + Y with bisect)
+    clear_scene()
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 0.5))
+    ob = bpy.context.active_object
+    ob.name = "MirroredBracket"
+    # Shift vertices in mesh local space so mirroring across origin creates 4 symmetric blocks
+    for v in ob.data.vertices:
+        v.co.x += 0.9
+        v.co.y += 0.7
+    ob.data.materials.append(make_pbr_mat("Cobalt", (0.20, 0.42, 0.85, 1.0), 0.6, 0.3))
+    m = ob.modifiers.new("MirrorXY", "MIRROR")
+    m.use_axis = (True, True, False)
+    m.use_bisect_axis = (True, False, False)
+    m.use_clip = False
+    add_default_cam_and_light()
+    save_fixture(out_dir, "15_m3_mod_mirror", compress_zstd=True)
+
+    # 16. 16_m3_mod_array (Array count=4 relative + constant offset)
+    clear_scene()
+    bpy.ops.mesh.primitive_cube_add(size=0.8, location=(-1.8, 0.0, 0.4))
+    ob = bpy.context.active_object
+    ob.name = "ArraySteps"
+    ob.data.materials.append(make_pbr_mat("Crimson", (0.82, 0.22, 0.24, 1.0), 0.3, 0.35))
+    m = ob.modifiers.new("StepArray", "ARRAY")
+    m.count = 4
+    m.use_relative_offset = True
+    m.relative_offset_displace = (1.35, 0.0, 0.0)
+    m.use_constant_offset = True
+    m.constant_offset_displace = (0.0, 0.0, 0.22)
+    add_default_cam_and_light()
+    save_fixture(out_dir, "16_m3_mod_array", compress_zstd=True)
+
+    # 17. 17_m3_mod_solidify (Open cylinder shell thickened with Solidify)
+    clear_scene()
+    bpy.ops.mesh.primitive_cylinder_add(
+        vertices=28, radius=1.1, depth=1.2, end_fill_type="NOTHING", location=(0.0, 0.0, 0.6)
+    )
+    ob = bpy.context.active_object
+    ob.name = "SolidifiedSleeve"
+    for p in ob.data.polygons:
+        p.use_smooth = True
+    ob.data.materials.append(make_pbr_mat("CeramicWhite", (0.88, 0.86, 0.82, 1.0), 0.05, 0.28))
+    m = ob.modifiers.new("ShellSolidify", "SOLIDIFY")
+    m.thickness = 0.16
+    m.offset = -1.0
+    m.use_rim = True
+    add_default_cam_and_light()
+    save_fixture(out_dir, "17_m3_mod_solidify", compress_zstd=True)
+
+    # 18. 18_m3_mod_subsurf (Catmull-Clark level 2 + Simple level 1)
+    clear_scene()
+    bpy.ops.mesh.primitive_cube_add(size=1.8, location=(-1.4, 0.0, 0.9))
+    ob1 = bpy.context.active_object
+    ob1.name = "CatmullCube"
+    for p in ob1.data.polygons:
+        p.use_smooth = True
+    ob1.data.materials.append(make_pbr_mat("Emerald", (0.18, 0.72, 0.45, 1.0), 0.15, 0.28))
+    m1 = ob1.modifiers.new("SubsurfCC", "SUBSURF")
+    m1.subdivision_type = "CATMULL_CLARK"
+    m1.levels = 2
+
+    bpy.ops.mesh.primitive_cube_add(size=1.5, location=(1.4, 0.0, 0.75))
+    ob2 = bpy.context.active_object
+    ob2.name = "SimpleSubdivCube"
+    ob2.data.materials.append(make_pbr_mat("Slate", (0.45, 0.50, 0.58, 1.0), 0.5, 0.35))
+    m2 = ob2.modifiers.new("SubsurfSimple", "SUBSURF")
+    m2.subdivision_type = "SIMPLE"
+    m2.levels = 1
+    add_default_cam_and_light()
+    save_fixture(out_dir, "18_m3_mod_subsurf", compress_zstd=True)
+
+    # 19. 19_m3_mod_bevel (Beveled cube, segments=2)
+    clear_scene()
+    bpy.ops.mesh.primitive_cube_add(size=2.0, location=(0.0, 0.0, 1.0))
+    ob = bpy.context.active_object
+    ob.name = "BeveledBlock"
+    ob.data.materials.append(make_pbr_mat("BrushedAlu", (0.76, 0.78, 0.82, 1.0), 0.85, 0.25))
+    m = ob.modifiers.new("ChamferBevel", "BEVEL")
+    m.width = 0.22
+    m.segments = 2
+    add_default_cam_and_light()
+    save_fixture(out_dir, "19_m3_mod_bevel", compress_zstd=True)
+
+    # 20. 20_m3_mod_stack_graceful_stop (Mirror[0] + Subsurf[1] evaluated, stops at GeoNodes[2], skips Solidify[3])
+    clear_scene()
+    bpy.ops.mesh.primitive_cube_add(size=1.2, location=(0.0, 0.0, 0.8))
+    ob = bpy.context.active_object
+    ob.name = "PartialStackMesh"
+    for v in ob.data.vertices:
+        v.co.x += 0.9
+    ob.data.materials.append(make_pbr_mat("Amber", (0.90, 0.58, 0.15, 1.0), 0.35, 0.32))
+    m0 = ob.modifiers.new("MirrorX", "MIRROR")
+    m0.use_axis = (True, False, False)
+    m1 = ob.modifiers.new("Subsurf1", "SUBSURF")
+    m1.levels = 1
+    m2 = ob.modifiers.new("StopGeoNodes", "NODES")
+    m2.node_group = bpy.data.node_groups.new("StopGN", "GeometryNodeTree")
+    m3 = ob.modifiers.new("AfterStopSolidify", "SOLIDIFY")
+    m3.thickness = 0.1
+    add_default_cam_and_light()
+    save_fixture(out_dir, "20_m3_mod_stack_graceful_stop", compress_zstd=True)
+
     shutil.rmtree(tmp_dir, ignore_errors=True)
-    print(f"Generated corpus in {out_dir}")
+    # Remove any .blend1 backup files
+    for fname in os.listdir(out_dir):
+        if fname.endswith(".blend1"):
+            os.remove(os.path.join(out_dir, fname))
+    print(f"Generated 20 fixtures in {out_dir}")
 
 
 if __name__ == "__main__":

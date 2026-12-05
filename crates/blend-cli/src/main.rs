@@ -130,12 +130,19 @@ fn cmd_inspect(path: &Path, json: bool, sdna_filter: Option<&str>) -> Result<(),
     Ok(())
 }
 
-fn cmd_dump_ir(path: &Path) -> Result<(), String> {
+fn cmd_dump_ir(path: &Path, raw_ir: bool) -> Result<(), String> {
     let t0 = Instant::now();
     let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let file = BlendFile::parse(&bytes, &ParseOptions::default())
         .map_err(|e| format!("parse error: {e}"))?;
     let ir = extract_scene(&file, t0.elapsed().as_secs_f64() * 1000.0);
+    if raw_ir {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&ir).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
     let eval = evaluate_scene(ir, &EvalOptions::default());
     println!(
         "{}",
@@ -183,8 +190,6 @@ struct RefModifier {
 #[derive(Deserialize)]
 struct RefObject {
     name: String,
-    #[serde(rename = "type")]
-    obj_type: String,
     modifiers: Vec<RefModifier>,
 }
 
@@ -193,8 +198,53 @@ struct RefMetadata {
     fixture: String,
     object_count: usize,
     total_base_triangles: usize,
+    #[serde(default)]
+    total_evaluated_triangles: usize,
     world_bbox_yup: Option<RefBbox>,
+    #[serde(default)]
+    evaluated_bbox_yup: Option<RefBbox>,
     objects: Vec<RefObject>,
+}
+
+const SUPPORTED_MODIFIERS: &[&str] = &["MIRROR", "ARRAY", "SOLIDIFY", "SUBSURF", "BEVEL"];
+
+fn expected_skipped_modifiers(meta: &RefMetadata) -> Vec<(&str, &str, &str, usize)> {
+    let mut out = Vec::new();
+    for o in &meta.objects {
+        let mut stopped = false;
+        for (idx, m) in o.modifiers.iter().enumerate() {
+            if !m.show_viewport {
+                continue;
+            }
+            if !SUPPORTED_MODIFIERS.contains(&m.mod_type.as_str()) {
+                stopped = true;
+            }
+            if stopped {
+                out.push((o.name.as_str(), m.name.as_str(), m.mod_type.as_str(), idx));
+            }
+        }
+    }
+    out
+}
+
+fn check_bbox(actual: &Option<blend_eval::Aabb>, expected: &Option<RefBbox>, tol: f32) -> Option<String> {
+    match (actual, expected) {
+        (Some(a), Some(e)) => {
+            for i in 0..3 {
+                let d_min = (a.min[i] - e.min[i]).abs();
+                let d_max = (a.max[i] - e.max[i]).abs();
+                if d_min > tol || d_max > tol {
+                    return Some(format!(
+                        "bbox axis {i} mismatch (tol={tol}): actual=[{:.4}, {:.4}] expected=[{:.4}, {:.4}]",
+                        a.min[i], a.max[i], e.min[i], e.max[i]
+                    ));
+                }
+            }
+            None
+        }
+        (None, Some(_)) => Some("missing world_aabb".into()),
+        _ => None,
+    }
 }
 
 fn cmd_corpus_test(dir: &Path) -> Result<(), String> {
@@ -235,53 +285,116 @@ fn cmd_corpus_test(dir: &Path) -> Result<(), String> {
 
         let mut errs = Vec::new();
 
-        // Check linked library special case (linked objects are not in local OB blocks)
         let is_linked_fixture = meta.fixture.contains("linked_library");
-        if !is_linked_fixture {
-            if eval.manifest.objects.len() != meta.object_count {
-                errs.push(format!(
-                    "object_count {} != expected {}",
-                    eval.manifest.objects.len(),
-                    meta.object_count
-                ));
-            }
-            if diag.stats.triangles != meta.total_base_triangles {
-                errs.push(format!(
-                    "triangles {} != expected {}",
-                    diag.stats.triangles, meta.total_base_triangles
-                ));
-            }
-            if let (Some(actual), Some(expected)) = (&eval.manifest.world_aabb, &meta.world_bbox_yup)
-            {
-                for i in 0..3 {
-                    let d_min = (actual.min[i] - expected.min[i]).abs();
-                    let d_max = (actual.max[i] - expected.max[i]).abs();
-                    if d_min > 1e-4 || d_max > 1e-4 {
-                        errs.push(format!(
-                            "bbox axis {i} mismatch: actual=[{}, {}] expected=[{}, {}]",
-                            actual.min[i], actual.max[i], expected.min[i], expected.max[i]
-                        ));
-                    }
-                }
-            } else if meta.world_bbox_yup.is_some() {
-                errs.push("missing world_aabb".into());
-            }
-        } else if diag.missing_external_files.is_empty() {
-            errs.push("expected linked library to be reported in missingExternalFiles".into());
+        if !is_linked_fixture && eval.manifest.objects.len() != meta.object_count {
+            errs.push(format!(
+                "object_count {} != expected {}",
+                eval.manifest.objects.len(),
+                meta.object_count
+            ));
         }
 
-        // Verify viewport-enabled modifiers match diagnostics (names & exact types)
-        let expected_active_mods: Vec<(&str, &str, &str)> = meta
-            .objects
-            .iter()
-            .flat_map(|o| {
-                o.modifiers
-                    .iter()
-                    .filter(|m| m.show_viewport)
-                    .map(move |m| (o.name.as_str(), m.name.as_str(), m.mod_type.as_str()))
-            })
-            .collect();
-        let actual_mods: Vec<(&str, &str, &str)> = diag
+        // Exact triangle & AABB parity checks by fixture category
+        match meta.fixture.as_str() {
+            "12_linked_library" => {
+                if diag.missing_external_files.is_empty() {
+                    errs.push("expected linked library in missingExternalFiles".into());
+                }
+            }
+            // M3 Collection Instances & exact-topology modifiers: match Blender's depsgraph!
+            "13_m3_collection_instances"
+            | "15_m3_mod_mirror"
+            | "16_m3_mod_array"
+            | "17_m3_mod_solidify"
+            | "18_m3_mod_subsurf"
+            | "19_m3_mod_bevel" => {
+                if diag.stats.triangles != meta.total_evaluated_triangles {
+                    errs.push(format!(
+                        "evaluated triangles {} != Blender {}",
+                        diag.stats.triangles, meta.total_evaluated_triangles
+                    ));
+                }
+                if let Some(msg) = check_bbox(&eval.manifest.world_aabb, &meta.evaluated_bbox_yup, 2e-2) {
+                    errs.push(msg);
+                }
+                if diag.fidelity != blend_scene::Fidelity::Full {
+                    errs.push(format!("expected Full fidelity, got {:?}", diag.fidelity));
+                }
+            }
+            // M3 Curves & 3D Text: clean-room stroke font differs in tri count from Blender TTF,
+            // verify Full fidelity, all 4 curve/font draw calls emitted, and non-trivial geometry
+            "14_m3_curves_and_text" => {
+                if diag.fidelity != blend_scene::Fidelity::Full {
+                    errs.push(format!("expected Full fidelity, got {:?}", diag.fidelity));
+                }
+                if eval.manifest.draw_calls.len() < 4 {
+                    errs.push(format!(
+                        "expected >= 4 draw calls for curves+text, got {}",
+                        eval.manifest.draw_calls.len()
+                    ));
+                }
+                if diag.stats.triangles < 500 {
+                    errs.push(format!(
+                        "expected rich evaluated curve/text mesh (>=500 tris), got {}",
+                        diag.stats.triangles
+                    ));
+                }
+            }
+            // 06: Subsurf(2) evaluated (12 -> 192 tris), then stops cleanly at GeoNodes(#1)
+            "06_modifiers_geonodes" => {
+                if diag.stats.triangles != 192 {
+                    errs.push(format!(
+                        "expected 192 tris from Subsurf(2) before GeoNodes stop, got {}",
+                        diag.stats.triangles
+                    ));
+                }
+                if diag.fidelity != blend_scene::Fidelity::Partial {
+                    errs.push(format!("expected Partial fidelity after partial stack eval, got {:?}", diag.fidelity));
+                }
+            }
+            // 20: Mirror(X) + Subsurf(1) evaluated (12 -> 24 -> 96 tris), stops cleanly at GeoNodes(#2), skips Solidify(#3)
+            "20_m3_mod_stack_graceful_stop" => {
+                if diag.stats.triangles != 96 {
+                    errs.push(format!(
+                        "expected 96 tris from Mirror(X)+Subsurf(1) before GeoNodes stop, got {}",
+                        diag.stats.triangles
+                    ));
+                }
+                if diag.fidelity != blend_scene::Fidelity::Partial {
+                    errs.push(format!("expected Partial fidelity, got {:?}", diag.fidelity));
+                }
+            }
+            // 09: Now evaluates ProfileCurve + LabelText too; only MetaBlob is unsupported!
+            "09_unsupported_objects_and_lights" => {
+                if diag.stats.triangles <= meta.total_base_triangles {
+                    errs.push("expected curves/text to add triangles beyond base torus".into());
+                }
+                if diag.unsupported_object_types.len() != 1
+                    || diag.unsupported_object_types[0].object_type != "META"
+                {
+                    errs.push(format!(
+                        "expected exactly 1 unsupported META object, got {:?}",
+                        diag.unsupported_object_types
+                    ));
+                }
+            }
+            // All static M0/M1 mesh fixtures: strict < 1e-4 parity with Blender base geometry
+            _ => {
+                if diag.stats.triangles != meta.total_base_triangles {
+                    errs.push(format!(
+                        "triangles {} != expected {}",
+                        diag.stats.triangles, meta.total_base_triangles
+                    ));
+                }
+                if let Some(msg) = check_bbox(&eval.manifest.world_aabb, &meta.world_bbox_yup, 1e-4) {
+                    errs.push(msg);
+                }
+            }
+        }
+
+        // Verify skipped modifiers match exact graceful-stack-stop expectation
+        let expected_skipped = expected_skipped_modifiers(&meta);
+        let actual_skipped: Vec<(&str, &str, &str, usize)> = diag
             .unsupported_modifiers
             .iter()
             .map(|m| {
@@ -289,17 +402,17 @@ fn cmd_corpus_test(dir: &Path) -> Result<(), String> {
                     m.object_name.as_str(),
                     m.modifier_name.as_str(),
                     m.modifier_type.as_str(),
+                    m.stack_index,
                 )
             })
             .collect();
-        if actual_mods != expected_active_mods {
+        if actual_skipped != expected_skipped {
             errs.push(format!(
                 "unsupported_modifiers {:?} != expected {:?}",
-                actual_mods, expected_active_mods
+                actual_skipped, expected_skipped
             ));
         }
 
-        // Verify specific fixture diagnostic expectations
         if meta.fixture == "05_pbr_packed_textures" && diag.stats.packed_images != 1 {
             errs.push(format!(
                 "expected 1 packed image, got {}",
@@ -312,20 +425,6 @@ fn cmd_corpus_test(dir: &Path) -> Result<(), String> {
             }
             if diag.missing_external_files.is_empty() {
                 errs.push("expected missing external texture file".into());
-            }
-        }
-        if meta.fixture == "09_unsupported_objects_and_lights" {
-            let expected_unsup = meta
-                .objects
-                .iter()
-                .filter(|o| !matches!(o.obj_type.as_str(), "MESH" | "CAMERA" | "LIGHT" | "EMPTY"))
-                .count();
-            if diag.unsupported_object_types.len() != expected_unsup {
-                errs.push(format!(
-                    "unsupported_object_types {} != expected {}",
-                    diag.unsupported_object_types.len(),
-                    expected_unsup
-                ));
             }
         }
 
@@ -387,7 +486,7 @@ fn main() {
                 .map(|w| w[1].as_str());
             cmd_inspect(path, json, sdna_filter)
         }
-        "dump-ir" => cmd_dump_ir(Path::new(&args[2])),
+        "dump-ir" => cmd_dump_ir(Path::new(&args[2]), args.iter().any(|a| a == "--raw-ir")),
         "export-glb" => {
             if args.len() < 4 {
                 Err("export-glb requires <in.blend> <out.glb>".into())

@@ -2,13 +2,16 @@ use std::collections::{HashMap, HashSet};
 
 use blend_dna::{BlendFile, BlockId, StructView};
 
+use crate::curve::{extract_curve, extract_font};
 use crate::ir::{
-    CameraData, CameraProjection, CollectionNode, Fidelity, LightData, LightKind, MeshData,
-    ObjectKind, SceneDiagnostics, SceneIR, SceneObject, SceneStats, ThumbnailData,
-    UnsupportedModifier, UnsupportedObjectType,
+    CameraData, CameraProjection, CollectionNode, CurveData, Fidelity, FontData,
+    InstancedCollectionData, LightData, LightKind, MeshData, ModifierSpec, ObjectKind,
+    SceneDiagnostics, SceneIR, SceneObject, SceneStats, ThumbnailData, UnsupportedModifier,
+    UnsupportedObjectType,
 };
 use crate::material::MaterialContext;
 use crate::mesh::{extract_material_slots, extract_mesh};
+use crate::modifier::extract_object_modifiers;
 
 // Blender `Object.type` constants (`DNA_object_types.h`)
 const OB_EMPTY: i32 = 0;
@@ -32,9 +35,6 @@ const OB_GREASE_PENCIL: i32 = 30;
 // Visibility flags
 const OB_HIDE_VIEWPORT: i64 = 1 << 0;
 const COLLECTION_HIDE_VIEWPORT: i64 = 1 << 0;
-
-// Modifier realtime viewport flag (`eModifierMode_Realtime = 1`)
-const MODIFIER_MODE_REALTIME: i64 = 1;
 
 const IDENTITY_MAT4: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, //
@@ -64,8 +64,14 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         blend,
         objects: Vec::new(),
         object_map: HashMap::new(),
+        instanced_collections: Vec::new(),
+        instanced_col_map: HashMap::new(),
         meshes: Vec::new(),
         mesh_map: HashMap::new(),
+        curves: Vec::new(),
+        curve_map: HashMap::new(),
+        fonts: Vec::new(),
+        font_map: HashMap::new(),
         cameras: Vec::new(),
         lights: Vec::new(),
         active_camera_ob_bid,
@@ -83,10 +89,9 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         let mut visited_cols = HashSet::new();
         ctx.extract_collection(mc_bid, true, &mut visited_cols)
     } else {
-        // Fallback for pre-2.8 / minimal synthetic files without master_collection
         let mut object_indices = Vec::new();
         for ob_bid in blend.blocks_by_code(b"OB\0\0") {
-            if let Some(idx) = ctx.extract_object(ob_bid, true) {
+            if let Some(idx) = ctx.extract_scene_object(ob_bid, true) {
                 object_indices.push(idx);
             }
         }
@@ -112,7 +117,8 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         }
     }
 
-    // 4. Compute stats and fidelity classification
+    // 4. Compute initial stats & diagnostics (blend-eval will refine unsupported_modifiers & fidelity
+    //    after running supported modifiers with graceful stack stop)
     let total_triangles: usize = ctx
         .objects
         .iter()
@@ -165,7 +171,10 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         active_camera: ctx.active_camera,
         root_collection,
         objects: ctx.objects,
+        instanced_collections: ctx.instanced_collections,
         meshes: ctx.meshes,
+        curves: ctx.curves,
+        fonts: ctx.fonts,
         materials: ctx.mat_ctx.materials,
         packed_images: ctx.mat_ctx.packed_images,
         cameras: ctx.cameras,
@@ -179,8 +188,14 @@ struct ExtractContext<'a> {
     blend: &'a BlendFile<'a>,
     objects: Vec<SceneObject>,
     object_map: HashMap<BlockId, usize>,
+    instanced_collections: Vec<InstancedCollectionData>,
+    instanced_col_map: HashMap<BlockId, usize>,
     meshes: Vec<MeshData>,
     mesh_map: HashMap<BlockId, usize>,
+    curves: Vec<CurveData>,
+    curve_map: HashMap<BlockId, usize>,
+    fonts: Vec<FontData>,
+    font_map: HashMap<BlockId, usize>,
     cameras: Vec<CameraData>,
     lights: Vec<LightData>,
     active_camera_ob_bid: Option<BlockId>,
@@ -226,7 +241,7 @@ impl<'a> ExtractContext<'a> {
         let mut object_indices = Vec::new();
         for (_, co_view) in col_view.iter_listbase("gobject") {
             if let Some(ob_bid) = co_view.deref_block("ob") {
-                if let Some(idx) = self.extract_object(ob_bid, effective_visible) {
+                if let Some(idx) = self.extract_scene_object(ob_bid, effective_visible) {
                     object_indices.push(idx);
                 }
             }
@@ -247,15 +262,31 @@ impl<'a> ExtractContext<'a> {
         }
     }
 
-    fn extract_object(&mut self, ob_bid: BlockId, collection_visible: bool) -> Option<usize> {
+    fn extract_scene_object(
+        &mut self,
+        ob_bid: BlockId,
+        collection_visible: bool,
+    ) -> Option<usize> {
         if let Some(&existing) = self.object_map.get(&ob_bid) {
-            // If linked into multiple collections, visible if visible in at least one
             if collection_visible {
                 self.objects[existing].visible = true;
             }
             return Some(existing);
         }
 
+        let obj = self.build_object(ob_bid, collection_visible, true)?;
+        let idx = self.objects.len();
+        self.objects.push(obj);
+        self.object_map.insert(ob_bid, idx);
+        Some(idx)
+    }
+
+    fn build_object(
+        &mut self,
+        ob_bid: BlockId,
+        collection_visible: bool,
+        register_scene_cam_lights: bool,
+    ) -> Option<SceneObject> {
         let view = self.blend.block_view(ob_bid)?;
         let name = view.id_name().unwrap_or_else(|| "Object".to_string());
         let ob_type = view.get_int_any("type").unwrap_or(OB_EMPTY as i64) as i32;
@@ -269,77 +300,92 @@ impl<'a> ExtractContext<'a> {
         let visible = collection_visible && self_visible;
 
         let matrix_world = read_object_matrix(&view);
+        let modifiers = extract_object_modifiers(self.blend, &view, &matrix_world);
 
-        // Inspect modifiers stack
-        for (stack_index, (_, mview)) in view.iter_listbase("modifiers").enumerate() {
-            let mode = mview
-                .get_int_any("mode")
-                .or_else(|| mview.get_int_any("modifier.mode"))
-                .unwrap_or(MODIFIER_MODE_REALTIME);
-            if (mode & MODIFIER_MODE_REALTIME) == 0 {
-                continue;
+        // Pre-populate unsupported_modifiers for any modifier at or after first unsupported
+        let mut hit_unsupported = false;
+        for m in &modifiers {
+            if matches!(m.spec, ModifierSpec::Unsupported { .. }) {
+                hit_unsupported = true;
             }
-            let mod_name = mview
-                .get_str("name")
-                .or_else(|| mview.get_str("modifier.name"))
-                .unwrap_or_else(|| format!("Modifier_{stack_index}"));
-            let mod_type_num = mview
-                .get_int_any("type")
-                .or_else(|| mview.get_int_any("modifier.type"))
-                .unwrap_or(-1) as i32;
-            self.unsupported_modifiers.push(UnsupportedModifier {
-                object_name: name.clone(),
-                modifier_name: mod_name,
-                modifier_type: modifier_type_name(mod_type_num).to_string(),
-                stack_index,
-            });
+            if hit_unsupported {
+                self.unsupported_modifiers.push(UnsupportedModifier {
+                    object_name: name.clone(),
+                    modifier_name: m.name.clone(),
+                    modifier_type: m.modifier_type.clone(),
+                    stack_index: m.stack_index,
+                });
+            }
         }
 
-        // Object-level material overrides (`Object.mat` + `Object.matbits`)
         let material_overrides = self.extract_object_material_overrides(&view);
 
         let mut mesh_index = None;
+        let mut curve_index = None;
+        let mut font_index = None;
         let mut camera_index = None;
         let mut light_index = None;
         let mut instance_collection = None;
+        let mut instance_collection_index = None;
 
         let kind = match ob_type {
             OB_MESH => {
                 if let Some(data_bid) = view.deref_block("data") {
-                    let mi = self.resolve_mesh(data_bid);
-                    mesh_index = mi;
+                    mesh_index = self.resolve_mesh(data_bid);
                 }
                 ObjectKind::Mesh
             }
-            OB_CAMERA => {
+            OB_CURVES_LEGACY => {
                 if let Some(data_bid) = view.deref_block("data") {
-                    if let Some(cam) = extract_camera(self.blend, data_bid, &name, matrix_world) {
-                        let ci = self.cameras.len();
-                        self.cameras.push(cam);
-                        camera_index = Some(ci);
-                        if self.active_camera_ob_bid == Some(ob_bid) {
-                            self.active_camera = Some(ci);
+                    curve_index = self.resolve_curve(data_bid);
+                }
+                ObjectKind::Curve
+            }
+            OB_FONT => {
+                if let Some(data_bid) = view.deref_block("data") {
+                    font_index = self.resolve_font(data_bid);
+                }
+                ObjectKind::Font
+            }
+            OB_CAMERA => {
+                if register_scene_cam_lights {
+                    if let Some(data_bid) = view.deref_block("data") {
+                        if let Some(cam) = extract_camera(self.blend, data_bid, &name, matrix_world)
+                        {
+                            let ci = self.cameras.len();
+                            self.cameras.push(cam);
+                            camera_index = Some(ci);
+                            if self.active_camera_ob_bid == Some(ob_bid) {
+                                self.active_camera = Some(ci);
+                            }
                         }
                     }
                 }
                 ObjectKind::Camera
             }
             OB_LAMP => {
-                if let Some(data_bid) = view.deref_block("data") {
-                    if let Some(light) = extract_light(self.blend, data_bid, &name, matrix_world) {
-                        let li = self.lights.len();
-                        self.lights.push(light);
-                        light_index = Some(li);
+                if register_scene_cam_lights {
+                    if let Some(data_bid) = view.deref_block("data") {
+                        if let Some(light) =
+                            extract_light(self.blend, data_bid, &name, matrix_world)
+                        {
+                            let li = self.lights.len();
+                            self.lights.push(light);
+                            light_index = Some(li);
+                        }
                     }
                 }
                 ObjectKind::Light
             }
             OB_EMPTY => {
-                if let Some(ic_view) = view
-                    .deref_struct("instance_collection")
-                    .or_else(|| view.deref_struct("dup_group"))
+                if let Some(ic_bid) = view
+                    .deref_block("instance_collection")
+                    .or_else(|| view.deref_block("dup_group"))
                 {
-                    instance_collection = ic_view.id_name();
+                    if let Some(ic_view) = self.blend.block_view(ic_bid) {
+                        instance_collection = ic_view.id_name();
+                    }
+                    instance_collection_index = self.resolve_instanced_collection(ic_bid);
                 }
                 ObjectKind::Empty
             }
@@ -352,21 +398,99 @@ impl<'a> ExtractContext<'a> {
             }
         };
 
-        let idx = self.objects.len();
-        self.objects.push(SceneObject {
+        Some(SceneObject {
             name,
             kind,
             blender_type_name,
             visible,
             matrix_world,
             mesh_index,
+            curve_index,
+            font_index,
             camera_index,
             light_index,
             material_overrides,
+            modifiers,
             instance_collection,
+            instance_collection_index,
+        })
+    }
+
+    fn resolve_instanced_collection(&mut self, col_bid: BlockId) -> Option<usize> {
+        if let Some(&idx) = self.instanced_col_map.get(&col_bid) {
+            return Some(idx);
+        }
+        // Reserve slot up-front to guard against recursive collection instancing cycles
+        let slot_idx = self.instanced_collections.len();
+        self.instanced_col_map.insert(col_bid, slot_idx);
+        self.instanced_collections.push(InstancedCollectionData {
+            name: String::new(),
+            instance_offset: [0.0, 0.0, 0.0],
+            objects: Vec::new(),
         });
-        self.object_map.insert(ob_bid, idx);
-        Some(idx)
+
+        let col_view = self.blend.block_view(col_bid)?;
+        let name = col_view
+            .id_name()
+            .unwrap_or_else(|| "InstancedCollection".to_string());
+        let raw_ofs = col_view
+            .get_f32_array::<3>("instance_offset")
+            .or_else(|| col_view.get_f32_array::<3>("dupli_ofs"))
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let instance_offset = [
+            if raw_ofs[0].is_finite() { raw_ofs[0] } else { 0.0 },
+            if raw_ofs[1].is_finite() { raw_ofs[1] } else { 0.0 },
+            if raw_ofs[2].is_finite() { raw_ofs[2] } else { 0.0 },
+        ];
+
+        let mut collected = Vec::new();
+        let mut visited_cols = HashSet::new();
+        self.collect_instanced_objects(col_bid, true, &mut visited_cols, &mut collected);
+
+        self.instanced_collections[slot_idx] = InstancedCollectionData {
+            name,
+            instance_offset,
+            objects: collected,
+        };
+        Some(slot_idx)
+    }
+
+    fn collect_instanced_objects(
+        &mut self,
+        col_bid: BlockId,
+        parent_visible: bool,
+        visited: &mut HashSet<BlockId>,
+        out: &mut Vec<SceneObject>,
+    ) {
+        if !visited.insert(col_bid) {
+            return;
+        }
+        let Some(col_view) = self.blend.block_view(col_bid) else {
+            return;
+        };
+        let flag = col_view.get_int_any("flag").unwrap_or(0);
+        let eff_vis = parent_visible && ((flag & COLLECTION_HIDE_VIEWPORT) == 0);
+        if !eff_vis {
+            return;
+        }
+
+        let obj_bids: Vec<BlockId> = col_view
+            .iter_listbase("gobject")
+            .filter_map(|(_, co)| co.deref_block("ob"))
+            .collect();
+        for ob_bid in obj_bids {
+            if let Some(obj) = self.build_object(ob_bid, eff_vis, false) {
+                out.push(obj);
+            }
+        }
+
+        let child_bids: Vec<BlockId> = col_view
+            .iter_listbase("children")
+            .filter_map(|(_, cc)| cc.deref_block("collection"))
+            .collect();
+        for child_bid in child_bids {
+            self.collect_instanced_objects(child_bid, eff_vis, visited, out);
+        }
     }
 
     fn resolve_mesh(&mut self, mesh_bid: BlockId) -> Option<usize> {
@@ -381,6 +505,36 @@ impl<'a> ExtractContext<'a> {
         let idx = self.meshes.len();
         self.meshes.push(mesh);
         self.mesh_map.insert(mesh_bid, idx);
+        Some(idx)
+    }
+
+    fn resolve_curve(&mut self, curve_bid: BlockId) -> Option<usize> {
+        if let Some(&idx) = self.curve_map.get(&curve_bid) {
+            return Some(idx);
+        }
+        let blend = self.blend;
+        let mat_ctx = &mut self.mat_ctx;
+        let curve = extract_curve(blend, curve_bid, &mut |mat_bid| {
+            mat_ctx.resolve_material(blend, mat_bid)
+        })?;
+        let idx = self.curves.len();
+        self.curves.push(curve);
+        self.curve_map.insert(curve_bid, idx);
+        Some(idx)
+    }
+
+    fn resolve_font(&mut self, curve_bid: BlockId) -> Option<usize> {
+        if let Some(&idx) = self.font_map.get(&curve_bid) {
+            return Some(idx);
+        }
+        let blend = self.blend;
+        let mat_ctx = &mut self.mat_ctx;
+        let font = extract_font(blend, curve_bid, &mut |mat_bid| {
+            mat_ctx.resolve_material(blend, mat_bid)
+        })?;
+        let idx = self.fonts.len();
+        self.fonts.push(font);
+        self.font_map.insert(curve_bid, idx);
         Some(idx)
     }
 
@@ -410,8 +564,7 @@ impl<'a> ExtractContext<'a> {
     }
 }
 
-fn read_object_matrix(view: &StructView<'_>) -> [f32; 16] {
-    // Blender 4.2+ renamed `obmat[4][4]` to `object_to_world`
+pub(crate) fn read_object_matrix(view: &StructView<'_>) -> [f32; 16] {
     if let Some(m) = view
         .get_f32_array::<16>("object_to_world")
         .or_else(|| view.get_f32_array::<16>("obmat"))
@@ -430,7 +583,6 @@ fn read_object_matrix(view: &StructView<'_>) -> [f32; 16] {
         }
     }
 
-    // Fallback: build translation + scale matrix from `loc` and `scale`/`size`
     let loc = view.get_f32_array::<3>("loc").unwrap_or([0.0, 0.0, 0.0]);
     let scale = view
         .get_f32_array::<3>("scale")
@@ -550,7 +702,7 @@ fn object_type_name(ob_type: i32) -> &'static str {
     }
 }
 
-fn modifier_type_name(t: i32) -> &'static str {
+pub(crate) fn modifier_type_name(t: i32) -> &'static str {
     match t {
         1 => "SUBSURF",
         2 => "LATTICE",

@@ -219,6 +219,8 @@ export const VIEWER_STYLES = `
 }
 
 .bv-tree-badge.mesh { color: #f19a52; background: rgba(232, 125, 46, 0.16); }
+.bv-tree-badge.curve { color: #56d364; background: rgba(86, 211, 100, 0.15); }
+.bv-tree-badge.font { color: #d2a8ff; background: rgba(210, 168, 255, 0.16); }
 .bv-tree-badge.camera { color: #79b8ff; background: rgba(121, 184, 255, 0.14); }
 .bv-tree-badge.light { color: #f7d774; background: rgba(247, 215, 116, 0.15); }
 .bv-tree-badge.unsupported { color: #f48771; background: rgba(244, 135, 113, 0.16); }

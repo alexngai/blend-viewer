@@ -557,20 +557,22 @@ export class BlendViewerElement extends BaseElement {
         objBadge.className = `bv-tree-badge ${obj.kind.toLowerCase()}`;
         const shortTag: Record<string, string> = {
           MESH: "MESH",
-          CAMERA: "CAM",
-          LIGHT: "LGT",
-          EMPTY: "EMP",
           CURVE: "CRV",
           FONT: "TXT",
+          CAMERA: "CAM",
+          LIGHT: "LGT",
+          EMPTY: obj.instanceCollection ? "INST" : "EMP",
         };
         objBadge.textContent = shortTag[obj.blenderTypeName] ?? obj.blenderTypeName.slice(0, 4);
 
         const objName = document.createElement("span");
         objName.className = "bv-tree-name";
-        objName.textContent = obj.name;
+        objName.textContent = obj.instanceCollection
+          ? `${obj.name} → ${obj.instanceCollection}`
+          : obj.name;
 
         row.addEventListener("click", () => {
-          if (obj.kind === "MESH") {
+          if (obj.drawCallIndices.length > 0) {
             this.renderer?.focusObject(obj.index);
           }
         });

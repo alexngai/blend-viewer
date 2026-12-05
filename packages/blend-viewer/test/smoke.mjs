@@ -13,28 +13,68 @@ const fixturesDir = path.join(rootDir, "fixtures/generated");
 const wasmBytes = fs.readFileSync(wasmPath);
 const engine = await BlendWasmEngine.instantiate(wasmBytes);
 
-// 1. Verify Base-Only diagnostics on 06_modifiers_geonodes.blend
+// 1. Verify graceful stack stop on 06_modifiers_geonodes.blend (Subsurf(2) runs -> 192 tris, stops at GeoNodes #1)
 {
   const data = fs.readFileSync(path.join(fixturesDir, "06_modifiers_geonodes.blend"));
   const session = engine.load(data);
   const d = session.manifest.diagnostics;
-  assert.equal(d.fidelity, "base-only");
-  assert.equal(d.unsupportedModifiers.length, 2);
-  assert.deepEqual(
-    d.unsupportedModifiers.map((m) => m.modifierType),
-    ["SUBSURF", "NODES"]
-  );
-  assert.equal(d.stats.triangles, 12);
-  assert.ok(session.getGeometryArena().byteLength > 0);
+  assert.equal(d.fidelity, "partial");
+  assert.equal(d.stats.triangles, 192);
+  assert.equal(d.unsupportedModifiers.length, 1);
+  assert.equal(d.unsupportedModifiers[0].modifierType, "NODES");
+  assert.equal(d.unsupportedModifiers[0].stackIndex, 1);
 
-  // Verify NoopBakeProvider default stub
   const noop = new NoopBakeProvider();
   assert.equal(noop.shouldBake(d), false);
   await assert.rejects(() => noop.bake({ source: data.buffer, diagnostics: d }));
   session.dispose();
 }
 
-// 2. Verify PBR packed PNG extraction on 05_pbr_packed_textures.blend
+// 2. Verify M3 graceful stack stop on 20_m3_mod_stack_graceful_stop.blend
+//    Mirror(X) + Subsurf(1) -> 96 tris, stops at GeoNodes(#2) and skips AfterStopSolidify(#3)
+{
+  const data = fs.readFileSync(path.join(fixturesDir, "20_m3_mod_stack_graceful_stop.blend"));
+  const session = engine.load(data);
+  const d = session.manifest.diagnostics;
+  assert.equal(d.fidelity, "partial");
+  assert.equal(d.stats.triangles, 96);
+  assert.deepEqual(
+    d.unsupportedModifiers.map((m) => [m.modifierType, m.stackIndex]),
+    [
+      ["NODES", 2],
+      ["SOLIDIFY", 3],
+    ]
+  );
+  session.dispose();
+}
+
+// 3. Verify M3 Collection Instances, Curves/Text, and all 5 modifiers in WASM
+for (const [file, expectedTris] of [
+  ["13_m3_collection_instances.blend", 1956],
+  ["15_m3_mod_mirror.blend", 48],
+  ["16_m3_mod_array.blend", 48],
+  ["17_m3_mod_solidify.blend", 224],
+  ["18_m3_mod_subsurf.blend", 240],
+  ["19_m3_mod_bevel.blend", 108],
+]) {
+  const data = fs.readFileSync(path.join(fixturesDir, file));
+  const session = engine.load(data);
+  assert.equal(session.manifest.diagnostics.fidelity, "full", `${file} fidelity`);
+  assert.equal(session.manifest.diagnostics.stats.triangles, expectedTris, `${file} tris`);
+  session.dispose();
+}
+
+// 4. Verify M3 Curves & 3D Text in WASM
+{
+  const data = fs.readFileSync(path.join(fixturesDir, "14_m3_curves_and_text.blend"));
+  const session = engine.load(data);
+  assert.equal(session.manifest.diagnostics.fidelity, "full");
+  assert.ok(session.manifest.drawCalls.length >= 4);
+  assert.ok(session.manifest.diagnostics.stats.triangles >= 500);
+  session.dispose();
+}
+
+// 5. Verify PBR packed PNG extraction on 05_pbr_packed_textures.blend
 {
   const data = fs.readFileSync(path.join(fixturesDir, "05_pbr_packed_textures.blend"));
   const session = engine.load(data);
@@ -48,20 +88,7 @@ const engine = await BlendWasmEngine.instantiate(wasmBytes);
   session.dispose();
 }
 
-// 3. Verify partial fidelity diagnostics on 07_missing_texture_and_procedural_shader.blend
-{
-  const data = fs.readFileSync(
-    path.join(fixturesDir, "07_missing_texture_and_procedural_shader.blend")
-  );
-  const session = engine.load(data);
-  const d = session.manifest.diagnostics;
-  assert.equal(d.fidelity, "partial");
-  assert.ok(d.unsupportedShaderNodes.some((n) => n.nodeIdname === "ShaderNodeTexNoise"));
-  assert.ok(d.missingExternalFiles.some((f) => f.includes("does_not_exist.png")));
-  session.dispose();
-}
-
-// 4. Verify GLB hot-swap parser on Blender-exported reference GLBs
+// 6. Verify GLB hot-swap parser on Blender-exported reference GLBs
 {
   const glbBuf = fs.readFileSync(
     path.join(fixturesDir, "11_showcase_mechanical_flange.ref.glb")
@@ -74,9 +101,9 @@ const engine = await BlendWasmEngine.instantiate(wasmBytes);
   assert.equal(totalTris, 2416);
 }
 
-// 5. Verify error handling on corrupted input
+// 7. Verify error handling on corrupted input
 {
   assert.throws(() => engine.load(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])));
 }
 
-console.log("All blend-viewer JS/WASM/GLB integration tests passed!");
+console.log("All M0-M3 blend-viewer JS/WASM/GLB integration tests passed!");

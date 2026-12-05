@@ -1,9 +1,11 @@
 //! `blend-eval`: N-gon triangulation, split smooth/flat normal generation,
 //! coordinate conversion, contiguous GPU arena packing, and GLB export.
 
+pub mod curve_eval;
 #[cfg(feature = "glb")]
 pub mod glb;
 pub mod math;
+pub mod modifiers;
 pub mod pack;
 pub mod triangulate;
 

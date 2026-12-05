@@ -49,7 +49,7 @@ export interface CollectionNode {
 export interface ManifestObject {
   index: number;
   name: string;
-  kind: "MESH" | "CAMERA" | "LIGHT" | "EMPTY" | "UNSUPPORTED";
+  kind: "MESH" | "CURVE" | "FONT" | "CAMERA" | "LIGHT" | "EMPTY" | "UNSUPPORTED";
   blenderTypeName: string;
   visible: boolean;
   drawCallIndices: number[];

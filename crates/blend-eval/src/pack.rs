@@ -1,18 +1,21 @@
-//! Evaluates `SceneIR` into zero-copy GPU buffer arenas, split smooth/flat normals,
-//! boundary wireframes, and a JSON-serializable viewer manifest.
+//! Evaluates `SceneIR` (including Curves, 3D Fonts, Collection Instances, and the Top 5
+//! clean-room modifiers with graceful stack stop) into zero-copy GPU buffer arenas and a
+//! JSON-serializable viewer manifest.
 
 use std::collections::{BTreeMap, HashMap};
 
 use blend_scene::{
-    CameraProjection, CollectionNode, LightKind, MaterialData, MeshData, ObjectKind,
-    PackedImageData, SceneDiagnostics, SceneIR,
+    CameraProjection, CollectionNode, Fidelity, LightKind, MaterialData, MeshData, ObjectKind,
+    PackedImageData, SceneDiagnostics, SceneIR, SceneObject, UnsupportedModifier,
 };
 use serde::Serialize;
 
+use crate::curve_eval::{evaluate_curve, evaluate_font};
 use crate::math::{
-    add3, camera_matrix_zup_to_yup, len3, mat4_det3, mat4_transform_point, mesh_matrix_zup_to_yup,
-    newell_normal, normalize3, z_up_to_y_up,
+    add3, camera_matrix_zup_to_yup, len3, mat4_det3, mat4_mul, mat4_transform_point,
+    mesh_matrix_zup_to_yup, newell_normal, normalize3, z_up_to_y_up,
 };
+use crate::modifiers::evaluate_modifier_stack;
 use crate::triangulate::triangulate_polygon;
 
 #[derive(Debug, Clone)]
@@ -149,71 +152,243 @@ pub struct EvaluatedScene {
     pub thumbnail_rgba: Option<Vec<u8>>,
 }
 
-/// Evaluates a [`SceneIR`] into GPU-ready buffers in WebGL Y-up coordinate space.
-pub fn evaluate_scene(mut scene: SceneIR, options: &EvalOptions) -> EvaluatedScene {
-    let mut arena = Vec::<u8>::new();
-    let mut truncated = false;
-    let mut total_triangles = 0usize;
+struct PackState<'a> {
+    scene: &'a SceneIR,
+    options: &'a EvalOptions,
+    arena: Vec<u8>,
+    total_triangles: usize,
+    truncated: bool,
+    // Lazy caches for unmodified datablocks so shared meshes & collection instances are zero-copy
+    cached_mesh_prims: HashMap<usize, Vec<PrimitiveBufferDesc>>,
+    cached_curve_meshes: HashMap<usize, MeshData>,
+    cached_curve_prims: HashMap<usize, Vec<PrimitiveBufferDesc>>,
+    cached_font_meshes: HashMap<usize, MeshData>,
+    cached_font_prims: HashMap<usize, Vec<PrimitiveBufferDesc>>,
+    draw_calls: Vec<DrawCallDesc>,
+    skipped_modifiers: Vec<UnsupportedModifier>,
+    any_modifier_stopped_at_zero: bool,
+    world_min: [f32; 3],
+    world_max: [f32; 3],
+    has_bounds: bool,
+}
 
-    // Evaluate each unique MeshData once into its per-material-slot PrimitiveBufferDescs
-    let mut evaluated_meshes: Vec<Vec<PrimitiveBufferDesc>> = Vec::with_capacity(scene.meshes.len());
-    for mesh in &scene.meshes {
-        let prims = evaluate_mesh_to_arena(
-            mesh,
-            &mut arena,
-            &mut total_triangles,
-            options.max_triangles,
-            &mut truncated,
-        );
-        evaluated_meshes.push(prims);
+impl<'a> PackState<'a> {
+    fn get_base_datablock_mesh(&mut self, obj: &SceneObject) -> Option<(MeshData, bool)> {
+        if let Some(mi) = obj.mesh_index {
+            return Some((self.scene.meshes.get(mi)?.clone(), false));
+        }
+        if let Some(ci) = obj.curve_index {
+            if !self.cached_curve_meshes.contains_key(&ci) {
+                let c = self.scene.curves.get(ci)?;
+                self.cached_curve_meshes.insert(ci, evaluate_curve(c));
+            }
+            return Some((self.cached_curve_meshes[&ci].clone(), true));
+        }
+        if let Some(fi) = obj.font_index {
+            if !self.cached_font_meshes.contains_key(&fi) {
+                let f = self.scene.fonts.get(fi)?;
+                self.cached_font_meshes.insert(fi, evaluate_font(f));
+            }
+            return Some((self.cached_font_meshes[&fi].clone(), true));
+        }
+        None
     }
 
-    // Build draw calls per object + world bounding box
-    let mut draw_calls = Vec::new();
-    let mut manifest_objects = Vec::with_capacity(scene.objects.len());
-    let mut world_min = [f32::INFINITY; 3];
-    let mut world_max = [f32::NEG_INFINITY; 3];
-    let mut has_bounds = false;
+    fn eval_object_primitives(
+        &mut self,
+        obj: &SceneObject,
+    ) -> Option<(Vec<PrimitiveBufferDesc>, Vec<Option<usize>>)> {
+        if obj.modifiers.is_empty() {
+            // Fast path: reuse cached unmodified GPU buffers (crucial for instancing!)
+            if let Some(mi) = obj.mesh_index {
+                let mesh = self.scene.meshes.get(mi)?;
+                let mats = mesh.materials.clone();
+                if !self.cached_mesh_prims.contains_key(&mi) {
+                    let prims = evaluate_mesh_to_arena(
+                        mesh,
+                        &mut self.arena,
+                        &mut self.total_triangles,
+                        self.options.max_triangles,
+                        &mut self.truncated,
+                    );
+                    self.cached_mesh_prims.insert(mi, prims);
+                }
+                return Some((self.cached_mesh_prims[&mi].clone(), mats));
+            }
+            if let Some(ci) = obj.curve_index {
+                let c = self.scene.curves.get(ci)?;
+                let mats = c.materials.clone();
+                if !self.cached_curve_prims.contains_key(&ci) {
+                    if !self.cached_curve_meshes.contains_key(&ci) {
+                        self.cached_curve_meshes.insert(ci, evaluate_curve(c));
+                    }
+                    let prims = evaluate_mesh_to_arena(
+                        &self.cached_curve_meshes[&ci],
+                        &mut self.arena,
+                        &mut self.total_triangles,
+                        self.options.max_triangles,
+                        &mut self.truncated,
+                    );
+                    self.cached_curve_prims.insert(ci, prims);
+                }
+                return Some((self.cached_curve_prims[&ci].clone(), mats));
+            }
+            if let Some(fi) = obj.font_index {
+                let f = self.scene.fonts.get(fi)?;
+                let mats = f.materials.clone();
+                if !self.cached_font_prims.contains_key(&fi) {
+                    if !self.cached_font_meshes.contains_key(&fi) {
+                        self.cached_font_meshes.insert(fi, evaluate_font(f));
+                    }
+                    let prims = evaluate_mesh_to_arena(
+                        &self.cached_font_meshes[&fi],
+                        &mut self.arena,
+                        &mut self.total_triangles,
+                        self.options.max_triangles,
+                        &mut self.truncated,
+                    );
+                    self.cached_font_prims.insert(fi, prims);
+                }
+                return Some((self.cached_font_prims[&fi].clone(), mats));
+            }
+            return None;
+        }
 
-    for (obj_idx, obj) in scene.objects.iter().enumerate() {
-        let mut obj_dc_indices = Vec::new();
-        if let Some(mesh_idx) = obj.mesh_index {
-            let mat_yup = mesh_matrix_zup_to_yup(&obj.matrix_world);
+        // Object has viewport-enabled modifiers: evaluate stack sequentially with graceful stop
+        let (base_mesh, _) = self.get_base_datablock_mesh(obj)?;
+        let stack_res = evaluate_modifier_stack(
+            &obj.name,
+            &base_mesh,
+            &obj.modifiers,
+            self.options.max_triangles,
+        );
+        if !stack_res.skipped.is_empty() {
+            if !stack_res.applied_any {
+                self.any_modifier_stopped_at_zero = true;
+            }
+            self.skipped_modifiers.extend(stack_res.skipped);
+        }
+        let mats = stack_res.mesh.materials.clone();
+        let prims = evaluate_mesh_to_arena(
+            &stack_res.mesh,
+            &mut self.arena,
+            &mut self.total_triangles,
+            self.options.max_triangles,
+            &mut self.truncated,
+        );
+        Some((prims, mats))
+    }
+
+    fn emit_object_draw_calls(
+        &mut self,
+        owner_obj_idx: usize,
+        obj: &SceneObject,
+        world_zup: &[f32; 16],
+        visible: bool,
+        obj_dc_indices: &mut Vec<usize>,
+        depth: usize,
+    ) {
+        if depth > 8 {
+            return;
+        }
+
+        // 1. Direct geometry (Mesh, Curve, or Font)
+        if let Some((prims, datablock_mats)) = self.eval_object_primitives(obj) {
+            let mat_yup = mesh_matrix_zup_to_yup(world_zup);
             let negative_scale = mat4_det3(&mat_yup) < 0.0;
-            let mesh_mats = &scene.meshes[mesh_idx].materials;
-
-            for prim in &evaluated_meshes[mesh_idx] {
-                // Resolve material: object override first, then mesh slot
+            for prim in prims {
                 let mat_index = obj
                     .material_overrides
                     .get(prim.material_slot)
                     .copied()
                     .flatten()
-                    .or_else(|| mesh_mats.get(prim.material_slot).copied().flatten());
+                    .or_else(|| datablock_mats.get(prim.material_slot).copied().flatten());
 
-                // Expand world AABB from transformed local vertices for exact parity
                 expand_world_aabb_from_arena(
-                    &arena,
-                    prim,
+                    &self.arena,
+                    &prim,
                     &mat_yup,
-                    &mut world_min,
-                    &mut world_max,
-                    &mut has_bounds,
+                    &mut self.world_min,
+                    &mut self.world_max,
+                    &mut self.has_bounds,
                 );
 
-                let dc_idx = draw_calls.len();
-                draw_calls.push(DrawCallDesc {
-                    object_index: obj_idx,
+                let dc_idx = self.draw_calls.len();
+                self.draw_calls.push(DrawCallDesc {
+                    object_index: owner_obj_idx,
                     object_name: obj.name.clone(),
-                    visible: obj.visible,
+                    visible,
                     matrix_world: mat_yup,
                     negative_scale,
                     material_index: mat_index,
-                    primitive: prim.clone(),
+                    primitive: prim,
                 });
                 obj_dc_indices.push(dc_idx);
             }
         }
+
+        // 2. Collection Instance expansion (`OB_EMPTY` with `instance_collection`)
+        if let Some(ic_idx) = obj.instance_collection_index {
+            if let Some(col) = self.scene.instanced_collections.get(ic_idx) {
+                let ofs = col.instance_offset;
+                let neg_ofs_mat: [f32; 16] = [
+                    1.0, 0.0, 0.0, 0.0, //
+                    0.0, 1.0, 0.0, 0.0, //
+                    0.0, 0.0, 1.0, 0.0, //
+                    -ofs[0], -ofs[1], -ofs[2], 1.0, //
+                ];
+                let inst_base = mat4_mul(world_zup, &neg_ofs_mat);
+                for child in &col.objects {
+                    if !child.visible {
+                        continue;
+                    }
+                    let child_world = mat4_mul(&inst_base, &child.matrix_world);
+                    self.emit_object_draw_calls(
+                        owner_obj_idx,
+                        child,
+                        &child_world,
+                        visible && child.visible,
+                        obj_dc_indices,
+                        depth + 1,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates a [`SceneIR`] into GPU-ready buffers in WebGL Y-up coordinate space.
+pub fn evaluate_scene(mut scene: SceneIR, options: &EvalOptions) -> EvaluatedScene {
+    let mut state = PackState {
+        scene: &scene,
+        options,
+        arena: Vec::new(),
+        total_triangles: 0,
+        truncated: false,
+        cached_mesh_prims: HashMap::new(),
+        cached_curve_meshes: HashMap::new(),
+        cached_curve_prims: HashMap::new(),
+        cached_font_meshes: HashMap::new(),
+        cached_font_prims: HashMap::new(),
+        draw_calls: Vec::new(),
+        skipped_modifiers: Vec::new(),
+        any_modifier_stopped_at_zero: false,
+        world_min: [f32::INFINITY; 3],
+        world_max: [f32::NEG_INFINITY; 3],
+        has_bounds: false,
+    };
+
+    let mut manifest_objects = Vec::with_capacity(scene.objects.len());
+    for (obj_idx, obj) in scene.objects.iter().enumerate() {
+        let mut obj_dc_indices = Vec::new();
+        state.emit_object_draw_calls(
+            obj_idx,
+            obj,
+            &obj.matrix_world,
+            obj.visible,
+            &mut obj_dc_indices,
+            0,
+        );
 
         manifest_objects.push(ManifestObject {
             index: obj_idx,
@@ -225,6 +400,20 @@ pub fn evaluate_scene(mut scene: SceneIR, options: &EvalOptions) -> EvaluatedSce
             instance_collection: obj.instance_collection.clone(),
         });
     }
+
+    let arena = state.arena;
+    let draw_calls = state.draw_calls;
+    let skipped_modifiers = state.skipped_modifiers;
+    let truncated = state.truncated;
+    let any_stopped_at_zero = state.any_modifier_stopped_at_zero;
+    let world_aabb = if state.has_bounds {
+        Some(Aabb {
+            min: state.world_min,
+            max: state.world_max,
+        })
+    } else {
+        None
+    };
 
     // Convert cameras and lights to WebGL Y-up space
     let cameras: Vec<ManifestCamera> = scene
@@ -280,21 +469,24 @@ pub fn evaluate_scene(mut scene: SceneIR, options: &EvalOptions) -> EvaluatedSce
         None => (None, None),
     };
 
-    // Update diagnostics with evaluated triangle count and truncation status
+    // Recompute final evaluated triangle count, skipped modifiers, and fidelity
     let evaluated_tris: usize = draw_calls.iter().map(|dc| dc.primitive.idx_count / 3).sum();
     scene.diagnostics.stats.triangles = evaluated_tris;
     scene.diagnostics.truncated_by_budget = truncated;
-    if truncated && scene.diagnostics.fidelity == blend_scene::Fidelity::Full {
-        scene.diagnostics.fidelity = blend_scene::Fidelity::Partial;
-    }
+    scene.diagnostics.unsupported_modifiers = skipped_modifiers;
 
-    let world_aabb = if has_bounds {
-        Some(Aabb {
-            min: world_min,
-            max: world_max,
-        })
+    let has_skipped_mods = !scene.diagnostics.unsupported_modifiers.is_empty();
+    let has_other_gaps = !scene.diagnostics.unsupported_object_types.is_empty()
+        || !scene.diagnostics.unsupported_shader_nodes.is_empty()
+        || !scene.diagnostics.missing_external_files.is_empty()
+        || truncated;
+
+    scene.diagnostics.fidelity = if !has_skipped_mods && !has_other_gaps {
+        Fidelity::Full
+    } else if has_skipped_mods && any_stopped_at_zero {
+        Fidelity::BaseOnly
     } else {
-        None
+        Fidelity::Partial
     };
 
     let manifest = ViewerManifest {
@@ -332,10 +524,8 @@ fn evaluate_mesh_to_arena(
         return Vec::new();
     }
 
-    // 1. Convert all local positions to WebGL Y-up once
     let pos_yup: Vec<[f32; 3]> = mesh.positions.iter().map(|&p| z_up_to_y_up(p)).collect();
 
-    // 2. Compute per-face Newell normal (area-weighted) and accumulate smooth vertex normals
     let mut face_normals = vec![[0.0f32, 1.0, 0.0]; face_count];
     let mut smooth_accum = vec![[0.0f32; 3]; pos_yup.len()];
     let mut poly_pts = Vec::with_capacity(8);
@@ -377,7 +567,6 @@ fn evaluate_mesh_to_arena(
 
     let smooth_normals: Vec<[f32; 3]> = smooth_accum.into_iter().map(normalize3).collect();
 
-    // 3. Bucket faces by material slot (BTreeMap for deterministic draw-call order)
     let mut faces_by_mat: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for f in 0..face_count {
         let slot = mesh.face_material_indices.get(f).copied().unwrap_or(0) as usize;
@@ -431,7 +620,6 @@ fn evaluate_mesh_to_arena(
             let is_sharp = mesh.face_sharp.get(f).copied().unwrap_or(false);
             let f_norm = face_normals[f];
 
-            // Emit vertices for each corner of this polygon
             let mut local_v_ids: Vec<u32> = Vec::with_capacity(corners.len());
             for (ci, &vi) in corners.iter().enumerate() {
                 let p = pos_yup[vi as usize];
@@ -467,14 +655,12 @@ fn evaluate_mesh_to_arena(
                 local_v_ids.push(vid);
             }
 
-            // Emit clean polygon boundary edges for Wireframe mode
             let cn = local_v_ids.len();
             for i in 0..cn {
                 out_wire_idx.push(local_v_ids[i]);
                 out_wire_idx.push(local_v_ids[(i + 1) % cn]);
             }
 
-            // Triangulate polygon
             tri_scratch.clear();
             triangulate_polygon(&poly_pts, &mut tri_scratch);
             for &[a, b, c] in &tri_scratch {
@@ -489,7 +675,6 @@ fn evaluate_mesh_to_arena(
             continue;
         }
 
-        // Pack into contiguous 4-byte-aligned arena
         let pos_offset = append_f32x3_slice(arena, &out_pos);
         let norm_offset = append_f32x3_slice(arena, &out_norm);
         let uv_offset = append_f32x2_slice(arena, &out_uv);

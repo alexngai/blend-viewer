@@ -1,0 +1,1441 @@
+//! Clean-room implementations of the Top 5 Blender modifiers (Mirror, Array, Solidify,
+//! Subsurf, Bevel) plus sequential stack evaluation with graceful stop at the first
+//! unsupported modifier.
+
+use std::collections::{BTreeMap, HashMap};
+
+use blend_scene::{MeshData, ModifierSpec, ObjectModifier, UnsupportedModifier};
+
+use crate::math::{add3, dot3, len3, mat4_transform_point, newell_normal, normalize3, sub3};
+
+/// Result of evaluating an object's modifier stack.
+pub struct StackEvalResult {
+    pub mesh: MeshData,
+    pub skipped: Vec<UnsupportedModifier>,
+    /// True if at least one modifier was evaluated before stopping (or all modifiers succeeded).
+    pub applied_any: bool,
+}
+
+/// Walks `modifiers` in exact stack order, applying supported modifiers and stopping
+/// cleanly at the first unsupported modifier (reporting it and all subsequent modifiers).
+pub fn evaluate_modifier_stack(
+    object_name: &str,
+    base_mesh: &MeshData,
+    modifiers: &[ObjectModifier],
+    max_triangles: usize,
+) -> StackEvalResult {
+    if modifiers.is_empty() {
+        return StackEvalResult {
+            mesh: base_mesh.clone(),
+            skipped: Vec::new(),
+            applied_any: false,
+        };
+    }
+
+    let mut mesh = base_mesh.clone();
+    let mut applied_any = false;
+
+    for (pos_idx, m) in modifiers.iter().enumerate() {
+        match &m.spec {
+            ModifierSpec::Mirror {
+                axis_x,
+                axis_y,
+                axis_z,
+                bisect_x,
+                bisect_y,
+                bisect_z,
+                flip_x,
+                flip_y,
+                flip_z,
+                merge,
+                tolerance,
+                mirror_u,
+                mirror_v,
+                uv_offset,
+                mirror_ob_matrix,
+            } => {
+                apply_mirror(
+                    &mut mesh,
+                    [*axis_x, *axis_y, *axis_z],
+                    [*bisect_x, *bisect_y, *bisect_z],
+                    [*flip_x, *flip_y, *flip_z],
+                    *merge,
+                    *tolerance,
+                    *mirror_u,
+                    *mirror_v,
+                    *uv_offset,
+                    mirror_ob_matrix.as_ref(),
+                );
+                applied_any = true;
+            }
+            ModifierSpec::Array {
+                count,
+                use_constant,
+                constant_offset,
+                use_relative,
+                relative_offset,
+                use_object,
+                object_delta_matrix,
+                uv_offset,
+            } => {
+                apply_array(
+                    &mut mesh,
+                    *count,
+                    *use_constant,
+                    *constant_offset,
+                    *use_relative,
+                    *relative_offset,
+                    *use_object,
+                    object_delta_matrix.as_ref(),
+                    *uv_offset,
+                    max_triangles,
+                );
+                applied_any = true;
+            }
+            ModifierSpec::Solidify {
+                thickness,
+                offset_fac,
+                use_rim,
+                only_rim,
+                flip_normals,
+                mat_offset,
+                mat_offset_rim,
+            } => {
+                apply_solidify(
+                    &mut mesh,
+                    *thickness,
+                    *offset_fac,
+                    *use_rim,
+                    *only_rim,
+                    *flip_normals,
+                    *mat_offset,
+                    *mat_offset_rim,
+                );
+                applied_any = true;
+            }
+            ModifierSpec::Subsurf { simple, levels } => {
+                apply_subsurf(&mut mesh, *simple, *levels, max_triangles);
+                applied_any = true;
+            }
+            ModifierSpec::Bevel {
+                width,
+                segments,
+                vertices_only,
+                angle_limit_rad,
+                profile,
+            } => {
+                apply_bevel(
+                    &mut mesh,
+                    *width,
+                    *segments,
+                    *vertices_only,
+                    *angle_limit_rad,
+                    *profile,
+                );
+                applied_any = true;
+            }
+            ModifierSpec::Unsupported { .. } => {
+                // Graceful stack stop: record this modifier and all subsequent ones
+                let skipped = modifiers[pos_idx..]
+                    .iter()
+                    .map(|sm| UnsupportedModifier {
+                        object_name: object_name.to_string(),
+                        modifier_name: sm.name.clone(),
+                        modifier_type: sm.modifier_type.clone(),
+                        stack_index: sm.stack_index,
+                    })
+                    .collect();
+                return StackEvalResult {
+                    mesh,
+                    skipped,
+                    applied_any,
+                };
+            }
+        }
+    }
+
+    StackEvalResult {
+        mesh,
+        skipped: Vec::new(),
+        applied_any,
+    }
+}
+
+// ============================================================================
+// 1. MIRROR MODIFIER (bisect + mirror + winding flip + UV mirror + merge weld)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_mirror(
+    mesh: &mut MeshData,
+    axes: [bool; 3],
+    bisect: [bool; 3],
+    flip: [bool; 3],
+    merge: bool,
+    tolerance: f32,
+    mirror_u: bool,
+    mirror_v: bool,
+    uv_offset: [f32; 2],
+    mirror_ob: Option<&[f32; 16]>,
+) {
+    for axis in 0..3 {
+        if !axes[axis] {
+            continue;
+        }
+        // Compute symmetry plane (origin + unit normal) in object local space
+        let (plane_pt, plane_n) = if let Some(m) = mirror_ob {
+            let p = [m[12], m[13], m[14]];
+            let col = axis * 4;
+            let n = normalize3([m[col], m[col + 1], m[col + 2]]);
+            (p, n)
+        } else {
+            let mut n = [0.0f32; 3];
+            n[axis] = 1.0;
+            ([0.0, 0.0, 0.0], n)
+        };
+
+        if bisect[axis] {
+            let keep_sign = if flip[axis] { -1.0f32 } else { 1.0f32 };
+            bisect_mesh_plane(mesh, plane_pt, plane_n, keep_sign);
+        }
+
+        let orig_vcount = mesh.positions.len();
+        let orig_fcount = mesh.face_count();
+        if orig_vcount == 0 || orig_fcount == 0 {
+            continue;
+        }
+
+        // Map each original vertex to its mirrored vertex (or itself if within merge tolerance)
+        let mut mirror_map = vec![0u32; orig_vcount];
+        for vi in 0..orig_vcount {
+            let p = mesh.positions[vi];
+            let d = dot3(sub3(p, plane_pt), plane_n);
+            if merge && d.abs() <= tolerance {
+                // Snap seam vertex onto mirror plane and reuse it
+                mesh.positions[vi] = [
+                    p[0] - plane_n[0] * d,
+                    p[1] - plane_n[1] * d,
+                    p[2] - plane_n[2] * d,
+                ];
+                mirror_map[vi] = vi as u32;
+            } else {
+                let mp = [
+                    p[0] - 2.0 * d * plane_n[0],
+                    p[1] - 2.0 * d * plane_n[1],
+                    p[2] - 2.0 * d * plane_n[2],
+                ];
+                let new_idx = mesh.positions.len() as u32;
+                mesh.positions.push(mp);
+                mirror_map[vi] = new_idx;
+            }
+        }
+
+        // Duplicate faces with reversed winding so outward normals stay valid
+        for f in 0..orig_fcount {
+            let start = mesh.face_offsets[f] as usize;
+            let end = mesh.face_offsets[f + 1] as usize;
+            if end <= start {
+                continue;
+            }
+            for ci in (start..end).rev() {
+                let ov = mesh.corner_verts[ci] as usize;
+                mesh.corner_verts.push(mirror_map[ov]);
+                if let Some(uvs) = mesh.corner_uvs.as_mut() {
+                    let mut uv = uvs.get(ci).copied().unwrap_or([0.0, 0.0]);
+                    if mirror_u {
+                        uv[0] = 1.0 - uv[0] + uv_offset[0];
+                    }
+                    if mirror_v {
+                        uv[1] = 1.0 - uv[1] + uv_offset[1];
+                    }
+                    uvs.push(uv);
+                }
+            }
+            mesh.face_offsets.push(mesh.corner_verts.len() as u32);
+            mesh.face_sharp.push(mesh.face_sharp[f]);
+            mesh.face_material_indices.push(mesh.face_material_indices[f]);
+        }
+    }
+}
+
+/// Sutherland–Hodgman polygon clip keeping the half-space `dot(p - plane_pt, plane_n) * keep_sign >= 0`.
+fn bisect_mesh_plane(mesh: &mut MeshData, plane_pt: [f32; 3], plane_n: [f32; 3], keep_sign: f32) {
+    let fcount = mesh.face_count();
+    let has_uvs = mesh.corner_uvs.is_some();
+
+    let mut new_offsets = Vec::with_capacity(fcount + 1);
+    new_offsets.push(0u32);
+    let mut new_corners = Vec::new();
+    let mut new_uvs = if has_uvs { Some(Vec::new()) } else { None };
+    let mut new_sharp = Vec::new();
+    let mut new_mats = Vec::new();
+    let mut edge_cut_cache: HashMap<(u32, u32), u32> = HashMap::new();
+
+    for f in 0..fcount {
+        let start = mesh.face_offsets[f] as usize;
+        let end = mesh.face_offsets[f + 1] as usize;
+        let n = end.saturating_sub(start);
+        if n < 3 {
+            continue;
+        }
+        let mut poly_v: Vec<u32> = Vec::with_capacity(n + 2);
+        let mut poly_uv: Vec<[f32; 2]> = Vec::with_capacity(n + 2);
+
+        for i in 0..n {
+            let ci = start + i;
+            let cj = start + ((i + 1) % n);
+            let va = mesh.corner_verts[ci];
+            let vb = mesh.corner_verts[cj];
+            let pa = mesh.positions[va as usize];
+            let pb = mesh.positions[vb as usize];
+            let da = dot3(sub3(pa, plane_pt), plane_n) * keep_sign;
+            let db = dot3(sub3(pb, plane_pt), plane_n) * keep_sign;
+            let uva = mesh
+                .corner_uvs
+                .as_ref()
+                .and_then(|u| u.get(ci).copied())
+                .unwrap_or([0.0, 0.0]);
+            let uvb = mesh
+                .corner_uvs
+                .as_ref()
+                .and_then(|u| u.get(cj).copied())
+                .unwrap_or([0.0, 0.0]);
+
+            let in_a = da >= -1e-6;
+            let in_b = db >= -1e-6;
+
+            if in_a {
+                poly_v.push(va);
+                poly_uv.push(uva);
+            }
+            if in_a != in_b {
+                let denom = da - db;
+                let t = if denom.abs() > 1e-8 {
+                    (da / denom).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let key = if va < vb { (va, vb) } else { (vb, va) };
+                let cut_v = *edge_cut_cache.entry(key).or_insert_with(|| {
+                    let p = [
+                        pa[0] + (pb[0] - pa[0]) * t,
+                        pa[1] + (pb[1] - pa[1]) * t,
+                        pa[2] + (pb[2] - pa[2]) * t,
+                    ];
+                    let id = mesh.positions.len() as u32;
+                    mesh.positions.push(p);
+                    id
+                });
+                poly_v.push(cut_v);
+                poly_uv.push([
+                    uva[0] + (uvb[0] - uva[0]) * t,
+                    uva[1] + (uvb[1] - uva[1]) * t,
+                ]);
+            }
+        }
+
+        if poly_v.len() >= 3 {
+            new_corners.extend_from_slice(&poly_v);
+            if let Some(u_out) = new_uvs.as_mut() {
+                u_out.extend_from_slice(&poly_uv);
+            }
+            new_offsets.push(new_corners.len() as u32);
+            new_sharp.push(mesh.face_sharp[f]);
+            new_mats.push(mesh.face_material_indices[f]);
+        }
+    }
+
+    mesh.face_offsets = new_offsets;
+    mesh.corner_verts = new_corners;
+    mesh.corner_uvs = new_uvs;
+    mesh.face_sharp = new_sharp;
+    mesh.face_material_indices = new_mats;
+}
+
+// ============================================================================
+// 2. ARRAY MODIFIER (constant + relative + object offset)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_array(
+    mesh: &mut MeshData,
+    count: usize,
+    use_constant: bool,
+    constant_offset: [f32; 3],
+    use_relative: bool,
+    relative_offset: [f32; 3],
+    use_object: bool,
+    object_delta: Option<&[f32; 16]>,
+    uv_offset: [f32; 2],
+    max_triangles: usize,
+) {
+    if count <= 1 || mesh.positions.is_empty() || mesh.face_count() == 0 {
+        return;
+    }
+
+    let base_tris = mesh.estimated_triangles().max(1);
+    let safe_count = count.min((max_triangles / base_tris).max(1)).min(256);
+    if safe_count <= 1 {
+        return;
+    }
+
+    // Compute local AABB extents for relative offset
+    let mut bmin = [f32::INFINITY; 3];
+    let mut bmax = [f32::NEG_INFINITY; 3];
+    for &p in &mesh.positions {
+        for i in 0..3 {
+            if p[i] < bmin[i] {
+                bmin[i] = p[i];
+            }
+            if p[i] > bmax[i] {
+                bmax[i] = p[i];
+            }
+        }
+    }
+    let extent = [bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]];
+
+    let mut step_trans = [0.0f32; 3];
+    if use_constant {
+        for i in 0..3 {
+            step_trans[i] += constant_offset[i];
+        }
+    }
+    if use_relative {
+        for i in 0..3 {
+            step_trans[i] += relative_offset[i] * extent[i];
+        }
+    }
+
+    // Build single-step matrix: step_mat = object_delta (if enabled) + linear translation
+    let mut step_mat = if use_object {
+        object_delta.copied().unwrap_or([
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ])
+    } else {
+        [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]
+    };
+    step_mat[12] += step_trans[0];
+    step_mat[13] += step_trans[1];
+    step_mat[14] += step_trans[2];
+
+    let orig_vcount = mesh.positions.len();
+    let orig_fcount = mesh.face_count();
+    let orig_corners = mesh.corner_verts.clone();
+    let orig_offsets = mesh.face_offsets.clone();
+    let orig_uvs = mesh.corner_uvs.clone();
+    let orig_sharp = mesh.face_sharp.clone();
+    let orig_mats = mesh.face_material_indices.clone();
+
+    let mut cur_mat = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+
+    for step in 1..safe_count {
+        cur_mat = crate::math::mat4_mul(&step_mat, &cur_mat);
+        let v_base = mesh.positions.len() as u32;
+        for vi in 0..orig_vcount {
+            mesh.positions
+                .push(mat4_transform_point(&cur_mat, mesh.positions[vi]));
+        }
+
+        let du = uv_offset[0] * (step as f32);
+        let dv = uv_offset[1] * (step as f32);
+        for f in 0..orig_fcount {
+            let s = orig_offsets[f] as usize;
+            let e = orig_offsets[f + 1] as usize;
+            for ci in s..e {
+                mesh.corner_verts.push(v_base + orig_corners[ci]);
+                if let (Some(out_uvs), Some(src_uvs)) = (mesh.corner_uvs.as_mut(), orig_uvs.as_ref())
+                {
+                    let uv = src_uvs.get(ci).copied().unwrap_or([0.0, 0.0]);
+                    out_uvs.push([uv[0] + du, uv[1] + dv]);
+                }
+            }
+            mesh.face_offsets.push(mesh.corner_verts.len() as u32);
+            mesh.face_sharp.push(orig_sharp[f]);
+            mesh.face_material_indices.push(orig_mats[f]);
+        }
+    }
+}
+
+// ============================================================================
+// 3. SOLIDIFY MODIFIER (shell extrusion + rim bridging)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_solidify(
+    mesh: &mut MeshData,
+    thickness: f32,
+    offset_fac: f32,
+    use_rim: bool,
+    only_rim: bool,
+    flip_normals: bool,
+    mat_offset: i16,
+    mat_offset_rim: i16,
+) {
+    let orig_vcount = mesh.positions.len();
+    let orig_fcount = mesh.face_count();
+    if orig_vcount == 0 || orig_fcount == 0 || thickness.abs() < 1e-7 {
+        return;
+    }
+
+    // 1. Compute area-weighted vertex normals in Blender local Z-up space
+    let mut v_normals = vec![[0.0f32; 3]; orig_vcount];
+    let mut poly_pts = Vec::with_capacity(8);
+    let mut directed_edges: HashMap<(u32, u32), (usize, usize, u16)> = HashMap::new();
+
+    for f in 0..orig_fcount {
+        let s = mesh.face_offsets[f] as usize;
+        let e = mesh.face_offsets[f + 1] as usize;
+        let n = e.saturating_sub(s);
+        if n < 3 {
+            continue;
+        }
+        poly_pts.clear();
+        for &vi in &mesh.corner_verts[s..e] {
+            poly_pts.push(mesh.positions[vi as usize]);
+        }
+        let fn_raw = newell_normal(&poly_pts);
+        for &vi in &mesh.corner_verts[s..e] {
+            v_normals[vi as usize] = add3(v_normals[vi as usize], fn_raw);
+        }
+        for i in 0..n {
+            let a = mesh.corner_verts[s + i];
+            let b = mesh.corner_verts[s + ((i + 1) % n)];
+            directed_edges.insert((a, b), (s + i, s + ((i + 1) % n), mesh.face_material_indices[f]));
+        }
+    }
+    for vn in &mut v_normals {
+        *vn = normalize3(*vn);
+    }
+
+    // Blender Solidify offset formula:
+    //   outer_ofs = thickness * (offset_fac + 1) * 0.5
+    //   inner_ofs = thickness * (offset_fac - 1) * 0.5
+    // So when offset_fac == -1.0 (default), outer stays at 0 and inner moves inward by -thickness.
+    let outer_ofs = thickness * (offset_fac + 1.0) * 0.5;
+    let inner_ofs = thickness * (offset_fac - 1.0) * 0.5;
+
+    let orig_positions = mesh.positions.clone();
+    let orig_offsets = mesh.face_offsets.clone();
+    let orig_corners = mesh.corner_verts.clone();
+    let orig_uvs = mesh.corner_uvs.clone();
+    let orig_sharp = mesh.face_sharp.clone();
+    let orig_mats = mesh.face_material_indices.clone();
+
+    // Update outer shell vertex positions and append inner shell vertices
+    for vi in 0..orig_vcount {
+        let p = orig_positions[vi];
+        let n = v_normals[vi];
+        mesh.positions[vi] = [
+            p[0] + n[0] * outer_ofs,
+            p[1] + n[1] * outer_ofs,
+            p[2] + n[2] * outer_ofs,
+        ];
+    }
+    let inner_base = orig_vcount as u32;
+    for vi in 0..orig_vcount {
+        let p = orig_positions[vi];
+        let n = v_normals[vi];
+        mesh.positions.push([
+            p[0] + n[0] * inner_ofs,
+            p[1] + n[1] * inner_ofs,
+            p[2] + n[2] * inner_ofs,
+        ]);
+    }
+
+    let mat_max = mesh.materials.len().saturating_sub(1) as i32;
+    let offset_slot = |base: u16, delta: i16| -> u16 {
+        ((base as i32) + (delta as i32)).clamp(0, mat_max.max(0)) as u16
+    };
+
+    mesh.face_offsets.clear();
+    mesh.face_offsets.push(0);
+    mesh.corner_verts.clear();
+    if let Some(u) = mesh.corner_uvs.as_mut() {
+        u.clear();
+    }
+    mesh.face_sharp.clear();
+    mesh.face_material_indices.clear();
+
+    let invert_shell = (thickness < 0.0) ^ flip_normals;
+
+    // Emit outer + inner shell faces unless `only_rim` is requested
+    if !only_rim {
+        for f in 0..orig_fcount {
+            let s = orig_offsets[f] as usize;
+            let e = orig_offsets[f + 1] as usize;
+            // Outer shell
+            if !invert_shell {
+                for ci in s..e {
+                    mesh.corner_verts.push(orig_corners[ci]);
+                    push_uv(&mut mesh.corner_uvs, &orig_uvs, ci);
+                }
+            } else {
+                for ci in (s..e).rev() {
+                    mesh.corner_verts.push(orig_corners[ci]);
+                    push_uv(&mut mesh.corner_uvs, &orig_uvs, ci);
+                }
+            }
+            mesh.face_offsets.push(mesh.corner_verts.len() as u32);
+            mesh.face_sharp.push(orig_sharp[f]);
+            mesh.face_material_indices.push(orig_mats[f]);
+
+            // Inner shell (opposite winding)
+            if !invert_shell {
+                for ci in (s..e).rev() {
+                    mesh.corner_verts.push(inner_base + orig_corners[ci]);
+                    push_uv(&mut mesh.corner_uvs, &orig_uvs, ci);
+                }
+            } else {
+                for ci in s..e {
+                    mesh.corner_verts.push(inner_base + orig_corners[ci]);
+                    push_uv(&mut mesh.corner_uvs, &orig_uvs, ci);
+                }
+            }
+            mesh.face_offsets.push(mesh.corner_verts.len() as u32);
+            mesh.face_sharp.push(orig_sharp[f]);
+            mesh.face_material_indices
+                .push(offset_slot(orig_mats[f], mat_offset));
+        }
+    }
+
+    // Bridge open boundary edges (a -> b with no twin b -> a) with rim quads
+    if use_rim {
+        let mut boundary: Vec<((u32, u32), (usize, usize, u16))> = directed_edges
+            .iter()
+            .filter(|(&(a, b), _)| !directed_edges.contains_key(&(b, a)))
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        boundary.sort_by_key(|&(k, _)| k);
+
+        for ((a, b), (ci_a, ci_b, f_mat)) in boundary {
+            let ia = inner_base + a;
+            let ib = inner_base + b;
+            let quad = if !invert_shell {
+                [b, a, ia, ib]
+            } else {
+                [a, b, ib, ia]
+            };
+            let uvs_c = if !invert_shell {
+                [ci_b, ci_a, ci_a, ci_b]
+            } else {
+                [ci_a, ci_b, ci_b, ci_a]
+            };
+            mesh.corner_verts.extend_from_slice(&quad);
+            for ci in uvs_c {
+                push_uv(&mut mesh.corner_uvs, &orig_uvs, ci);
+            }
+            mesh.face_offsets.push(mesh.corner_verts.len() as u32);
+            mesh.face_sharp.push(true);
+            mesh.face_material_indices
+                .push(offset_slot(f_mat, mat_offset_rim));
+        }
+    }
+}
+
+fn push_uv(dst: &mut Option<Vec<[f32; 2]>>, src: &Option<Vec<[f32; 2]>>, ci: usize) {
+    if let (Some(d), Some(s)) = (dst.as_mut(), src.as_ref()) {
+        d.push(s.get(ci).copied().unwrap_or([0.0, 0.0]));
+    }
+}
+
+// ============================================================================
+// 4. SUBSURF MODIFIER (Catmull-Clark & Simple subdivision)
+// ============================================================================
+
+pub fn apply_subsurf(mesh: &mut MeshData, simple: bool, levels: u8, max_triangles: usize) {
+    let iters = levels.min(4);
+    let mut ran = false;
+    for _ in 0..iters {
+        let fcount = mesh.face_count();
+        if fcount == 0 || mesh.positions.is_empty() {
+            return;
+        }
+        let est_next_tris = mesh.corner_verts.len() * 2;
+        if est_next_tris > max_triangles {
+            break;
+        }
+        subdivide_once(mesh, simple);
+        ran = true;
+    }
+    if ran && !simple {
+        project_catmull_clark_limit_surface(mesh);
+    }
+}
+
+/// Projects interior quad-mesh vertices onto the exact Catmull-Clark limit surface
+/// (`P_inf = (n^2 * P + 4 * sum(E_nbr) + sum(F_opp)) / (n * (n + 5))`), matching Blender's
+/// default OpenSubdiv `use_limit_surface = True`.
+fn project_catmull_clark_limit_surface(mesh: &mut MeshData) {
+    let vcount = mesh.positions.len();
+    let fcount = mesh.face_count();
+    let mut edge_count: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut edge_sum = vec![[0.0f32; 3]; vcount];
+    let mut opp_sum = vec![[0.0f32; 3]; vcount];
+    let mut valence = vec![0u32; vcount];
+
+    for f in 0..fcount {
+        let s = mesh.face_offsets[f] as usize;
+        let e = mesh.face_offsets[f + 1] as usize;
+        if e - s != 4 {
+            continue;
+        }
+        let q = [
+            mesh.corner_verts[s] as usize,
+            mesh.corner_verts[s + 1] as usize,
+            mesh.corner_verts[s + 2] as usize,
+            mesh.corner_verts[s + 3] as usize,
+        ];
+        for i in 0..4 {
+            let a = q[i];
+            let b = q[(i + 1) % 4];
+            let opp = q[(i + 2) % 4];
+            *edge_count.entry(edge_key(a as u32, b as u32)).or_insert(0) += 1;
+            edge_sum[a] = add3(edge_sum[a], mesh.positions[b]);
+            opp_sum[a] = add3(opp_sum[a], mesh.positions[opp]);
+            valence[a] += 1;
+        }
+    }
+
+    let mut is_boundary = vec![false; vcount];
+    for (&(a, b), &cnt) in &edge_count {
+        if cnt != 2 {
+            is_boundary[a as usize] = true;
+            is_boundary[b as usize] = true;
+        }
+    }
+
+    let orig = mesh.positions.clone();
+    for vi in 0..vcount {
+        if is_boundary[vi] || valence[vi] < 3 {
+            continue;
+        }
+        let n = valence[vi] as f32;
+        let denom = n * (n + 5.0);
+        let p = orig[vi];
+        mesh.positions[vi] = [
+            (n * n * p[0] + 4.0 * edge_sum[vi][0] + opp_sum[vi][0]) / denom,
+            (n * n * p[1] + 4.0 * edge_sum[vi][1] + opp_sum[vi][1]) / denom,
+            (n * n * p[2] + 4.0 * edge_sum[vi][2] + opp_sum[vi][2]) / denom,
+        ];
+    }
+}
+
+fn edge_key(a: u32, b: u32) -> (u32, u32) {
+    if a < b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn subdivide_once(mesh: &mut MeshData, simple: bool) {
+    let vcount = mesh.positions.len();
+    let fcount = mesh.face_count();
+
+    // 1. Face points (average of face vertices)
+    let mut face_pts = vec![[0.0f32; 3]; fcount];
+    let mut face_uvs = if mesh.corner_uvs.is_some() {
+        Some(vec![[0.0f32; 2]; fcount])
+    } else {
+        None
+    };
+
+    // Edge -> adjacent face indices
+    let mut edge_faces: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+    // Vertex -> adjacent face indices & incident edges
+    let mut vert_faces: Vec<Vec<usize>> = vec![Vec::new(); vcount];
+    let mut vert_edges: Vec<Vec<(u32, u32)>> = vec![Vec::new(); vcount];
+
+    for f in 0..fcount {
+        let s = mesh.face_offsets[f] as usize;
+        let e = mesh.face_offsets[f + 1] as usize;
+        let n = e.saturating_sub(s);
+        if n < 3 {
+            continue;
+        }
+        let mut sum = [0.0f32; 3];
+        let mut uv_sum = [0.0f32; 2];
+        for ci in s..e {
+            let vi = mesh.corner_verts[ci] as usize;
+            let p = mesh.positions[vi];
+            sum[0] += p[0];
+            sum[1] += p[1];
+            sum[2] += p[2];
+            vert_faces[vi].push(f);
+            if let Some(uvs) = mesh.corner_uvs.as_ref() {
+                let u = uvs.get(ci).copied().unwrap_or([0.0, 0.0]);
+                uv_sum[0] += u[0];
+                uv_sum[1] += u[1];
+            }
+        }
+        let inv_n = 1.0 / (n as f32);
+        face_pts[f] = [sum[0] * inv_n, sum[1] * inv_n, sum[2] * inv_n];
+        if let Some(fuv) = face_uvs.as_mut() {
+            fuv[f] = [uv_sum[0] * inv_n, uv_sum[1] * inv_n];
+        }
+
+        for i in 0..n {
+            let a = mesh.corner_verts[s + i];
+            let b = mesh.corner_verts[s + ((i + 1) % n)];
+            let k = edge_key(a, b);
+            edge_faces.entry(k).or_default().push(f);
+        }
+    }
+
+    for (&k, _) in &edge_faces {
+        vert_edges[k.0 as usize].push(k);
+        vert_edges[k.1 as usize].push(k);
+    }
+
+    // 2. Build new vertex array: [updated original verts | face points | edge points]
+    let mut new_positions = Vec::with_capacity(vcount + fcount + edge_faces.len());
+
+    // 2a. Updated original vertices
+    for vi in 0..vcount {
+        let p = mesh.positions[vi];
+        if simple || vert_faces[vi].is_empty() {
+            new_positions.push(p);
+            continue;
+        }
+
+        // Check boundary edges incident to vi
+        let boundary_neighbors: Vec<u32> = vert_edges[vi]
+            .iter()
+            .filter(|k| edge_faces.get(k).map(|fs| fs.len()).unwrap_or(0) == 1)
+            .map(|&(a, b)| if a as usize == vi { b } else { a })
+            .collect();
+
+        if boundary_neighbors.len() >= 2 {
+            // Standard Catmull-Clark boundary vertex rule: (3/4)P + (1/8)(N0 + N1)
+            if boundary_neighbors.len() == 2 {
+                let p0 = mesh.positions[boundary_neighbors[0] as usize];
+                let p1 = mesh.positions[boundary_neighbors[1] as usize];
+                new_positions.push([
+                    0.75 * p[0] + 0.125 * (p0[0] + p1[0]),
+                    0.75 * p[1] + 0.125 * (p0[1] + p1[1]),
+                    0.75 * p[2] + 0.125 * (p0[2] + p1[2]),
+                ]);
+            } else {
+                // Corner with >2 boundary edges stays pinned
+                new_positions.push(p);
+            }
+        } else {
+            let nf = vert_faces[vi].len() as f32;
+            let ne = vert_edges[vi].len() as f32;
+            if ne < 3.0 {
+                new_positions.push(p);
+                continue;
+            }
+            // Average of adjacent face points F
+            let mut f_avg = [0.0f32; 3];
+            for &fi in &vert_faces[vi] {
+                f_avg = add3(f_avg, face_pts[fi]);
+            }
+            f_avg = [f_avg[0] / nf, f_avg[1] / nf, f_avg[2] / nf];
+
+            // Average of midpoints of incident edges R
+            let mut r_avg = [0.0f32; 3];
+            for &(a, b) in &vert_edges[vi] {
+                let pa = mesh.positions[a as usize];
+                let pb = mesh.positions[b as usize];
+                r_avg[0] += 0.5 * (pa[0] + pb[0]);
+                r_avg[1] += 0.5 * (pa[1] + pb[1]);
+                r_avg[2] += 0.5 * (pa[2] + pb[2]);
+            }
+            r_avg = [r_avg[0] / ne, r_avg[1] / ne, r_avg[2] / ne];
+
+            // Catmull-Clark interior formula: (F + 2R + (n - 3)P) / n
+            let n = ne;
+            new_positions.push([
+                (f_avg[0] + 2.0 * r_avg[0] + (n - 3.0) * p[0]) / n,
+                (f_avg[1] + 2.0 * r_avg[1] + (n - 3.0) * p[1]) / n,
+                (f_avg[2] + 2.0 * r_avg[2] + (n - 3.0) * p[2]) / n,
+            ]);
+        }
+    }
+
+    // 2b. Face points
+    let face_pt_base = new_positions.len() as u32;
+    new_positions.extend_from_slice(&face_pts);
+
+    // 2c. Edge points
+    let mut edge_pt_idx: HashMap<(u32, u32), u32> = HashMap::with_capacity(edge_faces.len());
+    for (k, adj_faces) in &edge_faces {
+        let pa = mesh.positions[k.0 as usize];
+        let pb = mesh.positions[k.1 as usize];
+        let ep = if simple || adj_faces.len() != 2 {
+            [
+                0.5 * (pa[0] + pb[0]),
+                0.5 * (pa[1] + pb[1]),
+                0.5 * (pa[2] + pb[2]),
+            ]
+        } else {
+            let f0 = face_pts[adj_faces[0]];
+            let f1 = face_pts[adj_faces[1]];
+            [
+                0.25 * (pa[0] + pb[0] + f0[0] + f1[0]),
+                0.25 * (pa[1] + pb[1] + f0[1] + f1[1]),
+                0.25 * (pa[2] + pb[2] + f0[2] + f1[2]),
+            ]
+        };
+        let idx = new_positions.len() as u32;
+        new_positions.push(ep);
+        edge_pt_idx.insert(*k, idx);
+    }
+
+    // 3. Emit 1 quad per original face corner: [v_curr, edge(curr, next), face_pt, edge(prev, curr)]
+    let total_quads = mesh.corner_verts.len();
+    let mut new_offsets = Vec::with_capacity(total_quads + 1);
+    new_offsets.push(0u32);
+    let mut new_corners = Vec::with_capacity(total_quads * 4);
+    let mut new_uvs = if mesh.corner_uvs.is_some() {
+        Some(Vec::with_capacity(total_quads * 4))
+    } else {
+        None
+    };
+    let mut new_sharp = Vec::with_capacity(total_quads);
+    let mut new_mats = Vec::with_capacity(total_quads);
+
+    for f in 0..fcount {
+        let s = mesh.face_offsets[f] as usize;
+        let e = mesh.face_offsets[f + 1] as usize;
+        let n = e.saturating_sub(s);
+        if n < 3 {
+            continue;
+        }
+        let fp = face_pt_base + f as u32;
+        let f_uv = face_uvs.as_ref().map(|v| v[f]).unwrap_or([0.0, 0.0]);
+        let sharp = mesh.face_sharp[f];
+        let mat = mesh.face_material_indices[f];
+
+        for i in 0..n {
+            let prev_i = (i + n - 1) % n;
+            let next_i = (i + 1) % n;
+            let v_prev = mesh.corner_verts[s + prev_i];
+            let v_curr = mesh.corner_verts[s + i];
+            let v_next = mesh.corner_verts[s + next_i];
+
+            let e_next = edge_pt_idx[&edge_key(v_curr, v_next)];
+            let e_prev = edge_pt_idx[&edge_key(v_prev, v_curr)];
+
+            new_corners.extend_from_slice(&[v_curr, e_next, fp, e_prev]);
+            if let (Some(out_u), Some(src_u)) = (new_uvs.as_mut(), mesh.corner_uvs.as_ref()) {
+                let u_prev = src_u.get(s + prev_i).copied().unwrap_or([0.0, 0.0]);
+                let u_curr = src_u.get(s + i).copied().unwrap_or([0.0, 0.0]);
+                let u_next = src_u.get(s + next_i).copied().unwrap_or([0.0, 0.0]);
+                out_u.extend_from_slice(&[
+                    u_curr,
+                    [0.5 * (u_curr[0] + u_next[0]), 0.5 * (u_curr[1] + u_next[1])],
+                    f_uv,
+                    [0.5 * (u_prev[0] + u_curr[0]), 0.5 * (u_prev[1] + u_curr[1])],
+                ]);
+            }
+            new_offsets.push(new_corners.len() as u32);
+            new_sharp.push(sharp);
+            new_mats.push(mat);
+        }
+    }
+
+    mesh.positions = new_positions;
+    mesh.face_offsets = new_offsets;
+    mesh.corner_verts = new_corners;
+    mesh.corner_uvs = new_uvs;
+    mesh.face_sharp = new_sharp;
+    mesh.face_material_indices = new_mats;
+}
+
+// ============================================================================
+// 5. BEVEL MODIFIER (vertex bevel & multi-segment edge bevel)
+// ============================================================================
+
+pub fn apply_bevel(
+    mesh: &mut MeshData,
+    width: f32,
+    segments: u8,
+    vertices_only: bool,
+    angle_limit_rad: Option<f32>,
+    profile: f32,
+) {
+    if width <= 1e-6 || mesh.positions.is_empty() || mesh.face_count() == 0 {
+        return;
+    }
+
+    if vertices_only {
+        apply_vertex_bevel(mesh, width);
+        return;
+    }
+
+    let fcount = mesh.face_count();
+    let vcount = mesh.positions.len();
+    let segs = (segments as usize).clamp(1, 8);
+
+    // 1. Compute face normals & half-edge adjacency
+    let mut face_normals = vec![[0.0f32, 0.0, 1.0]; fcount];
+    // Directed half-edge (a, b) -> (face_idx, corner_pos_of_a, corner_pos_of_b)
+    let mut half_edges: HashMap<(u32, u32), (usize, usize, usize)> = HashMap::new();
+    // Undirected edge -> adjacent faces
+    let mut edge_adj: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    let mut poly_pts = Vec::with_capacity(8);
+
+    for f in 0..fcount {
+        let s = mesh.face_offsets[f] as usize;
+        let e = mesh.face_offsets[f + 1] as usize;
+        let n = e.saturating_sub(s);
+        if n < 3 {
+            continue;
+        }
+        poly_pts.clear();
+        for &vi in &mesh.corner_verts[s..e] {
+            poly_pts.push(mesh.positions[vi as usize]);
+        }
+        face_normals[f] = normalize3(newell_normal(&poly_pts));
+        for i in 0..n {
+            let ca = s + i;
+            let cb = s + ((i + 1) % n);
+            let a = mesh.corner_verts[ca];
+            let b = mesh.corner_verts[cb];
+            half_edges.insert((a, b), (f, ca, cb));
+            edge_adj.entry(edge_key(a, b)).or_default().push(f);
+        }
+    }
+
+    // 2. Determine which manifold edges qualify for beveling
+    let mut beveled_edges: HashMap<(u32, u32), bool> = HashMap::new();
+    for (&ek, adj) in &edge_adj {
+        if adj.len() != 2 {
+            continue;
+        }
+        let pass = if let Some(limit) = angle_limit_rad {
+            let d = dot3(face_normals[adj[0]], face_normals[adj[1]]).clamp(-1.0, 1.0);
+            d.acos() > limit
+        } else {
+            true
+        };
+        if pass {
+            beveled_edges.insert(ek, true);
+        }
+    }
+    if beveled_edges.is_empty() {
+        return;
+    }
+
+    // 3. For every face corner `ci`, compute its inset vertex position (clamped to <= 0.45 edge len)
+    let mut new_positions: Vec<[f32; 3]> = Vec::new();
+    let mut corner_new_v: Vec<u32> = vec![0; mesh.corner_verts.len()];
+    // Map (orig_vert, face_idx) -> new inset vertex id
+    let mut vf_map: HashMap<(u32, usize), u32> = HashMap::new();
+
+    for f in 0..fcount {
+        let s = mesh.face_offsets[f] as usize;
+        let e = mesh.face_offsets[f + 1] as usize;
+        let n = e.saturating_sub(s);
+        if n < 3 {
+            continue;
+        }
+        for i in 0..n {
+            let ci = s + i;
+            let v_prev = mesh.corner_verts[s + ((i + n - 1) % n)];
+            let v_curr = mesh.corner_verts[ci];
+            let v_next = mesh.corner_verts[s + ((i + 1) % n)];
+
+            let p = mesh.positions[v_curr as usize];
+            let e1_vec = sub3(mesh.positions[v_prev as usize], p);
+            let e2_vec = sub3(mesh.positions[v_next as usize], p);
+            let l1 = len3(e1_vec);
+            let l2 = len3(e2_vec);
+
+            let bev_prev = beveled_edges.contains_key(&edge_key(v_prev, v_curr));
+            let bev_next = beveled_edges.contains_key(&edge_key(v_curr, v_next));
+
+            // Move vertex inward along both incident face edges that belong to a beveled edge
+            let mut offset = [0.0f32; 3];
+            if bev_next && l1 > 1e-6 {
+                let d = width.min(l1 * 0.45);
+                offset[0] += (e1_vec[0] / l1) * d;
+                offset[1] += (e1_vec[1] / l1) * d;
+                offset[2] += (e1_vec[2] / l1) * d;
+            }
+            if bev_prev && l2 > 1e-6 {
+                let d = width.min(l2 * 0.45);
+                offset[0] += (e2_vec[0] / l2) * d;
+                offset[1] += (e2_vec[1] / l2) * d;
+                offset[2] += (e2_vec[2] / l2) * d;
+            }
+
+            let id = new_positions.len() as u32;
+            new_positions.push(add3(p, offset));
+            corner_new_v[ci] = id;
+            vf_map.insert((v_curr, f), id);
+        }
+    }
+
+    let mut new_offsets = Vec::new();
+    new_offsets.push(0u32);
+    let mut new_corners = Vec::new();
+    let mut new_uvs = if mesh.corner_uvs.is_some() {
+        Some(Vec::new())
+    } else {
+        None
+    };
+    let mut new_sharp = Vec::new();
+    let mut new_mats = Vec::new();
+
+    // 4. Emit shrunken original faces
+    for f in 0..fcount {
+        let s = mesh.face_offsets[f] as usize;
+        let e = mesh.face_offsets[f + 1] as usize;
+        if e.saturating_sub(s) < 3 {
+            continue;
+        }
+        for ci in s..e {
+            new_corners.push(corner_new_v[ci]);
+            push_uv(&mut new_uvs, &mesh.corner_uvs, ci);
+        }
+        new_offsets.push(new_corners.len() as u32);
+        new_sharp.push(mesh.face_sharp[f]);
+        new_mats.push(mesh.face_material_indices[f]);
+    }
+
+    // 5. Emit beveled edge strips (with `segs` profile-curved segments)
+    // Cache intermediate vertices along each (orig_vert, face_a, face_b) boundary arc so
+    // corner patches share vertices cleanly with edge strips!
+    let mut corner_arc_verts: HashMap<(u32, usize, usize), Vec<u32>> = HashMap::new();
+    let mut sorted_edges: Vec<(u32, u32)> = beveled_edges.keys().copied().collect();
+    sorted_edges.sort();
+
+    // Profile bulge factor (0.5 = circular arc toward original sharp edge, 0.25 = flat chamfer)
+    let bulge = ((profile - 0.25) / 0.25).clamp(0.0, 1.5);
+
+    for (u, v) in sorted_edges {
+        let Some(&(f_uv, _, _)) = half_edges.get(&(u, v)) else {
+            continue;
+        };
+        let Some(&(f_vu, _, _)) = half_edges.get(&(v, u)) else {
+            continue;
+        };
+        let Some(&u_f0) = vf_map.get(&(u, f_uv)) else {
+            continue;
+        };
+        let Some(&v_f0) = vf_map.get(&(v, f_uv)) else {
+            continue;
+        };
+        let Some(&u_f1) = vf_map.get(&(u, f_vu)) else {
+            continue;
+        };
+        let Some(&v_f1) = vf_map.get(&(v, f_vu)) else {
+            continue;
+        };
+
+        // Build profile arc at vertex `u` from u_f0 -> u_f1 (curved toward orig vertex `u`)
+        let arc_u = build_bevel_arc(
+            u_f0,
+            u_f1,
+            mesh.positions[u as usize],
+            segs,
+            bulge,
+            &mut new_positions,
+        );
+        let arc_v = build_bevel_arc(
+            v_f0,
+            v_f1,
+            mesh.positions[v as usize],
+            segs,
+            bulge,
+            &mut new_positions,
+        );
+        corner_arc_verts.insert((u, f_uv, f_vu), arc_u.clone());
+        let mut arc_u_rev = arc_u.clone();
+        arc_u_rev.reverse();
+        corner_arc_verts.insert((u, f_vu, f_uv), arc_u_rev);
+
+        corner_arc_verts.insert((v, f_uv, f_vu), arc_v.clone());
+        let mut arc_v_rev = arc_v.clone();
+        arc_v_rev.reverse();
+        corner_arc_verts.insert((v, f_vu, f_uv), arc_v_rev);
+
+        let mat = mesh.face_material_indices[f_uv];
+        for s in 0..segs {
+            // Winding: along original edge u->v on f_uv, strip connects [u_f0, v_f0] to [u_f1, v_f1]
+            // Keeping outward winding matching f_uv / f_vu:
+            let q = [arc_u[s + 1], arc_v[s + 1], arc_v[s], arc_u[s]];
+            new_corners.extend_from_slice(&q);
+            if let Some(u_out) = new_uvs.as_mut() {
+                u_out.extend_from_slice(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+            }
+            new_offsets.push(new_corners.len() as u32);
+            new_sharp.push(segs == 1);
+            new_mats.push(mat);
+        }
+    }
+
+    // 6. Emit corner patches around every original vertex with >= 3 beveled incident edges
+    // Walk faces around vertex `v` in cyclic order using half-edge adjacency.
+    let mut vert_outgoing: Vec<Vec<(u32, usize)>> = vec![Vec::new(); vcount];
+    for (&(a, b), &(f, _, _)) in &half_edges {
+        vert_outgoing[a as usize].push((b, f));
+    }
+
+    for vi in 0..vcount {
+        let v = vi as u32;
+        if vert_outgoing[vi].len() < 3 {
+            continue;
+        }
+        // Check if all incident faces have inset vertices
+        let mut ring_faces = Vec::new();
+        let start_f = vert_outgoing[vi][0].1;
+        let mut cur_f = start_f;
+        let mut guard = vert_outgoing[vi].len() + 2;
+        while guard > 0 {
+            guard -= 1;
+            ring_faces.push(cur_f);
+            // Find edge (prev_v -> v) in cur_f, then its twin (v -> prev_v) gives next face around v
+            let s = mesh.face_offsets[cur_f] as usize;
+            let e = mesh.face_offsets[cur_f + 1] as usize;
+            let n = e.saturating_sub(s);
+            let mut next_f = None;
+            for i in 0..n {
+                if mesh.corner_verts[s + i] == v {
+                    let prev_v = mesh.corner_verts[s + ((i + n - 1) % n)];
+                    if let Some(&(nf, _, _)) = half_edges.get(&(v, prev_v)) {
+                        next_f = Some(nf);
+                    }
+                    break;
+                }
+            }
+            match next_f {
+                Some(nf) if nf != start_f && !ring_faces.contains(&nf) => cur_f = nf,
+                _ => break,
+            }
+        }
+
+        if ring_faces.len() < 3 {
+            continue;
+        }
+
+        // Collect ordered boundary loop of corner patch (including intermediate arc vertices if segs > 1)
+        let mut boundary_loop = Vec::new();
+        let mut all_beveled = true;
+        for i in 0..ring_faces.len() {
+            let fa = ring_faces[i];
+            let fb = ring_faces[(i + 1) % ring_faces.len()];
+            if let Some(arc) = corner_arc_verts.get(&(v, fa, fb)) {
+                // Append arc[0..segs] (excluding last vertex which is arc[0] of next edge)
+                boundary_loop.extend_from_slice(&arc[..segs]);
+            } else {
+                all_beveled = false;
+                break;
+            }
+        }
+        if !all_beveled || boundary_loop.len() < 3 {
+            continue;
+        }
+
+        // Check outward normal alignment against average adjacent face normal
+        let mut avg_n = [0.0f32; 3];
+        for &f in &ring_faces {
+            avg_n = add3(avg_n, face_normals[f]);
+        }
+        let patch_pts: Vec<[f32; 3]> = boundary_loop
+            .iter()
+            .map(|&id| new_positions[id as usize])
+            .collect();
+        if dot3(newell_normal(&patch_pts), avg_n) < 0.0 {
+            boundary_loop.reverse();
+        }
+
+        let mat = mesh.face_material_indices[ring_faces[0]];
+        if segs == 1 {
+            new_corners.extend_from_slice(&boundary_loop);
+            if let Some(u_out) = new_uvs.as_mut() {
+                for _ in 0..boundary_loop.len() {
+                    u_out.push([0.5, 0.5]);
+                }
+            }
+            new_offsets.push(new_corners.len() as u32);
+            new_sharp.push(true);
+            new_mats.push(mat);
+        } else {
+            // Smooth rounded corner dome: add a bowed center vertex pulling gently toward original corner
+            let mut centroid = [0.0f32; 3];
+            for &id in &boundary_loop {
+                centroid = add3(centroid, new_positions[id as usize]);
+            }
+            let inv_k = 1.0 / (boundary_loop.len() as f32);
+            centroid = [centroid[0] * inv_k, centroid[1] * inv_k, centroid[2] * inv_k];
+            let orig_p = mesh.positions[vi];
+            let dome_t = (0.42 * bulge).clamp(0.0, 0.65);
+            let center_pt = [
+                centroid[0] + (orig_p[0] - centroid[0]) * dome_t,
+                centroid[1] + (orig_p[1] - centroid[1]) * dome_t,
+                centroid[2] + (orig_p[2] - centroid[2]) * dome_t,
+            ];
+            let center_id = new_positions.len() as u32;
+            new_positions.push(center_pt);
+
+            // Emit clean quad/tri fan around center_id matching each ring_faces corner sector
+            let bn = boundary_loop.len();
+            if bn == ring_faces.len() * segs && segs == 2 {
+                // Classic 3-quad (or k-quad) corner grid matching Blender's segments=2 corner topology!
+                for sector in 0..ring_faces.len() {
+                    let i0 = (sector * 2 + bn - 1) % bn;
+                    let i1 = sector * 2;
+                    let i2 = (sector * 2 + 1) % bn;
+                    new_corners.extend_from_slice(&[
+                        boundary_loop[i0],
+                        boundary_loop[i1],
+                        boundary_loop[i2],
+                        center_id,
+                    ]);
+                    if let Some(u_out) = new_uvs.as_mut() {
+                        u_out.extend_from_slice(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.5, 0.5]]);
+                    }
+                    new_offsets.push(new_corners.len() as u32);
+                    new_sharp.push(false);
+                    new_mats.push(mat);
+                }
+            } else {
+                for i in 0..bn {
+                    let a = boundary_loop[i];
+                    let b = boundary_loop[(i + 1) % bn];
+                    new_corners.extend_from_slice(&[a, b, center_id]);
+                    if let Some(u_out) = new_uvs.as_mut() {
+                        u_out.extend_from_slice(&[[0.0, 0.0], [1.0, 0.0], [0.5, 0.5]]);
+                    }
+                    new_offsets.push(new_corners.len() as u32);
+                    new_sharp.push(false);
+                    new_mats.push(mat);
+                }
+            }
+        }
+    }
+
+    mesh.positions = new_positions;
+    mesh.face_offsets = new_offsets;
+    mesh.corner_verts = new_corners;
+    mesh.corner_uvs = new_uvs;
+    mesh.face_sharp = new_sharp;
+    mesh.face_material_indices = new_mats;
+}
+
+/// Builds a quadratic Bezier profile arc from `v0` to `v1` bowed toward `corner_p`.
+fn build_bevel_arc(
+    v0: u32,
+    v1: u32,
+    corner_p: [f32; 3],
+    segs: usize,
+    bulge: f32,
+    positions: &mut Vec<[f32; 3]>,
+) -> Vec<u32> {
+    let mut arc = Vec::with_capacity(segs + 1);
+    arc.push(v0);
+    if segs > 1 {
+        let p0 = positions[v0 as usize];
+        let p1 = positions[v1 as usize];
+        let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]), 0.5 * (p0[2] + p1[2])];
+        let ctrl = [
+            mid[0] + (corner_p[0] - mid[0]) * bulge,
+            mid[1] + (corner_p[1] - mid[1]) * bulge,
+            mid[2] + (corner_p[2] - mid[2]) * bulge,
+        ];
+        for s in 1..segs {
+            let t = s as f32 / segs as f32;
+            let u = 1.0 - t;
+            let pt = [
+                u * u * p0[0] + 2.0 * u * t * ctrl[0] + t * t * p1[0],
+                u * u * p0[1] + 2.0 * u * t * ctrl[1] + t * t * p1[1],
+                u * u * p0[2] + 2.0 * u * t * ctrl[2] + t * t * p1[2],
+            ];
+            let id = positions.len() as u32;
+            positions.push(pt);
+            arc.push(id);
+        }
+    }
+    arc.push(v1);
+    arc
+}
+
+/// Vertex-only bevel: truncates every vertex along each incident edge by `width`.
+fn apply_vertex_bevel(mesh: &mut MeshData, width: f32) {
+    let fcount = mesh.face_count();
+    let mut new_positions = Vec::new();
+    let mut edge_vert: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut corner_map: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+
+    let mut get_split = |a: u32, b: u32, positions: &[[f32; 3]], out_pos: &mut Vec<[f32; 3]>| -> u32 {
+        *edge_vert.entry((a, b)).or_insert_with(|| {
+            let pa = positions[a as usize];
+            let pb = positions[b as usize];
+            let d = sub3(pb, pa);
+            let l = len3(d);
+            let t = if l > 1e-6 {
+                (width / l).min(0.45)
+            } else {
+                0.0
+            };
+            let id = out_pos.len() as u32;
+            out_pos.push([pa[0] + d[0] * t, pa[1] + d[1] * t, pa[2] + d[2] * t]);
+            id
+        })
+    };
+
+    let mut new_offsets = vec![0u32];
+    let mut new_corners = Vec::new();
+    let mut new_sharp = Vec::new();
+    let mut new_mats = Vec::new();
+
+    for f in 0..fcount {
+        let s = mesh.face_offsets[f] as usize;
+        let e = mesh.face_offsets[f + 1] as usize;
+        let n = e.saturating_sub(s);
+        if n < 3 {
+            continue;
+        }
+        for i in 0..n {
+            let v_prev = mesh.corner_verts[s + ((i + n - 1) % n)];
+            let v_curr = mesh.corner_verts[s + i];
+            let v_next = mesh.corner_verts[s + ((i + 1) % n)];
+            let s_in = get_split(v_curr, v_prev, &mesh.positions, &mut new_positions);
+            let s_out = get_split(v_curr, v_next, &mesh.positions, &mut new_positions);
+            new_corners.push(s_in);
+            new_corners.push(s_out);
+            corner_map.entry(v_curr).or_default().push((s_out, s_in));
+        }
+        new_offsets.push(new_corners.len() as u32);
+        new_sharp.push(mesh.face_sharp[f]);
+        new_mats.push(mesh.face_material_indices[f]);
+    }
+
+    // Close vertex truncation polygons
+    for (_v, pairs) in corner_map {
+        if pairs.len() < 3 {
+            continue;
+        }
+        let mut chain = vec![pairs[0].0, pairs[0].1];
+        for _ in 0..pairs.len() {
+            let last = *chain.last().unwrap();
+            if let Some(&(a, b)) = pairs.iter().find(|&&(a, b)| a == last && b != chain[0]) {
+                let _ = a;
+                chain.push(b);
+            } else {
+                break;
+            }
+        }
+        if chain.len() >= 3 {
+            new_corners.extend_from_slice(&chain);
+            new_offsets.push(new_corners.len() as u32);
+            new_sharp.push(true);
+            new_mats.push(0);
+        }
+    }
+
+    mesh.positions = new_positions;
+    mesh.face_offsets = new_offsets;
+    mesh.corner_verts = new_corners;
+    mesh.corner_uvs = None;
+    mesh.face_sharp = new_sharp;
+    mesh.face_material_indices = new_mats;
+}
