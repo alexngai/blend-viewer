@@ -470,7 +470,7 @@ fn cmd_corpus_test(dir: &Path) -> Result<(), String> {
                     .manifest
                     .packed_images
                     .iter()
-                    .any(|img| img.mime_type == "image/vnd.radiance");
+                    .any(|img| img.mime_type == "image/vnd.radiance" && img.byte_len > 0);
                 if !has_hdr {
                     errs.push("expected packed Radiance .hdr image/vnd.radiance".into());
                 }

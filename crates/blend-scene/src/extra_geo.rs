@@ -2,6 +2,8 @@
 //! `MetaBall` (`OB_MBALL`), NURBS `Surface` (`OB_SURF`), `PointCloud` (`OB_POINTCLOUD`),
 //! new `Curves` / Hair (`OB_CURVES`), and legacy Grease Pencil (`OB_GPENCIL_LEGACY`).
 
+use std::collections::HashSet;
+
 use blend_dna::{BlendFile, BlockId, StructView};
 
 use crate::ir::{
@@ -83,8 +85,8 @@ pub fn extract_surface(
 
     let mut patches = Vec::new();
     for (_, nu) in view.iter_listbase("nurb") {
-        let pntsu = nu.get_int_any("pntsu").unwrap_or(0).max(0) as usize;
-        let pntsv = nu.get_int_any("pntsv").unwrap_or(0).max(0) as usize;
+        let pntsu = nu.get_count("pntsu").unwrap_or(0);
+        let pntsv = nu.get_count("pntsv").unwrap_or(0);
         if pntsu < 2 || pntsv < 2 {
             continue;
         }
@@ -99,21 +101,24 @@ pub fn extract_surface(
         let Some(bp_bid) = nu.deref_block("bp") else {
             continue;
         };
-        let total = pntsu * pntsv;
-        let mut points = Vec::with_capacity(total);
+        let Some(total) = pntsu.checked_mul(pntsv) else {
+            continue;
+        };
+        let mut points = Vec::new();
         for i in 0..total {
-            if let Some(bp) = blend
+            let Some(bp) = blend
                 .block_view_at(bp_bid, i)
                 .or_else(|| blend.block_view_as(bp_bid, "BPoint", i))
-            {
-                let v = bp.get_f32_array::<4>("vec").unwrap_or([0.0, 0.0, 0.0, 1.0]);
-                points.push([
-                    finite(v[0], 0.0),
-                    finite(v[1], 0.0),
-                    finite(v[2], 0.0),
-                    finite(v[3], 1.0).max(0.001),
-                ]);
-            }
+            else {
+                break;
+            };
+            let v = bp.get_f32_array::<4>("vec").unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            points.push([
+                finite(v[0], 0.0),
+                finite(v[1], 0.0),
+                finite(v[2], 0.0),
+                finite(v[3], 1.0).max(0.001),
+            ]);
         }
         if points.len() == total {
             patches.push(NurbsSurfacePatch {
@@ -204,6 +209,7 @@ pub fn extract_gpencil(
     let name = view.id_name().unwrap_or_else(|| "GPencil".to_string());
     let materials = extract_material_slots(blend, &view, mat_resolver);
     let mut strokes = Vec::new();
+    let mut seen_frames = HashSet::new(); // layers may alias one frame
 
     for (_, lview) in view.iter_listbase("layers") {
         let lflag = lview.get_int_any("flag").unwrap_or(0);
@@ -211,10 +217,11 @@ pub fn extract_gpencil(
         if (lflag & 1) != 0 {
             continue;
         }
-        let frame_view = lview
-            .deref_struct("actframe")
-            .or_else(|| lview.iter_listbase("frames").next().map(|(_, f)| f));
-        let Some(fview) = frame_view else {
+        let frame = lview
+            .deref_block("actframe")
+            .and_then(|b| Some((b, blend.block_view(b)?)))
+            .or_else(|| lview.iter_listbase("frames").next());
+        let Some((_, fview)) = frame.filter(|(b, _)| seen_frames.insert(*b)) else {
             continue;
         };
         for (_, sview) in fview.iter_listbase("strokes") {
@@ -410,7 +417,7 @@ fn read_customdata_pos_radius(
     let Some(cd) = owner.sub_struct(cd_field) else {
         return (Vec::new(), Vec::new());
     };
-    let tot = cd.get_int_any("totlayer").unwrap_or(0).max(0) as usize;
+    let tot = cd.get_count("totlayer").unwrap_or(0);
     let Some(layers_bid) = cd.deref_block("layers") else {
         return (Vec::new(), Vec::new());
     };
@@ -423,7 +430,7 @@ fn read_customdata_pos_radius(
             .block_view_at(layers_bid, i)
             .or_else(|| blend.block_view_as(layers_bid, "CustomDataLayer", i))
         else {
-            continue;
+            break;
         };
         let ltype = layer.get_int_any("type").unwrap_or(-1) as i32;
         let lname = layer.get_str("name").unwrap_or_default();

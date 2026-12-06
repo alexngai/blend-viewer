@@ -22,6 +22,11 @@ struct TriList {
     bmax: [f32; 3],
 }
 
+/// Max (grid cells or vertices) x triangles for Boolean / Remesh / Shrinkwrap, which test
+/// every triangle per sample. ponytail: brute force; past this the modifier is refused (stack
+/// stops, diagnostics say truncated) rather than hanging. A BVH would lift the ceiling.
+pub const MAX_SDF_WORK: usize = 200_000_000;
+
 fn build_tri_list(mesh: &MeshData, xform: Option<&[f32; 16]>) -> TriList {
     let mut tris = Vec::new();
     let mut bmin = [f32::INFINITY; 3];
@@ -196,17 +201,17 @@ pub fn apply_boolean(
     operation: u8,
     target_name: Option<&str>,
     target_rel_matrix: Option<&[f32; 16]>,
-) {
-    let Some(tname) = target_name else { return };
-    let Some(target_mesh) = find_target_mesh(scene, tname) else { return };
+) -> bool {
+    let Some(tname) = target_name else { return true };
+    let Some(target_mesh) = find_target_mesh(scene, tname) else { return true };
     if mesh.positions.is_empty() || target_mesh.positions.is_empty() {
-        return;
+        return true;
     }
 
     let tl_a = build_tri_list(mesh, None);
     let tl_b = build_tri_list(target_mesh, target_rel_matrix);
     if tl_a.tris.is_empty() || tl_b.tris.is_empty() {
-        return;
+        return true;
     }
 
     let mut bmin = tl_a.bmin;
@@ -229,7 +234,7 @@ pub fn apply_boolean(
             mesh.corner_verts.clear();
             mesh.face_sharp.clear();
             mesh.face_material_indices.clear();
-            return;
+            return true;
         }
     }
 
@@ -248,6 +253,9 @@ pub fn apply_boolean(
     let oy = bmin[1] - step * 1.5;
     let oz = bmin[2] - step * 1.5;
 
+    if (nx * ny * nz).saturating_mul(tl_a.tris.len() + tl_b.tris.len()) > MAX_SDF_WORK {
+        return false;
+    }
     let idx = |x: usize, y: usize, z: usize| (z * ny + y) * nx + x;
     let mut field = vec![-1.0f32; nx * ny * nz];
     for z in 0..nz {
@@ -283,16 +291,17 @@ pub fn apply_boolean(
     if !out.positions.is_empty() {
         *mesh = out;
     }
+    true
 }
 
 /// 2. Clean-room Remesh (`0`=Blocks, `1`=Smooth, `2`=Sharp, `3`=Voxel) via SDF + Surface Nets.
-pub fn apply_remesh(mesh: &mut MeshData, mode: u8, voxel_size: f32, octree_depth: u8) {
+pub fn apply_remesh(mesh: &mut MeshData, mode: u8, voxel_size: f32, octree_depth: u8) -> bool {
     if mesh.positions.is_empty() || mesh.face_count() == 0 {
-        return;
+        return true;
     }
     let tl = build_tri_list(mesh, None);
     if tl.tris.is_empty() {
-        return;
+        return true;
     }
     let span = [
         (tl.bmax[0] - tl.bmin[0]).max(0.05),
@@ -314,6 +323,9 @@ pub fn apply_remesh(mesh: &mut MeshData, mode: u8, voxel_size: f32, octree_depth
     let oy = tl.bmin[1] - step * 1.5;
     let oz = tl.bmin[2] - step * 1.5;
 
+    if (nx * ny * nz).saturating_mul(tl.tris.len()) > MAX_SDF_WORK {
+        return false;
+    }
     let idx = |x: usize, y: usize, z: usize| (z * ny + y) * nx + x;
     let mut field = vec![-1.0f32; nx * ny * nz];
     for z in 0..nz {
@@ -342,6 +354,7 @@ pub fn apply_remesh(mesh: &mut MeshData, mode: u8, voxel_size: f32, octree_depth
     if !out.positions.is_empty() {
         *mesh = out;
     }
+    true
 }
 
 /// 3. Clean-room Decimate via adaptive spatial vertex clustering tuned to `ratio`.
@@ -461,12 +474,15 @@ pub fn apply_shrinkwrap(
     target_name: Option<&str>,
     target_rel_matrix: Option<&[f32; 16]>,
     offset: f32,
-) {
-    let Some(tname) = target_name else { return };
-    let Some(target_mesh) = find_target_mesh(scene, tname) else { return };
+) -> bool {
+    let Some(tname) = target_name else { return true };
+    let Some(target_mesh) = find_target_mesh(scene, tname) else { return true };
     let tl = build_tri_list(target_mesh, target_rel_matrix);
     if tl.tris.is_empty() {
-        return;
+        return true;
+    }
+    if mesh.positions.len().saturating_mul(tl.tris.len()) > MAX_SDF_WORK {
+        return false;
     }
     for p in &mut mesh.positions {
         let mut best_d2 = f32::INFINITY;
@@ -484,6 +500,7 @@ pub fn apply_shrinkwrap(
         }
         *p = add3(best_q, scale3(best_n, offset));
     }
+    true
 }
 
 /// 5. Clean-room Curve Deform: bends host vertices along a target `OB_CURVES_LEGACY` spline.

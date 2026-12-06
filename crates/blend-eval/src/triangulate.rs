@@ -17,8 +17,16 @@ pub fn triangulate_polygon(pts: &[[f32; 3]], out: &mut Vec<[usize; 3]>) {
         triangulate_quad(pts, out);
         return;
     }
+    // ponytail: ear clipping is O(n^2); past this size a hostile n-gon freezes the page, so
+    // fan instead (exact for convex caps, the usual huge n-gon). Raise it if concave giants matter.
+    if n > MAX_EAR_CLIP_CORNERS {
+        out.extend((1..n - 1).map(|i| [0, i, i + 1]));
+        return;
+    }
     triangulate_ngon_ear_clip(pts, out);
 }
+
+const MAX_EAR_CLIP_CORNERS: usize = 1024;
 
 fn triangulate_quad(pts: &[[f32; 3]], out: &mut Vec<[usize; 3]>) {
     let n_ref = normalize3(newell_normal(pts));

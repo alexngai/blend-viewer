@@ -810,6 +810,71 @@ impl MeshData {
         }
         tris
     }
+
+    /// Makes file-derived topology safe for every downstream consumer: drops faces whose
+    /// corner range is reversed, out of bounds, under 3 corners, or references a vertex
+    /// `>= positions.len()`, and sizes all per-face / per-corner arrays to match.
+    /// Valid meshes (the normal case) are left untouched.
+    pub fn sanitize(&mut self) {
+        let nv = self.positions.len();
+        let nc = self.corner_verts.len();
+        if self.face_offsets.is_empty() {
+            self.face_offsets.push(0);
+        }
+        let face_ok = |w: &[u32]| {
+            let (s, e) = (w[0] as usize, w[1] as usize);
+            s <= e && e <= nc && e - s >= 3 && self.corner_verts[s..e].iter().all(|&v| (v as usize) < nv)
+        };
+        let all_ok = self.face_offsets[0] == 0
+            && self.face_offsets.windows(2).all(face_ok)
+            && *self.face_offsets.last().unwrap() as usize == nc;
+
+        if !all_ok {
+            let keep: Vec<(usize, usize, usize)> = self
+                .face_offsets
+                .windows(2)
+                .enumerate()
+                .filter(|(_, w)| face_ok(w))
+                .map(|(f, w)| (f, w[0] as usize, w[1] as usize))
+                .collect();
+            fn remap<T: Copy>(src: &[T], keep: &[(usize, usize, usize)], fill: T) -> Vec<T> {
+                keep.iter()
+                    .flat_map(|&(_, s, e)| (s..e).map(move |c| src.get(c).copied().unwrap_or(fill)))
+                    .collect()
+            }
+            let uvs = self.corner_uvs.take().map(|u| remap(&u, &keep, [0.0; 2]));
+            let colors = self.corner_colors.take().map(|c| remap(&c, &keep, [1.0; 4]));
+            let verts = remap(&self.corner_verts, &keep, 0);
+            let sharp = keep.iter().map(|&(f, ..)| self.face_sharp.get(f).copied().unwrap_or(false)).collect();
+            let mats = keep.iter().map(|&(f, ..)| self.face_material_indices.get(f).copied().unwrap_or(0)).collect();
+            let mut offsets = Vec::with_capacity(keep.len() + 1);
+            offsets.push(0u32);
+            for &(_, s, e) in &keep {
+                offsets.push(offsets.last().unwrap() + (e - s) as u32);
+            }
+            self.corner_uvs = uvs;
+            self.corner_colors = colors;
+            self.corner_verts = verts;
+            self.face_sharp = sharp;
+            self.face_material_indices = mats;
+            self.face_offsets = offsets;
+        }
+
+        let (nf, nc) = (self.face_count(), self.corner_verts.len());
+        self.face_sharp.resize(nf, false);
+        self.face_material_indices.resize(nf, 0);
+        if let Some(u) = &mut self.corner_uvs {
+            u.resize(nc, [0.0; 2]);
+        }
+        if let Some(c) = &mut self.corner_colors {
+            c.resize(nc, [1.0; 4]);
+        }
+        self.edges.retain(|e| (e[0] as usize) < nv && (e[1] as usize) < nv);
+        if !self.deform_weights.is_empty() {
+            self.deform_weights.resize(nv, Vec::new());
+        }
+        self.shape_keys.retain(|k| k.deltas.len() == nv);
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -968,10 +1033,13 @@ impl Default for MaterialData {
 }
 
 /// Raw packed image bytes copied zero-decode out of a `.blend` `PackedFile`.
+/// Unpacked (external) images are listed too, with empty `bytes`, so a client-side asset
+/// resolver can fetch them by `filepath`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackedImageData {
     pub name: String,
+    pub filepath: String,
     pub mime_type: String,
     #[serde(skip_serializing)]
     pub bytes: Vec<u8>,

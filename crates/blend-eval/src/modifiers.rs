@@ -20,6 +20,8 @@ pub struct StackEvalResult {
     pub skipped: Vec<UnsupportedModifier>,
     /// True if at least one modifier was evaluated before stopping (or all modifiers succeeded).
     pub applied_any: bool,
+    /// True if the stack stopped early because the next modifier would exceed `max_triangles`.
+    pub truncated: bool,
 }
 
 /// Walks `modifiers` in exact stack order, applying supported modifiers and stopping
@@ -37,13 +39,28 @@ pub fn evaluate_modifier_stack(
             mesh: base_mesh.clone(),
             skipped: Vec::new(),
             applied_any: false,
+            truncated: false,
         };
     }
 
     let mut mesh = base_mesh.clone();
     let mut applied_any = false;
+    let mut truncated = false;
 
     for (pos_idx, m) in modifiers.iter().enumerate() {
+        // Stack-wide budget: stop before a modifier whose known growth (Mirror 2^axes,
+        // Solidify ~3x) would exceed the budget, and after any modifier that already did.
+        let growth = match &m.spec {
+            ModifierSpec::Mirror { axis_x, axis_y, axis_z, .. } => {
+                1usize << (*axis_x as u32 + *axis_y as u32 + *axis_z as u32)
+            }
+            ModifierSpec::Solidify { .. } => 3,
+            _ => 1,
+        };
+        if mesh.estimated_triangles().saturating_mul(growth) > max_triangles {
+            truncated = true;
+            break;
+        }
         match &m.spec {
             ModifierSpec::Mirror {
                 axis_x,
@@ -226,7 +243,7 @@ pub fn evaluate_modifier_stack(
                 target_name,
                 target_rel_matrix,
             } => {
-                apply_boolean(
+                truncated = !apply_boolean(
                     &mut mesh,
                     scene,
                     *operation,
@@ -249,7 +266,7 @@ pub fn evaluate_modifier_stack(
                 voxel_size,
                 octree_depth,
             } => {
-                apply_remesh(&mut mesh, *mode, *voxel_size, *octree_depth);
+                truncated = !apply_remesh(&mut mesh, *mode, *voxel_size, *octree_depth);
                 applied_any = true;
             }
             ModifierSpec::Shrinkwrap {
@@ -258,7 +275,7 @@ pub fn evaluate_modifier_stack(
                 offset,
                 ..
             } => {
-                apply_shrinkwrap(
+                truncated = !apply_shrinkwrap(
                     &mut mesh,
                     scene,
                     target_name.as_deref(),
@@ -394,7 +411,10 @@ pub fn evaluate_modifier_stack(
                 applied_any = true;
             }
             ModifierSpec::GeometryNodes { ops, output } => {
-                mesh = evaluate_geometry_nodes(&mesh, ops, *output, max_triangles);
+                match evaluate_geometry_nodes(&mesh, ops, *output, max_triangles) {
+                    Some(out) => mesh = out,
+                    None => truncated = true,
+                }
                 applied_any = true;
             }
             ModifierSpec::PointCacheDeform { frames, .. } => {
@@ -416,8 +436,12 @@ pub fn evaluate_modifier_stack(
                     mesh,
                     skipped,
                     applied_any,
+                    truncated,
                 };
             }
+        }
+        if truncated {
+            break;
         }
     }
 
@@ -425,6 +449,7 @@ pub fn evaluate_modifier_stack(
         mesh,
         skipped: Vec::new(),
         applied_any,
+        truncated,
     }
 }
 

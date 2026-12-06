@@ -192,8 +192,10 @@ impl<'a, 'b> GnCompiler<'a, 'b> {
         if let Some(&idx) = self.compiled.get(&bid) {
             return Some(idx);
         }
-        if !self.visiting.insert(bid) {
-            return None; // Cycle guard
+        // `visiting` holds the current recursion path: cap its depth so a long node chain
+        // can't overflow the WASM stack.
+        if self.visiting.len() >= 64 || !self.visiting.insert(bid) {
+            return None; // Depth / cycle guard
         }
         let idname = self.nodes.get(&bid)?.clone();
         let nview = self.blend.block_view(bid)?;

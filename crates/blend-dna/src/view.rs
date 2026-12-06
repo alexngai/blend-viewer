@@ -267,12 +267,20 @@ impl<'a> StructView<'a> {
     /// Convenience helper for Blender `ID.name`, stripping the 2-character type prefix
     /// (e.g. `"OBCube"` -> `"Cube"`).
     pub fn id_name(&self) -> Option<String> {
-        let raw = self.get_str("id.name")?;
-        if raw.len() >= 2 {
-            Some(raw[2..].to_string())
-        } else {
-            Some(raw)
-        }
+        // Strip the prefix on raw bytes: slicing the lossy-decoded `String` at byte 2
+        // panics when a hostile name puts a multi-byte char across that boundary.
+        let raw = self.get_bytes("id.name")?;
+        let raw = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())];
+        let name = raw.get(2..).unwrap_or(raw);
+        Some(String::from_utf8_lossy(name).into_owned())
+    }
+
+    /// Reads a file-declared element count (`totvert`, `pntsu`, ...), clamped to
+    /// `0..=decompressed file length`. No real array holds more elements than the file
+    /// has bytes, so this bounds loops and keeps `i64 -> usize` from truncating on wasm32.
+    pub fn get_count(&self, path: &str) -> Option<usize> {
+        let max = self.blend.decompressed_len() as i64;
+        Some(self.get_int_any(path)?.clamp(0, max) as usize)
     }
 
     /// Resolves a pointer field to its target [`BlockId`] using per-ID `DATA` scoping.

@@ -159,7 +159,7 @@ pub fn export_glb(scene: &EvaluatedScene) -> Vec<u8> {
     let mut gltf = json!({
         "asset": {
             "version": "2.0",
-            "generator": "blend-view",
+            "generator": "blend-viewer",
         },
         "scene": 0,
         "scenes": [{

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use blend_dna::{BlendFile, BlockId, StructView};
 
 use crate::anim::{
-    attach_pose_constraints, extract_armature, extract_constraints, extract_object_action,
+    attach_pose_constraints, extract_armature, extract_constraints, extract_object_action, ActionCache,
     extract_object_drivers, extract_object_nla_strips, extract_object_transform,
     extract_parent_inverse, extract_pose, extract_timeline,
 };
@@ -13,7 +13,7 @@ use crate::extra_geo::{
     extract_pointcloud, extract_surface, extract_volume,
 };
 use crate::ir::{
-    ActionData, ArmatureData, CameraData, CameraProjection, CollectionNode, CurveData, Fidelity,
+    ArmatureData, CameraData, CameraProjection, CollectionNode, CurveData, Fidelity,
     FontData, GreasePencilData, HairCurvesData, InstancedCollectionData, LatticeData, LightData,
     LightKind, MeshData, MetaBallData, ModifierSpec, ObjectKind, PointCloudData, SceneDiagnostics,
     SceneIR, SceneObject, SceneStats, SurfaceData, ThumbnailData, UnsupportedAnimation,
@@ -100,8 +100,10 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         volume_map: HashMap::new(),
         armatures: Vec::new(),
         armature_map: HashMap::new(),
-        actions: Vec::new(),
-        action_map: HashMap::new(),
+        actions: ActionCache::default(),
+        nesting: 0,
+        mesh_elements: 0,
+        truncated: false,
         cameras: Vec::new(),
         lights: Vec::new(),
         active_camera_ob_bid,
@@ -226,7 +228,7 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
             meshes: ctx.meshes.len(),
             triangles: total_triangles,
             materials: ctx.mat_ctx.materials.len(),
-            packed_images: ctx.mat_ctx.packed_images.len(),
+            packed_images: ctx.mat_ctx.packed_images.iter().filter(|i| i.byte_len > 0).count(),
             parse_ms,
         },
         unsupported_modifiers: ctx.unsupported_modifiers,
@@ -234,7 +236,7 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         unsupported_shader_nodes: ctx.mat_ctx.unsupported_shader_nodes,
         missing_external_files: ctx.mat_ctx.missing_external_files,
         unsupported_animation: ctx.unsupported_animation,
-        truncated_by_budget: false,
+        truncated_by_budget: ctx.truncated,
     };
 
     SceneIR {
@@ -259,7 +261,7 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         cameras: ctx.cameras,
         lights: ctx.lights,
         armatures: ctx.armatures,
-        actions: ctx.actions,
+        actions: ctx.actions.actions,
         timeline,
         thumbnail,
         diagnostics,
@@ -295,8 +297,13 @@ struct ExtractContext<'a> {
     volume_map: HashMap<BlockId, usize>,
     armatures: Vec<ArmatureData>,
     armature_map: HashMap<BlockId, usize>,
-    actions: Vec<ActionData>,
-    action_map: HashMap<(BlockId, i32), usize>,
+    actions: ActionCache,
+    /// Current collection / collection-instance recursion depth (see `nested`).
+    nesting: usize,
+    /// Positions + corners extracted across all meshes (see `resolve_mesh`).
+    mesh_elements: usize,
+    /// Something was dropped to stay within a budget; reported as `truncated_by_budget`.
+    truncated: bool,
     cameras: Vec<CameraData>,
     lights: Vec<LightData>,
     active_camera_ob_bid: Option<BlockId>,
@@ -307,7 +314,24 @@ struct ExtractContext<'a> {
     unsupported_animation: Vec<UnsupportedAnimation>,
 }
 
+/// Max nesting of collections and collection instances. The renderer stops instancing at 8
+/// levels; this only keeps hostile chains (thousands deep) from overflowing the WASM stack.
+const MAX_NESTING: usize = 32;
+
 impl<'a> ExtractContext<'a> {
+    /// Runs `f` one nesting level deeper, or returns `None` (and flags truncation) past
+    /// `MAX_NESTING`. Every recursive collection walk goes through here.
+    fn nested<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if self.nesting >= MAX_NESTING {
+            self.truncated = true;
+            return None;
+        }
+        self.nesting += 1;
+        let r = f(self);
+        self.nesting -= 1;
+        Some(r)
+    }
+
     fn extract_collection(
         &mut self,
         col_bid: BlockId,
@@ -352,7 +376,11 @@ impl<'a> ExtractContext<'a> {
         let mut children = Vec::new();
         for (_, cc_view) in col_view.iter_listbase("children") {
             if let Some(child_bid) = cc_view.deref_block("collection") {
-                children.push(self.extract_collection(child_bid, effective_visible, visited));
+                if let Some(c) =
+                    self.nested(|s| s.extract_collection(child_bid, effective_visible, visited))
+                {
+                    children.push(c);
+                }
             }
         }
 
@@ -415,21 +443,7 @@ impl<'a> ExtractContext<'a> {
             .filter(|s| !s.is_empty());
 
         let action_index = if register_scene_cam_lights {
-            if let Some((act_bid, slot, act)) =
-                extract_object_action(self.blend, &view, &name, &mut self.unsupported_animation)
-            {
-                let key = (act_bid, slot);
-                if let Some(&existing) = self.action_map.get(&key) {
-                    Some(existing)
-                } else {
-                    let ai = self.actions.len();
-                    self.actions.push(act);
-                    self.action_map.insert(key, ai);
-                    Some(ai)
-                }
-            } else {
-                None
-            }
+            extract_object_action(self.blend, &view, &mut self.actions)
         } else {
             None
         };
@@ -602,7 +616,8 @@ impl<'a> ExtractContext<'a> {
                     if let Some(ic_view) = self.blend.block_view(ic_bid) {
                         instance_collection = ic_view.id_name();
                     }
-                    instance_collection_index = self.resolve_instanced_collection(ic_bid);
+                    instance_collection_index =
+                        self.nested(|s| s.resolve_instanced_collection(ic_bid)).flatten();
                 }
                 ObjectKind::Empty
             }
@@ -623,41 +638,13 @@ impl<'a> ExtractContext<'a> {
                 _ => None,
             };
             anim_view
-                .and_then(|av| {
-                    extract_object_action(
-                        self.blend,
-                        &av,
-                        &name,
-                        &mut self.unsupported_animation,
-                    )
-                })
-                .map(|(act_bid, slot_handle, action)| {
-                    if let Some(&ai) = self.action_map.get(&(act_bid, slot_handle)) {
-                        ai
-                    } else {
-                        let ai = self.actions.len();
-                        self.actions.push(action);
-                        self.action_map.insert((act_bid, slot_handle), ai);
-                        ai
-                    }
-                })
+                .and_then(|av| extract_object_action(self.blend, &av, &mut self.actions))
         } else {
             None
         };
 
         let nla_strips = if register_scene_cam_lights {
-            let actions = &mut self.actions;
-            let action_map = &mut self.action_map;
-            extract_object_nla_strips(self.blend, &view, &mut |act_bid, slot, act| {
-                if let Some(&ai) = action_map.get(&(act_bid, slot)) {
-                    ai
-                } else {
-                    let ai = actions.len();
-                    actions.push(act);
-                    action_map.insert((act_bid, slot), ai);
-                    ai
-                }
-            })
+            extract_object_nla_strips(self.blend, &view, &mut self.actions)
         } else {
             Vec::new()
         };
@@ -890,7 +877,7 @@ impl<'a> ExtractContext<'a> {
             .filter_map(|(_, cc)| cc.deref_block("collection"))
             .collect();
         for child_bid in child_bids {
-            self.collect_instanced_objects(child_bid, eff_vis, visited, out);
+            self.nested(|s| s.collect_instanced_objects(child_bid, eff_vis, visited, out));
         }
     }
 
@@ -898,11 +885,18 @@ impl<'a> ExtractContext<'a> {
         if let Some(&idx) = self.mesh_map.get(&mesh_bid) {
             return Some(idx);
         }
+        // Each position / corner takes >= 4 bytes in the file, so real files stay under
+        // len/4 elements. Distinct Mesh IDs aliasing one big DATA block would not.
+        if self.mesh_elements > self.blend.decompressed_len() / 2 {
+            self.truncated = true;
+            return None;
+        }
         let blend = self.blend;
         let mat_ctx = &mut self.mat_ctx;
         let mesh = extract_mesh(blend, mesh_bid, &mut |mat_bid| {
             mat_ctx.resolve_material(blend, mat_bid)
         })?;
+        self.mesh_elements += mesh.positions.len() + mesh.corner_verts.len();
         let idx = self.meshes.len();
         self.meshes.push(mesh);
         self.mesh_map.insert(mesh_bid, idx);

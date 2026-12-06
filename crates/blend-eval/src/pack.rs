@@ -160,6 +160,7 @@ pub struct ManifestLight {
 pub struct ManifestImage {
     pub id: usize,
     pub name: String,
+    pub filepath: String,
     pub mime_type: String,
     pub byte_len: usize,
 }
@@ -202,12 +203,26 @@ pub struct EvaluatedScene {
     pub thumbnail_rgba: Option<Vec<u8>>,
 }
 
+type ObjPrims = (Vec<PrimitiveBufferDesc>, Vec<Option<usize>>, Option<usize>);
+
+// ponytail: fixed ceilings so collection-instance fan-out (k^8 within the depth cap) can't
+// exhaust memory: object visits, draw calls, and drawn (instanced) triangles. Instancing
+// reuses GPU buffers, so drawn triangles get headroom over the packed `max_triangles`.
+const MAX_OBJECT_VISITS: usize = 200_000;
+const MAX_DRAW_CALLS: usize = 100_000;
+const INSTANCED_TRIANGLE_FACTOR: usize = 8;
+
 struct PackState<'a> {
     scene: &'a SceneIR,
     options: &'a EvalOptions,
     arena: Vec<u8>,
     total_triangles: usize,
+    drawn_triangles: usize,
+    object_visits: usize,
     truncated: bool,
+    /// Evaluated primitives per `SceneObject` (by address) so an instanced object runs its
+    /// modifier stack once, not once per instance.
+    cached_obj_prims: HashMap<usize, ObjPrims>,
     armature_obj_by_name: HashMap<String, (usize, usize)>,
     // Lazy caches for unmodified datablocks so shared meshes & collection instances are zero-copy
     cached_mesh_prims: HashMap<usize, Vec<PrimitiveBufferDesc>>,
@@ -310,10 +325,17 @@ impl<'a> PackState<'a> {
         None
     }
 
-    fn eval_object_primitives(
-        &mut self,
-        obj: &SceneObject,
-    ) -> Option<(Vec<PrimitiveBufferDesc>, Vec<Option<usize>>, Option<usize>)> {
+    fn eval_object_primitives(&mut self, obj: &SceneObject) -> Option<ObjPrims> {
+        let key = obj as *const SceneObject as usize;
+        if let Some(hit) = self.cached_obj_prims.get(&key) {
+            return Some(hit.clone());
+        }
+        let out = self.eval_object_primitives_uncached(obj)?;
+        self.cached_obj_prims.insert(key, out.clone());
+        Some(out)
+    }
+
+    fn eval_object_primitives_uncached(&mut self, obj: &SceneObject) -> Option<ObjPrims> {
         if obj.modifiers.is_empty() {
             // Fast path: reuse cached unmodified GPU buffers (crucial for instancing!)
             if let Some(mi) = obj.mesh_index {
@@ -396,6 +418,9 @@ impl<'a> PackState<'a> {
             &obj.matrix_world,
             self.options.max_triangles,
         );
+        if stack_res.truncated {
+            self.truncated = true;
+        }
         if !stack_res.skipped.is_empty() {
             if !stack_res.applied_any {
                 self.any_modifier_stopped_at_zero = true;
@@ -438,12 +463,24 @@ impl<'a> PackState<'a> {
         if depth > 8 {
             return;
         }
+        self.object_visits += 1;
+        if self.object_visits > MAX_OBJECT_VISITS {
+            self.truncated = true;
+            return;
+        }
 
         // 1. Direct geometry (Mesh, Curve, or Font)
         if let Some((prims, datablock_mats, skin_arm_obj_idx)) = self.eval_object_primitives(obj) {
             let mat_yup = mesh_matrix_zup_to_yup(world_zup);
             let negative_scale = mat4_det3(&mat_yup) < 0.0;
+            let max_drawn = self.options.max_triangles.saturating_mul(INSTANCED_TRIANGLE_FACTOR);
             for prim in prims {
+                let tris = prim.idx_count / 3;
+                if self.draw_calls.len() >= MAX_DRAW_CALLS || self.drawn_triangles + tris > max_drawn {
+                    self.truncated = true;
+                    return;
+                }
+                self.drawn_triangles += tris;
                 let mat_index = obj
                     .material_overrides
                     .get(prim.material_slot)
@@ -519,7 +556,10 @@ pub fn evaluate_scene(mut scene: SceneIR, options: &EvalOptions) -> EvaluatedSce
         options,
         arena: Vec::new(),
         total_triangles: 0,
+        drawn_triangles: 0,
+        object_visits: 0,
         truncated: false,
+        cached_obj_prims: HashMap::new(),
         armature_obj_by_name,
         cached_mesh_prims: HashMap::new(),
         cached_curve_meshes: HashMap::new(),
@@ -574,7 +614,8 @@ pub fn evaluate_scene(mut scene: SceneIR, options: &EvalOptions) -> EvaluatedSce
     let arena = state.arena;
     let draw_calls = state.draw_calls;
     let skipped_modifiers = state.skipped_modifiers;
-    let truncated = state.truncated;
+    // Extraction may also have dropped data over budget (see `blend-scene`).
+    let truncated = state.truncated || scene.diagnostics.truncated_by_budget;
     let any_stopped_at_zero = state.any_modifier_stopped_at_zero;
     let world_aabb = if state.has_bounds {
         Some(Aabb {
@@ -625,6 +666,7 @@ pub fn evaluate_scene(mut scene: SceneIR, options: &EvalOptions) -> EvaluatedSce
         .map(|(id, img)| ManifestImage {
             id,
             name: img.name.clone(),
+            filepath: img.filepath.clone(),
             mime_type: img.mime_type.clone(),
             byte_len: img.byte_len,
         })
