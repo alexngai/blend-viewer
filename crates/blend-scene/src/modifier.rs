@@ -4,6 +4,7 @@
 use blend_dna::{BlendFile, BlockId, StructView};
 
 use crate::extract::{modifier_type_name, read_object_matrix};
+use crate::geo_nodes::{extract_geometry_nodes, extract_point_cache_frames};
 use crate::ir::{ModifierSpec, ObjectModifier};
 
 // `ModifierData.mode`: `eModifierMode_Realtime = 1`
@@ -19,6 +20,7 @@ const MOD_TYPE_DECIMATE: i32 = 6;
 const MOD_TYPE_WAVE: i32 = 7;
 const MOD_TYPE_ARMATURE: i32 = 8;
 const MOD_TYPE_HOOK: i32 = 9;
+const MOD_TYPE_SOFTBODY: i32 = 10;
 const MOD_TYPE_BOOLEAN: i32 = 11;
 const MOD_TYPE_ARRAY: i32 = 12;
 const MOD_TYPE_EDGE_SPLIT: i32 = 13;
@@ -26,6 +28,7 @@ const MOD_TYPE_DISPLACE: i32 = 14;
 const MOD_TYPE_SMOOTH: i32 = 16;
 const MOD_TYPE_CAST: i32 = 17;
 const MOD_TYPE_MESH_DEFORM: i32 = 18;
+const MOD_TYPE_CLOTH: i32 = 22;
 const MOD_TYPE_BEVEL: i32 = 24;
 const MOD_TYPE_SHRINKWRAP: i32 = 25;
 const MOD_TYPE_MASK: i32 = 27;
@@ -41,6 +44,7 @@ const MOD_TYPE_WIREFRAME: i32 = 48;
 const MOD_TYPE_SURFACE_DEFORM: i32 = 53;
 const MOD_TYPE_WEIGHTED_NORMAL: i32 = 54;
 const MOD_TYPE_WELD: i32 = 55;
+const MOD_TYPE_NODES: i32 = 57;
 
 // `MirrorModifierData.flag`
 const MOD_MIR_MIRROR_U: i64 = 1 << 1;
@@ -82,6 +86,7 @@ pub fn extract_object_modifiers(
     blend: &BlendFile<'_>,
     ob_view: &StructView<'_>,
     ob_world: &[f32; 16],
+    mat_resolver: &mut dyn FnMut(BlockId) -> usize,
 ) -> Vec<ObjectModifier> {
     let mut out = Vec::new();
     for (stack_index, (mbid, mview)) in ob_view.iter_listbase("modifiers").enumerate() {
@@ -221,6 +226,20 @@ pub fn extract_object_modifiers(
                 .unwrap_or(ModifierSpec::Unsupported {
                     modifier_type: mod_type_str.clone(),
                 }),
+            MOD_TYPE_NODES => extract_nodes_mod(blend, mbid, mat_resolver)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_CLOTH => extract_cloth_or_softbody(blend, mbid, "ClothModifierData", "CLOTH")
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_SOFTBODY => {
+                extract_cloth_or_softbody(blend, mbid, "SoftbodyModifierData", "SOFT_BODY")
+                    .unwrap_or(ModifierSpec::Unsupported {
+                        modifier_type: mod_type_str.clone(),
+                    })
+            }
             _ => ModifierSpec::Unsupported {
                 modifier_type: mod_type_str.clone(),
             },
@@ -234,6 +253,38 @@ pub fn extract_object_modifiers(
         });
     }
     out
+}
+
+fn extract_nodes_mod(
+    blend: &BlendFile<'_>,
+    mbid: BlockId,
+    mat_resolver: &mut dyn FnMut(BlockId) -> usize,
+) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "NodesModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let ntree_bid = view.deref_block("node_group")?;
+    let (ops, output) = extract_geometry_nodes(blend, ntree_bid, mat_resolver)?;
+    Some(ModifierSpec::GeometryNodes { ops, output })
+}
+
+fn extract_cloth_or_softbody(
+    blend: &BlendFile<'_>,
+    mbid: BlockId,
+    struct_name: &str,
+    cache_kind: &str,
+) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, struct_name, 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let frames = view
+        .deref_block("point_cache")
+        .map(|pc_bid| extract_point_cache_frames(blend, pc_bid))
+        .unwrap_or_default();
+    Some(ModifierSpec::PointCacheDeform {
+        cache_kind: cache_kind.to_string(),
+        frames,
+    })
 }
 
 fn extract_target_ob(

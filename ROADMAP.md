@@ -1,6 +1,6 @@
 # Implementation Roadmap (`blend-view`)
 
-This roadmap tracks completed milestones (**M0–M7**) and planned waves (**M8–M12**) for the clean-room Rust → WASM `.blend` engine and `<blend-viewer>` Web Component.
+This roadmap tracks all completed milestones (**M0–M12**) for the clean-room Rust → WASM `.blend` engine and `<blend-viewer>` Web Component.
 
 ---
 
@@ -15,7 +15,7 @@ This roadmap tracks completed milestones (**M0–M7**) and planned waves (**M8�
 
 ---
 
-## Upcoming Milestones (M8–M12)
+## Completed Expansion Waves (M8–M12)
 
 ### Milestone 8 — Multi-Light Shadows, Subsurface Scattering, Volumes & Cycles Nodes *(Completed)*
 - **Multi-Light Real-Time Shadows:** Up to 2 simultaneous `1024×1024` PCF shadow maps supporting `SUN` (orthographic), `SPOT` (perspective cone + `spot_blend` soft penumbra), and `POINT` / `AREA` (directional perspective + cosine-lobe area falloff).
@@ -38,7 +38,7 @@ This roadmap tracks completed milestones (**M0–M7**) and planned waves (**M8�
 - **Constraints & IK Pole Targets:** IK **Pole Target** bend-plane alignment (`pole_target_object` + `pole_angle`) in `solveCcdIk`, exact Blender 4.0 `bConstraint.type` enum alignment, and `LimitRotation`, `ChildOf`, `StretchTo`, and `Floor` (`bMinMaxConstraint`) constraints.
 - **Multi-Track NLA Blending & Sandboxed Drivers:** Full multi-track NLA strip evaluation (`Replace`/`Add`/`Subtract`/`Multiply`, `repeat`, `scale`, `blendIn`/`blendOut`, `NLASTRIP_FLAG_USR_INFLUENCE`), plus a 100% sandboxed recursive-descent arithmetic expression evaluator (`evaluateDriverExpression`, zero `eval`) for `ChannelDriver` (`Average`/`Scripted`/`Sum`/`Min`/`Max`) and `DriverVar` transform channels.
 
-### Milestone 12 — Geometry Nodes Subset, Physics Caches & Real-World Corpus Hardening
-- Clean-room evaluator for common **Geometry Nodes** primitives, transforms, instancing (`Instance on Points`), and mesh/curve operations.
-- Baked **Physics / Point Cache** playback (Cloth, Soft Body, Rigid Body, Particle Systems).
-- Hardening against real-world **Blender 5.0+** files in the wild (and expanded corpus fixtures covering every M6/M7/M8 object type, modifier, and constraint).
+### Milestone 12 — Geometry Nodes Subset, Physics Caches & Real-World Corpus Hardening *(Completed)*
+- **Geometry Nodes DAG Compiler & Evaluator:** Clean-room `bNodeTree` (`MOD_TYPE_NODES`) compiler and evaluator supporting 17 ops: `GroupInput`, procedural primitives (`MeshCube`, `MeshUvSphere`, `MeshIcoSphere`, `MeshCone`, `MeshCylinder`, `MeshGrid`), `Transform`, multi-material `JoinGeometry`, `SubdivisionSurface` (Catmull-Clark), `SetShadeSmooth`, `SetMaterial`, `SetPosition`, `ExtrudeMesh`, `MeshToPoints`, deterministic area-weighted `DistributePointsOnFaces`, and `InstanceOnPoints` — while preserving Graceful Modifier Stack Stop on empty or unsupported node graphs.
+- **Baked Physics / Point Cache Playback:** Clean-room `PTCacheMem` (`BPHYS_DATA_LOCATION`) extractor and evaluator for baked **Cloth** (`MOD_TYPE_CLOTH`) and **Soft Body** (`MOD_TYPE_SOFTBODY`) modifiers, converting Blender world-space cached vertex positions back to object-local space via `inv(ob_world)`.
+- **Corpus Hardening:** Expanded golden corpus to 31 `.blend` fixtures (32 automated parity tests + 18 Node/WASM smoke tests + live WebGL2 browser QA) covering M0–M12.

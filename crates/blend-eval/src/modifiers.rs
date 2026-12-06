@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use blend_scene::{MeshData, ModifierSpec, ObjectModifier, SceneIR, UnsupportedModifier};
 
+use crate::geo_nodes_eval::{apply_point_cache_deform, evaluate_geometry_nodes};
 use crate::math::{add3, cross3, dot3, len3, mat4_transform_point, newell_normal, normalize3, sub3};
 use crate::modifiers_m10::{
     apply_boolean, apply_build, apply_curve_deform, apply_decimate, apply_hook,
@@ -28,6 +29,7 @@ pub fn evaluate_modifier_stack(
     base_mesh: &MeshData,
     modifiers: &[ObjectModifier],
     scene: &SceneIR,
+    ob_world: &[f32; 16],
     max_triangles: usize,
 ) -> StackEvalResult {
     if modifiers.is_empty() {
@@ -389,6 +391,14 @@ pub fn evaluate_modifier_stack(
             }
             ModifierSpec::MeshDeform { .. } | ModifierSpec::SurfaceDeform { .. } => {
                 // Evaluated at rest bind pose without halting the modifier stack
+                applied_any = true;
+            }
+            ModifierSpec::GeometryNodes { ops, output } => {
+                mesh = evaluate_geometry_nodes(&mesh, ops, *output, max_triangles);
+                applied_any = true;
+            }
+            ModifierSpec::PointCacheDeform { frames, .. } => {
+                apply_point_cache_deform(&mut mesh, scene, ob_world, frames);
                 applied_any = true;
             }
             ModifierSpec::Unsupported { .. } => {

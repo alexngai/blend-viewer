@@ -1790,12 +1790,138 @@ def build_all_fixtures(out_dir):
     add_default_cam_and_light()
     save_fixture(out_dir, "30_m11_dqs_pole_ik_nla_drivers", compress_zstd=True)
 
+    # ------------------------------------------------------------------
+    # 31. M12 Geometry Nodes Subset & Baked Physics PointCache (Cloth)
+    # ------------------------------------------------------------------
+    clear_scene()
+    bpy.context.scene.frame_start = 1
+    bpy.context.scene.frame_end = 25
+    bpy.context.scene.frame_set(1)
+
+    mat_moss = make_pbr_mat("MossGround", (0.20, 0.36, 0.18, 1.0), 0.0, 0.72)
+    mat_bark = make_pbr_mat("TreeBark", (0.34, 0.21, 0.12, 1.0), 0.0, 0.78)
+    mat_pine = make_pbr_mat("PineFoliage", (0.10, 0.48, 0.22, 1.0), 0.05, 0.45)
+    mat_cobalt = make_pbr_mat("GeoCobalt", (0.18, 0.46, 0.92, 1.0), 0.35, 0.20)
+    mat_cloth = make_pbr_mat("CrimsonSilk", (0.86, 0.16, 0.24, 1.0), 0.05, 0.42)
+
+    # 1. GeoNodesForest: Grid -> DistributePointsOnFaces -> InstanceOnPoints(Trunk+Cone) -> JoinGeometry
+    bpy.ops.mesh.primitive_plane_add(size=1.0, location=(-1.4, 0.0, 0.0))
+    gn_forest = bpy.context.active_object
+    gn_forest.name = "GeoNodesForest"
+    gn_mod = gn_forest.modifiers.new("ForestGN", "NODES")
+    nt = bpy.data.node_groups.new("ForestTree", "GeometryNodeTree")
+    nt.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    nt.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    gn_mod.node_group = nt
+    nodes = nt.nodes
+    links = nt.links
+    n_out = nodes.new("NodeGroupOutput")
+
+    n_grid = nodes.new("GeometryNodeMeshGrid")
+    n_grid.inputs["Size X"].default_value = 3.8
+    n_grid.inputs["Size Y"].default_value = 3.8
+    n_grid.inputs["Vertices X"].default_value = 5
+    n_grid.inputs["Vertices Y"].default_value = 5
+
+    n_grid_mat = nodes.new("GeometryNodeSetMaterial")
+    n_grid_mat.inputs["Material"].default_value = mat_moss
+    links.new(n_grid.outputs["Mesh"], n_grid_mat.inputs["Geometry"])
+
+    n_dist = nodes.new("GeometryNodeDistributePointsOnFaces")
+    n_dist.inputs["Density"].default_value = 1.2
+    n_dist.inputs["Seed"].default_value = 7
+    links.new(n_grid.outputs["Mesh"], n_dist.inputs["Mesh"])
+
+    # Tree trunk (cylinder shifted up)
+    n_trunk = nodes.new("GeometryNodeMeshCylinder")
+    n_trunk.inputs["Vertices"].default_value = 10
+    n_trunk.inputs["Radius"].default_value = 0.07
+    n_trunk.inputs["Depth"].default_value = 0.45
+    n_trunk_xf = nodes.new("GeometryNodeTransform")
+    n_trunk_xf.inputs["Translation"].default_value = (0.0, 0.0, 0.225)
+    links.new(n_trunk.outputs["Mesh"], n_trunk_xf.inputs["Geometry"])
+    n_trunk_mat = nodes.new("GeometryNodeSetMaterial")
+    n_trunk_mat.inputs["Material"].default_value = mat_bark
+    links.new(n_trunk_xf.outputs["Geometry"], n_trunk_mat.inputs["Geometry"])
+
+    # Tree foliage (cone shifted up)
+    n_cone = nodes.new("GeometryNodeMeshCone")
+    n_cone.inputs["Vertices"].default_value = 12
+    n_cone.inputs["Radius Top"].default_value = 0.0
+    n_cone.inputs["Radius Bottom"].default_value = 0.30
+    n_cone.inputs["Depth"].default_value = 0.90
+    n_cone_xf = nodes.new("GeometryNodeTransform")
+    n_cone_xf.inputs["Translation"].default_value = (0.0, 0.0, 0.78)
+    links.new(n_cone.outputs["Mesh"], n_cone_xf.inputs["Geometry"])
+    n_cone_mat = nodes.new("GeometryNodeSetMaterial")
+    n_cone_mat.inputs["Material"].default_value = mat_pine
+    links.new(n_cone_xf.outputs["Geometry"], n_cone_mat.inputs["Geometry"])
+
+    n_tree_join = nodes.new("GeometryNodeJoinGeometry")
+    links.new(n_trunk_mat.outputs["Geometry"], n_tree_join.inputs["Geometry"])
+    links.new(n_cone_mat.outputs["Geometry"], n_tree_join.inputs["Geometry"])
+
+    n_inst = nodes.new("GeometryNodeInstanceOnPoints")
+    links.new(n_dist.outputs["Points"], n_inst.inputs["Points"])
+    links.new(n_tree_join.outputs["Geometry"], n_inst.inputs["Instance"])
+
+    n_final_join = nodes.new("GeometryNodeJoinGeometry")
+    links.new(n_grid_mat.outputs["Geometry"], n_final_join.inputs["Geometry"])
+    links.new(n_inst.outputs["Instances"], n_final_join.inputs["Geometry"])
+    links.new(n_final_join.outputs["Geometry"], n_out.inputs["Geometry"])
+
+    # 2. GeoNodesSculpt: GroupInput -> SubdivisionSurface(2) -> SetShadeSmooth -> Transform -> SetMaterial
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(1.8, -0.8, 0.75))
+    gn_sculpt = bpy.context.active_object
+    gn_sculpt.name = "GeoNodesSculpt"
+    gn_mod2 = gn_sculpt.modifiers.new("SculptGN", "NODES")
+    nt2 = bpy.data.node_groups.new("SculptTree", "GeometryNodeTree")
+    nt2.interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    nt2.interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    gn_mod2.node_group = nt2
+    n2_in = nt2.nodes.new("NodeGroupInput")
+    n2_sub = nt2.nodes.new("GeometryNodeSubdivisionSurface")
+    n2_sub.inputs["Level"].default_value = 2
+    n2_sm = nt2.nodes.new("GeometryNodeSetShadeSmooth")
+    n2_sm.inputs["Shade Smooth"].default_value = True
+    n2_xf = nt2.nodes.new("GeometryNodeTransform")
+    n2_xf.inputs["Scale"].default_value = (0.85, 0.85, 1.35)
+    n2_mat = nt2.nodes.new("GeometryNodeSetMaterial")
+    n2_mat.inputs["Material"].default_value = mat_cobalt
+    n2_out = nt2.nodes.new("NodeGroupOutput")
+    nt2.links.new(n2_in.outputs["Geometry"], n2_sub.inputs["Mesh"])
+    nt2.links.new(n2_sub.outputs["Mesh"], n2_sm.inputs["Geometry"])
+    nt2.links.new(n2_sm.outputs["Geometry"], n2_xf.inputs["Geometry"])
+    nt2.links.new(n2_xf.outputs["Geometry"], n2_mat.inputs["Geometry"])
+    nt2.links.new(n2_mat.outputs["Geometry"], n2_out.inputs["Geometry"])
+
+    # 3. BakedClothBanner: Subdivided cloth plane pinned at top corners and baked into PointCache
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=10, y_subdivisions=10, size=1.6, location=(1.8, 1.1, 1.5))
+    cloth_ob = bpy.context.active_object
+    cloth_ob.name = "BakedClothBanner"
+    cloth_ob.rotation_euler = (math.radians(80), 0.0, 0.0)
+    cloth_ob.data.materials.append(mat_cloth)
+    pin_vg = cloth_ob.vertex_groups.new(name="Pin")
+    for v in cloth_ob.data.vertices:
+        if v.co.y > 0.72 and abs(v.co.x) > 0.55:
+            pin_vg.add([v.index], 1.0, "REPLACE")
+    cmod = cloth_ob.modifiers.new("Cloth", "CLOTH")
+    cmod.settings.vertex_group_mass = "Pin"
+    cmod.point_cache.frame_start = 1
+    cmod.point_cache.frame_end = 20
+    cmod.point_cache.compression = "NO"
+    bpy.ops.ptcache.bake_all(bake=True)
+    bpy.context.scene.frame_set(15)
+
+    add_default_cam_and_light()
+    save_fixture(out_dir, "31_m12_geonodes_instancing_physics", compress_zstd=True)
+
     shutil.rmtree(tmp_dir, ignore_errors=True)
     # Remove any .blend1 backup files
     for fname in os.listdir(out_dir):
         if fname.endswith(".blend1"):
             os.remove(os.path.join(out_dir, fname))
-    print(f"Generated 30 fixtures in {out_dir}")
+    print(f"Generated 31 fixtures in {out_dir}")
 
 
 if __name__ == "__main__":

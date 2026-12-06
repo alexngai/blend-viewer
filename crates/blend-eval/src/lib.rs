@@ -3,6 +3,7 @@
 
 pub mod curve_eval;
 pub mod extra_geo_eval;
+pub mod geo_nodes_eval;
 #[cfg(feature = "glb")]
 pub mod glb;
 pub mod math;

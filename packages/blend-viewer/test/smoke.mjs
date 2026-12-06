@@ -425,9 +425,27 @@ for (const [file, expectedTris] of [
   session.dispose();
 }
 
-// 17. Verify error handling on corrupted input
+// 17. Verify M12 Geometry Nodes (Distribute + InstanceOnPoints + Subsurf) & Baked Cloth PointCache
+{
+  const data = fs.readFileSync(path.join(fixturesDir, "31_m12_geonodes_instancing_physics.blend"));
+  const session = engine.load(data);
+  const d = session.manifest.diagnostics;
+  assert.equal(d.fidelity, "full");
+  assert.equal(d.unsupportedModifiers.length, 0);
+  const forestDcs = session.manifest.drawCalls.filter((dc) => dc.objectName === "GeoNodesForest");
+  assert.ok(forestDcs.length >= 2, "Expected GeoNodesForest with multiple material slots (ground + trees)");
+  const forestTris = forestDcs.reduce((acc, dc) => acc + dc.primitive.idxCount / 3, 0);
+  assert.ok(forestTris > 150, `Expected scattered pine trees (>150 tris), got ${forestTris}`);
+  const sculptDc = session.manifest.drawCalls.find((dc) => dc.objectName === "GeoNodesSculpt");
+  assert.ok(sculptDc && sculptDc.primitive.idxCount / 3 === 192, "Expected Subsurf(2) cube = 192 tris");
+  const clothDc = session.manifest.drawCalls.find((dc) => dc.objectName === "BakedClothBanner");
+  assert.ok(clothDc && clothDc.primitive.idxCount / 3 === 200, "Expected 10x10 cloth grid = 200 tris");
+  session.dispose();
+}
+
+// 18. Verify error handling on corrupted input
 {
   assert.throws(() => engine.load(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])));
 }
 
-console.log("All M0-M11 blend-viewer JS/WASM/GLB/ShaderGraph/Animation/Skinning/M5-M11 tests passed!");
+console.log("All M0-M12 blend-viewer JS/WASM/GLB/ShaderGraph/Animation/Skinning/M5-M12 tests passed!");

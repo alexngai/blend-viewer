@@ -393,6 +393,7 @@ impl<'a> PackState<'a> {
             &base_mesh,
             &obj.modifiers,
             self.scene,
+            &obj.matrix_world,
             self.options.max_triangles,
         );
         if !stack_res.skipped.is_empty() {

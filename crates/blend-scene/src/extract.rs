@@ -434,7 +434,13 @@ impl<'a> ExtractContext<'a> {
             None
         };
 
-        let modifiers = extract_object_modifiers(self.blend, &view, &matrix_world);
+        let modifiers = {
+            let blend = self.blend;
+            let mat_ctx = &mut self.mat_ctx;
+            extract_object_modifiers(blend, &view, &matrix_world, &mut |mat_bid| {
+                mat_ctx.resolve_material(blend, mat_bid)
+            })
+        };
 
         // Pre-populate unsupported_modifiers for any modifier at or after first unsupported
         let mut hit_unsupported = false;

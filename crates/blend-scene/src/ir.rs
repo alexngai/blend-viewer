@@ -290,9 +290,107 @@ pub enum ModifierSpec {
     SurfaceDeform {
         target_name: Option<String>,
     },
+    GeometryNodes {
+        ops: Vec<GeoNodeOp>,
+        output: usize,
+    },
+    PointCacheDeform {
+        cache_kind: String,
+        frames: Vec<PointCacheFrame>,
+    },
     Unsupported {
         modifier_type: String,
     },
+}
+
+/// One compiled Geometry Node operation in a flat DAG evaluated by `blend-eval`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum GeoNodeOp {
+    GroupInput,
+    MeshCube {
+        size: [f32; 3],
+        verts_x: usize,
+        verts_y: usize,
+        verts_z: usize,
+    },
+    MeshUvSphere {
+        segments: usize,
+        rings: usize,
+        radius: f32,
+    },
+    MeshIcoSphere {
+        radius: f32,
+        subdivisions: u8,
+    },
+    MeshCone {
+        vertices: usize,
+        radius_top: f32,
+        radius_bottom: f32,
+        depth: f32,
+    },
+    MeshCylinder {
+        vertices: usize,
+        radius: f32,
+        depth: f32,
+    },
+    MeshGrid {
+        size_x: f32,
+        size_y: f32,
+        verts_x: usize,
+        verts_y: usize,
+    },
+    Transform {
+        input: usize,
+        translation: [f32; 3],
+        rotation: [f32; 3],
+        scale: [f32; 3],
+    },
+    JoinGeometry {
+        inputs: Vec<usize>,
+    },
+    SubdivisionSurface {
+        input: usize,
+        level: u8,
+    },
+    SetShadeSmooth {
+        input: usize,
+        smooth: bool,
+    },
+    SetMaterial {
+        input: usize,
+        material_index: Option<usize>,
+    },
+    SetPosition {
+        input: usize,
+        offset: [f32; 3],
+    },
+    ExtrudeMesh {
+        input: usize,
+        offset_scale: f32,
+    },
+    MeshToPoints {
+        input: usize,
+    },
+    DistributePointsOnFaces {
+        input: usize,
+        density: f32,
+        seed: i32,
+    },
+    InstanceOnPoints {
+        points: usize,
+        instance: usize,
+        rotation: [f32; 3],
+        scale: [f32; 3],
+    },
+}
+
+/// One baked physics `PTCacheMem` frame (`BPHYS_DATA_LOCATION` vertex positions).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PointCacheFrame {
+    pub frame: i32,
+    pub positions: Vec<[f32; 3]>,
 }
 
 #[derive(Debug, Clone, Serialize)]
