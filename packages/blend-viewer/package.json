@@ -50,12 +50,12 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/alexngai/blend-view.git",
+    "url": "git+https://github.com/alexngai/blend-viewer.git",
     "directory": "packages/blend-viewer"
   },
-  "homepage": "https://github.com/alexngai/blend-view#readme",
+  "homepage": "https://github.com/alexngai/blend-viewer#readme",
   "bugs": {
-    "url": "https://github.com/alexngai/blend-view/issues"
+    "url": "https://github.com/alexngai/blend-viewer/issues"
   },
   "engines": {
     "node": ">=18.0.0"
