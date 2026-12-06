@@ -1,0 +1,80 @@
+{
+  "name": "blend-viewer",
+  "version": "0.1.0",
+  "description": "Embeddable pure-Rust/WASM + WebGL2 <blend-viewer> Web Component and headless .blend parser for Blender 2.8–5.x files",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "sideEffects": [
+    "./dist/blend-viewer.js"
+  ],
+  "main": "./dist/blend-viewer.js",
+  "module": "./dist/blend-viewer.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/blend-viewer.js"
+    },
+    "./engine": {
+      "types": "./dist/engine.d.ts",
+      "import": "./dist/engine.js"
+    },
+    "./bake-http": {
+      "types": "./dist/bake-http.d.ts",
+      "import": "./dist/bake-http.js"
+    },
+    "./wasm": "./wasm/blend_wasm.wasm",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "wasm/blend_wasm.wasm",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "keywords": [
+    "blender",
+    "blend",
+    "3d",
+    "viewer",
+    "webgl2",
+    "wasm",
+    "webassembly",
+    "rust",
+    "web-component",
+    "custom-element",
+    "pbr",
+    "geometry-nodes",
+    "armature"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alexngai/blend-view.git",
+    "directory": "packages/blend-viewer"
+  },
+  "homepage": "https://github.com/alexngai/blend-view#readme",
+  "bugs": {
+    "url": "https://github.com/alexngai/blend-view/issues"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build:js": "esbuild src/index.ts --bundle --format=esm --minify --sourcemap --outfile=dist/blend-viewer.js && esbuild src/engine.ts --bundle --format=esm --minify --sourcemap --outfile=dist/engine.js && esbuild src/bake-http.ts --bundle --format=esm --minify --sourcemap --outfile=dist/bake-http.js",
+    "build:types": "tsc --emitDeclarationOnly --declaration --outDir dist",
+    "copy:licenses": "node -e \"const fs=require('fs'); for (const f of ['LICENSE-MIT','LICENSE-APACHE']) fs.copyFileSync('../../'+f, f);\"",
+    "build": "npm run build:js && npm run build:types && npm run copy:licenses",
+    "test": "node test/smoke.mjs",
+    "pack:check": "npm run build && npm pack --dry-run",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.2"
+  }
+}

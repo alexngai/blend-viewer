@@ -1,0 +1,15 @@
+[package]
+name = "blend-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "N-gon triangulation, split normal generation, and GPU geometry arena packer"
+
+[features]
+default = ["glb"]
+glb = ["dep:serde_json"]
+
+[dependencies]
+blend-scene.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, optional = true }

@@ -1,0 +1,16 @@
+[package]
+name = "blend-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-import wasm32-unknown-unknown C-ABI entrypoint for <blend-viewer>"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+blend-dna.workspace = true
+blend-scene.workspace = true
+blend-eval = { path = "../blend-eval", default-features = false }
+serde.workspace = true
+serde_json.workspace = true

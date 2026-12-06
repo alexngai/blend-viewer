@@ -1,0 +1,442 @@
+export type CompressionKind = "none" | "gzip" | "zstd";
+export type FidelityLevel = "full" | "partial" | "base-only";
+export type ShadingMode = "auto" | "wireframe" | "clay" | "material";
+export type ResolvedShadingMode = "wireframe" | "clay" | "material";
+
+export interface SceneDiagnostics {
+  blenderVersion: string;
+  fileFormatVersion: 0 | 1;
+  compression: CompressionKind;
+  fidelity: FidelityLevel;
+  stats: {
+    objects: number;
+    meshes: number;
+    triangles: number;
+    materials: number;
+    packedImages: number;
+    parseMs: number;
+  };
+  unsupportedModifiers: Array<{
+    objectName: string;
+    modifierName: string;
+    modifierType: string;
+    stackIndex: number;
+  }>;
+  unsupportedObjectTypes: Array<{
+    objectName: string;
+    type: string;
+  }>;
+  unsupportedShaderNodes: Array<{
+    materialName: string;
+    nodeIdname: string;
+  }>;
+  missingExternalFiles: string[];
+  unsupportedAnimation?: Array<{
+    ownerName: string;
+    detail: string;
+  }>;
+  truncatedByBudget: boolean;
+}
+
+export interface Aabb {
+  min: [number, number, number];
+  max: [number, number, number];
+}
+
+export interface CollectionNode {
+  name: string;
+  visible: boolean;
+  objectIndices: number[];
+  children: CollectionNode[];
+}
+
+export interface TransformChannels {
+  location: [number, number, number];
+  rotationEuler: [number, number, number];
+  rotationQuaternion: [number, number, number, number];
+  rotationAxisAngle: [number, number, number, number];
+  rotationMode: number;
+  scale: [number, number, number];
+  deltaLocation: [number, number, number];
+  deltaRotationEuler: [number, number, number];
+  deltaScale: [number, number, number];
+}
+
+export type ConstraintKind =
+  | {
+      kind: "copyLocation";
+      use_x: boolean;
+      use_y: boolean;
+      use_z: boolean;
+      invert_x: boolean;
+      invert_y: boolean;
+      invert_z: boolean;
+      use_offset: boolean;
+    }
+  | {
+      kind: "copyRotation";
+      use_x: boolean;
+      use_y: boolean;
+      use_z: boolean;
+      invert_x: boolean;
+      invert_y: boolean;
+      invert_z: boolean;
+    }
+  | {
+      kind: "copyScale";
+      use_x: boolean;
+      use_y: boolean;
+      use_z: boolean;
+      power: number;
+    }
+  | { kind: "copyTransforms" }
+  | { kind: "trackTo"; track_axis: number; up_axis: number }
+  | { kind: "dampedTrack"; track_axis: number }
+  | {
+      kind: "limitLocation";
+      min: [number, number, number];
+      max: [number, number, number];
+      use_min: [boolean, boolean, boolean];
+      use_max: [boolean, boolean, boolean];
+    }
+  | {
+      kind: "limitRotation";
+      min: [number, number, number];
+      max: [number, number, number];
+      use_limit: [boolean, boolean, boolean];
+    }
+  | {
+      kind: "limitScale";
+      min: [number, number, number];
+      max: [number, number, number];
+      use_min: [boolean, boolean, boolean];
+      use_max: [boolean, boolean, boolean];
+    }
+  | {
+      kind: "ik";
+      chain_len: number;
+      iterations: number;
+      pole_target_object: number | null;
+      pole_subtarget: string | null;
+      pole_angle: number;
+    }
+  | {
+      kind: "childOf";
+      inv_mat: number[];
+      flag: number;
+    }
+  | {
+      kind: "stretchTo";
+      org_length: number;
+      bulge: number;
+      vol_mode: number;
+    }
+  | {
+      kind: "floor";
+      offset: number;
+      minmax_flag: number;
+    };
+
+export interface ConstraintData {
+  name: string;
+  influence: number;
+  targetObject: number | null;
+  subtarget: string | null;
+  kind: ConstraintKind;
+}
+
+export interface NlaStripData {
+  actionIndex: number;
+  start: number;
+  end: number;
+  actionStart: number;
+  actionEnd: number;
+  repeat: number;
+  scale: number;
+  blendType: number;
+  blendIn: number;
+  blendOut: number;
+  influence: number;
+}
+
+export interface DriverVarData {
+  name: string;
+  varType: number;
+  targetObject: number | null;
+  transType: number;
+  targetObject2: number | null;
+}
+
+export interface DriverData {
+  target: ChannelTarget;
+  property: ChannelProperty;
+  arrayIndex: number;
+  driverType: number;
+  expression: string;
+  variables: DriverVarData[];
+}
+
+export interface PoseChannelData {
+  name: string;
+  boneIndex: number | null;
+  channels: TransformChannels;
+  constraints?: ConstraintData[];
+}
+
+export interface BoneData {
+  name: string;
+  parent: number | null;
+  armMat: number[];
+  length: number;
+  deform: boolean;
+}
+
+export interface ArmatureData {
+  name: string;
+  bones: BoneData[];
+}
+
+export interface Keyframe {
+  co: [number, number];
+  handleLeft: [number, number];
+  handleRight: [number, number];
+  interpolation: number;
+}
+
+export type ChannelTarget =
+  | { kind: "object" }
+  | { kind: "poseBone"; bone_name: string }
+  | { kind: "shapeKey"; key_name: string }
+  | { kind: "data" };
+
+export type ChannelProperty =
+  | "location"
+  | "rotationEuler"
+  | "rotationQuaternion"
+  | "rotationAxisAngle"
+  | "scale"
+  | "deltaLocation"
+  | "deltaRotationEuler"
+  | "deltaScale"
+  | "value"
+  | "lens"
+  | "energy"
+  | "color";
+
+export interface FCurveCycles {
+  beforeMode: number;
+  afterMode: number;
+  beforeCycles: number;
+  afterCycles: number;
+}
+
+export interface FCurveData {
+  target: ChannelTarget;
+  property: ChannelProperty;
+  arrayIndex: number;
+  extend: number;
+  cycles?: FCurveCycles;
+  keys: Keyframe[];
+}
+
+export interface ActionData {
+  name: string;
+  fcurves: FCurveData[];
+}
+
+export interface Timeline {
+  fps: number;
+  frameStart: number;
+  frameEnd: number;
+  frameCurrent: number;
+}
+
+export interface ManifestObject {
+  index: number;
+  name: string;
+  kind:
+    | "MESH"
+    | "CURVE"
+    | "FONT"
+    | "METABALL"
+    | "SURFACE"
+    | "POINTCLOUD"
+    | "HAIRCURVES"
+    | "GPENCIL"
+    | "LATTICE"
+    | "VOLUME"
+    | "ARMATURE"
+    | "CAMERA"
+    | "LIGHT"
+    | "EMPTY"
+    | "UNSUPPORTED";
+  blenderTypeName: string;
+  visible: boolean;
+  drawCallIndices: number[];
+  instanceCollection: string | null;
+  parentIndex: number | null;
+  parentType: number;
+  parentBone: string | null;
+  parentInverse: number[];
+  restMatrixZup: number[];
+  transform: TransformChannels;
+  actionIndex: number | null;
+  dataActionIndex: number | null;
+  armatureIndex: number | null;
+  pose: PoseChannelData[];
+  constraints?: ConstraintData[];
+  nlaStrips?: NlaStripData[];
+  drivers?: DriverData[];
+  armaturePreserveVolume?: boolean;
+}
+
+export interface MorphTargetDesc {
+  name: string;
+  defaultValue: number;
+  deltaPosOffset: number;
+}
+
+export interface PrimitiveBufferDesc {
+  materialSlot: number;
+  posOffset: number;
+  normOffset: number;
+  uvOffset: number;
+  colorOffset: number | null;
+  jointsOffset: number | null;
+  weightsOffset: number | null;
+  idxOffset: number;
+  wireIdxOffset: number;
+  vertCount: number;
+  idxCount: number;
+  wireIdxCount: number;
+  localAabb: Aabb;
+  morphTargets?: MorphTargetDesc[];
+}
+
+export interface DrawCallDesc {
+  objectIndex: number;
+  objectName: string;
+  visible: boolean;
+  matrixWorld: number[];
+  negativeScale: boolean;
+  materialIndex: number | null;
+  skinArmatureObjectIndex: number | null;
+  primitive: PrimitiveBufferDesc;
+}
+
+export interface ShaderGraphData {
+  glsl: string;
+  textures: number[];
+  nodeCount: number;
+}
+
+export interface MaterialData {
+  name: string;
+  useNodes: boolean;
+  baseColor: [number, number, number, number];
+  metallic: number;
+  roughness: number;
+  emissive: [number, number, number];
+  alpha: number;
+  coatWeight?: number;
+  coatRoughness?: number;
+  transmission?: number;
+  ior?: number;
+  subsurfaceWeight?: number;
+  subsurfaceRadius?: [number, number, number];
+  subsurfaceScale?: number;
+  sheenWeight?: number;
+  isVolume?: boolean;
+  volumeDensity?: number;
+  volumeColor?: [number, number, number];
+  volumeEmission?: [number, number, number];
+  volumeAnisotropy?: number;
+  isTransparent?: boolean;
+  baseColorTexture: number | null;
+  metallicTexture: number | null;
+  roughnessTexture: number | null;
+  emissiveTexture: number | null;
+  normalTexture: number | null;
+  alphaTexture: number | null;
+  shaderGraph?: ShaderGraphData | null;
+}
+
+export type ToneMappingMode = "agx" | "aces" | "filmic" | "standard";
+
+export interface WorldData {
+  name: string;
+  color: [number, number, number];
+  strength: number;
+  envTexture: number | null;
+  hasSky?: boolean;
+  sunElevation?: number;
+  sunRotation?: number;
+  viewTransform?: string;
+  exposure?: number;
+}
+
+export interface ManifestImage {
+  id: number;
+  name: string;
+  mimeType: string;
+  byteLen: number;
+}
+
+export interface ManifestCamera {
+  name: string;
+  objectName: string;
+  projection: "perspective" | "orthographic";
+  lensMm: number;
+  sensorWidthMm: number;
+  orthoScale: number;
+  clipStart: number;
+  clipEnd: number;
+  matrixWorld: number[];
+}
+
+export interface ManifestLight {
+  name: string;
+  objectName: string;
+  kind: "point" | "sun" | "spot" | "area";
+  color: [number, number, number];
+  energy: number;
+  spotSizeRad: number;
+  spotBlend?: number;
+  areaSize?: number;
+  matrixWorld: number[];
+}
+
+export interface ManifestThumbnail {
+  width: number;
+  height: number;
+}
+
+export interface ViewerManifest {
+  sceneName: string;
+  activeCamera: number | null;
+  world?: WorldData | null;
+  worldAabb: Aabb | null;
+  rootCollection: CollectionNode;
+  objects: ManifestObject[];
+  drawCalls: DrawCallDesc[];
+  materials: MaterialData[];
+  packedImages: ManifestImage[];
+  cameras: ManifestCamera[];
+  lights: ManifestLight[];
+  armatures: ArmatureData[];
+  actions: ActionData[];
+  timeline: Timeline | null;
+  thumbnail: ManifestThumbnail | null;
+  diagnostics: SceneDiagnostics;
+}
+
+/** Optional user-supplied hook to resolve unpacked external texture/asset paths (e.g. `//textures/albedo.png`). */
+export type AssetResolver = (
+  filepath: string
+) => Promise<Blob | ArrayBuffer | Uint8Array | string | null>;
+
+export interface LoadOptions {
+  maxDecompressedBytes?: number;
+  maxTriangles?: number;
+  assetResolver?: AssetResolver;
+}

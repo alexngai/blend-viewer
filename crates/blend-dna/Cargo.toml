@@ -1,0 +1,11 @@
+[package]
+name = "blend-dna"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room pure-Rust .blend container, decompression, BHead v0/v1, and SDNA parser"
+
+[dependencies]
+miniz_oxide.workspace = true
+ruzstd.workspace = true
+serde.workspace = true

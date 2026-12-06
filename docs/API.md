@@ -1,0 +1,233 @@
+# `blend-viewer` API & Integration Guide
+
+This document covers the complete public TypeScript API, data structures, entry points, and bundler/runtime integration patterns for the `blend-viewer` npm package.
+
+---
+
+## 1. Entry Points
+
+`blend-viewer` ships as a pure ESM package (`"type": "module"`) with zero runtime dependencies and four explicit entry points:
+
+| Subpath | Description | DOM Required? |
+|---|---|---|
+| `blend-viewer` | Registers the `<blend-viewer>` custom element and exports all classes, helpers, and TypeScript types. | Yes (safe no-op if `customElements` is undefined) |
+| `blend-viewer/engine` | Side-effect-free headless WASM engine, animation evaluator, driver evaluator, Radiance `.hdr` decoder, and `.glb` parser. | No (Node.js, Deno, Bun, Web Workers, SSR) |
+| `blend-viewer/bake-http` | `HttpBakeProvider` for optional server-side headless-Blender `.glb` fallback. | No |
+| `blend-viewer/wasm` | Direct path to `wasm/blend_wasm.wasm` (`259 KB` gzipped, zero imports). | — |
+
+---
+
+## 2. `<blend-viewer>` Web Component (`BlendViewerElement`)
+
+When `blend-viewer` is imported in a browser, `registerBlendViewer("blend-viewer")` is invoked automatically. You can also register under a custom tag name:
+
+```ts
+import { registerBlendViewer } from "blend-viewer";
+registerBlendViewer("my-blend-preview");
+```
+
+TypeScript automatically augments `HTMLElementTagNameMap`, so `document.querySelector("blend-viewer")` is typed as `BlendViewerElement | null`.
+
+### Loading Sources
+
+```ts
+// 1. From URL
+const manifest = await viewer.loadUrl("/assets/model.blend", {
+  maxDecompressedBytes: 128 * 1024 * 1024, // default cap against zip-bombs
+  maxTriangles: 1_000_000,                 // optional geometry budget
+  assetResolver: async (filepath) => { ... },
+});
+
+// 2. From File / Blob (e.g. <input type="file"> or drag-and-drop)
+await viewer.loadFile(file);
+
+// 3. From ArrayBuffer or Uint8Array
+await viewer.loadBuffer(uint8Array);
+```
+
+### Controlling Viewport, Camera & Post-Processing
+
+```ts
+// Shading: "auto" | "wireframe" | "clay" | "material"
+viewer.setShading("material");
+
+// Camera: "orbit" | "active" | "iso" | "front" | "right" | "top" | cameraIndex
+viewer.setCamera("active");
+viewer.setCamera(0);
+viewer.frameBounds();
+
+// Object visibility by index into viewer.manifest.objects
+viewer.setObjectVisibility(2, false);
+
+// HDR Post-Processing
+viewer.setToneMapping("agx"); // "agx" | "aces" | "filmic" | "standard"
+viewer.setBloomEnabled(true);
+
+// Hide built-in HUD overlay for custom chrome or clean thumbnails
+viewer.controls = "hidden";
+
+// Capture a PNG or JPEG screenshot
+const png = await viewer.screenshot("image/png");
+const jpg = await viewer.screenshot("image/jpeg", 0.92);
+```
+
+### Animation Playback
+
+```ts
+if (viewer.frameRange) {
+  const [start, end] = viewer.frameRange;
+  viewer.setFrame(start);
+  viewer.play();
+  // Later:
+  viewer.pause();
+  console.log("Stopped at frame:", viewer.currentFrame, "playing:", viewer.isPlaying);
+}
+```
+
+### Typed Events (`BlendViewerEventMap`)
+
+```ts
+viewer.addEventListener("blend-load", (ev) => {
+  const { manifest } = (ev as CustomEvent<{ manifest: ViewerManifest }>).detail;
+  console.log(manifest.diagnostics);
+});
+
+viewer.addEventListener("blend-error", (ev) => {
+  console.error((ev as CustomEvent<Error>).detail);
+});
+
+viewer.addEventListener("blend-baked", (ev) => {
+  console.log("Baked GLB bytes:", (ev as CustomEvent<BakeResult>).detail.data.byteLength);
+});
+```
+
+---
+
+## 3. Headless WASM Engine (`BlendWasmEngine`)
+
+Use `blend-viewer/engine` to parse `.blend` files in Node.js, Web Workers, or custom Three.js/Babylon.js/WebGPU renderers.
+
+```ts
+import { BlendWasmEngine, DEFAULT_WASM_URL } from "blend-viewer/engine";
+
+// In browsers / bundlers, `source` defaults to DEFAULT_WASM_URL:
+const engine = await BlendWasmEngine.instantiate();
+
+// Or pass an explicit URL, ArrayBuffer, Uint8Array, or pre-compiled WebAssembly.Module:
+// const engine = await BlendWasmEngine.instantiate(wasmBytes);
+
+const session = engine.load(blendUint8Array, {
+  maxTriangles: 750_000,
+});
+
+// Zero-copy Uint8Array view into WASM linear memory for all packed vertex/index/skin/morph buffers:
+const arena = session.getGeometryArena();
+
+// Access packed images (PNG/JPEG/WebP/HDR/etc.) or the embedded TEST thumbnail:
+const imgBlob = session.getPackedImageBlob(0);
+const hdrBytes = session.getPackedImageBytes(1);
+const thumb = session.getThumbnailRgba();
+
+// Always dispose when finished to free WASM linear memory!
+session.dispose();
+```
+
+### Geometry Arena Memory Layout
+
+Each entry in `manifest.drawCalls` references byte offsets into `session.getGeometryArena()`:
+
+- `posOffset` / `normOffset`: `Float32Array` (`vertexCount * 3`)
+- `uvOffset`: `Float32Array` (`vertexCount * 2`, or `null`)
+- `colorOffset`: `Float32Array` (`vertexCount * 4` RGBA, or `null`)
+- `jointsOffset` / `weightsOffset`: `Uint16Array` / `Float32Array` (`vertexCount * 4`, or `null` for unskinned meshes)
+- `idxOffset`: `Uint32Array` (`indexCount`)
+- `morphTargets`: array of `{ name, weight, deltaPosOffset }` (`Float32Array` of `vertexCount * 3` position deltas)
+
+---
+
+## 4. `SceneDiagnostics` & Fidelity Levels
+
+Every parsed `.blend` returns `manifest.diagnostics: SceneDiagnostics`:
+
+```ts
+interface SceneDiagnostics {
+  blenderVersion: string;          // e.g. "4.0.2" or "5.0.0"
+  fileFormatVersion: 0 | 1;        // 0 = Blender <= 4.5, 1 = Blender 5.0+
+  compression: "none" | "gzip" | "zstd";
+  fidelity: "full" | "partial" | "base-only";
+  stats: {
+    objects: number;
+    meshes: number;
+    triangles: number;
+    materials: number;
+    packedImages: number;
+    parseMs: number;
+  };
+  unsupportedModifiers: Array<{
+    objectName: string;
+    modifierName: string;
+    modifierType: string;
+    stackIndex: number;
+  }>;
+  unsupportedObjectTypes: Array<{ objectName: string; type: string }>;
+  unsupportedShaderNodes: Array<{ materialName: string; nodeIdname: string }>;
+  missingExternalFiles: string[];
+  unsupportedAnimation?: Array<{ ownerName: string; detail: string }>;
+  truncatedByBudget: boolean;
+}
+```
+
+- **`full`**: All modifiers, object types, and shader nodes in the scene were evaluated cleanly on the client.
+- **`partial`**: Scene rendered with one or more graceful approximations (e.g. an unsupported modifier triggered Graceful Modifier Stack Stop, an unpacked external texture is missing, or a complex node fell back).
+- **`base-only`**: Major scene elements fell back to base geometry or clay shading.
+
+---
+
+## 5. `AssetResolver` & `BakeProvider`
+
+### `AssetResolver`
+
+```ts
+type AssetResolver = (
+  filepath: string
+) => Promise<Blob | ArrayBuffer | Uint8Array | string | null>;
+```
+
+When a `.blend` references unpacked external textures (e.g. `//textures/brick.png` or `//hdri/studio.hdr`), `<blend-viewer>` calls `assetResolver(filepath)` and decodes the returned `Blob`, `ArrayBuffer`, `Uint8Array`, or URL `string` (including Radiance `.hdr` images).
+
+### `BakeProvider` & `HttpBakeProvider`
+
+Implement `BakeProvider` for custom server-side rendering, or use the built-in `HttpBakeProvider` from `blend-viewer/bake-http`:
+
+```ts
+import { HttpBakeProvider } from "blend-viewer/bake-http";
+
+viewer.bakeProvider = new HttpBakeProvider({
+  endpoint: "https://bake.example.com/bake",
+  headers: { Authorization: "Bearer ..." },
+  policy: "partial", // "partial" | "base-only" | "always"
+});
+```
+
+A reference stateless headless-Blender HTTP bake worker + `Dockerfile` is included in `packages/bake-http/` in the repository.
+
+---
+
+## 6. Utility Exports
+
+| Export | Description |
+|---|---|
+| `SceneAnimator` | Evaluates Blender Actions, F-Curves, `FMod_Cycles`, multi-track NLA strips, Drivers, Armature Pose matrices (LBS & DQS), Constraints, and CCD/Pole-Target IK for any frame number. |
+| `evaluateFCurve(fcurve, frame)` | Evaluates a single Bezier/Linear/Constant F-Curve (including `CYCLES` extrapolation). |
+| `evaluateDriverExpression(expr, vars)` | 100% sandboxed recursive-descent arithmetic/trig expression evaluator (zero `eval` or `Function`). |
+| `decodeRadianceHdr(bytes)` | Clean-room Radiance `.hdr` (RGBE / adaptive RLE) decoder returning `Float32Array` RGBA data. |
+| `parseGlb(buffer)` | Minimal binary glTF 2.0 (`.glb`) parser used for `BakeProvider` hot-swaps. |
+| `WebGL2Renderer` | Standalone WebGL2 PBR/HDR/Shadow/Skinning renderer if you want to drive a `<canvas>` directly without the Shadow DOM HUD. |
+
+---
+
+## 7. Bundler & CSP Notes
+
+- **Vite:** Works out of the box. If using Vite dev pre-bundling and WASM URL resolution is rewritten, add `optimizeDeps: { exclude: ["blend-viewer"] }` to `vite.config.ts` or pass `wasm-src` using `import wasmUrl from "blend-viewer/wasm?url"`.
+- **Webpack 5 / esbuild / Rollup:** Automatically copies `wasm/blend_wasm.wasm` via `new URL("../wasm/blend_wasm.wasm", import.meta.url)`.
+- **Content Security Policy (CSP):** Because `blend_wasm.wasm` has zero imports and uses standard `WebAssembly.instantiateStreaming`, include `'wasm-unsafe-eval'` in `script-src` when enforcing strict CSP.

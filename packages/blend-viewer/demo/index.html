@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>blend-view — Pure-Rust/WASM &lt;blend-viewer&gt; Playground</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #14161a;
+      --panel: #1b1e24;
+      --border: rgba(255, 255, 255, 0.09);
+      --accent: #e87d2e;
+      --text: #e6e8ec;
+      --muted: #98a1b0;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 16px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(232, 125, 46, 0.16);
+      color: #f49b56;
+      border: 1px solid rgba(232, 125, 46, 0.35);
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    select, button, label.file-btn {
+      background: #232730;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    select:hover, button:hover, label.file-btn:hover {
+      background: #2c313d;
+    }
+    button.active {
+      background: var(--accent);
+      color: #14161a;
+      border-color: #f3954c;
+      font-weight: 600;
+    }
+    input[type="file"] {
+      display: none;
+    }
+    main {
+      flex: 1;
+      padding: 12px;
+      min-height: 0;
+    }
+    blend-viewer {
+      width: 100%;
+      height: 100%;
+      border: 1px solid var(--border);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>&lt;blend-viewer&gt; Playground</h1>
+      <span class="badge">Zero-Import Rust WASM · 259 KB gz</span>
+    </div>
+    <div class="controls">
+      <select id="fixture-select" title="Select corpus fixture">
+        <option value="/fixtures/generated/31_m12_geonodes_instancing_physics.blend">31 · M12 Geometry Nodes (Scatter + Instancing + Subsurf) &amp; Baked Cloth Physics</option>
+        <option value="/fixtures/generated/30_m11_dqs_pole_ik_nla_drivers.blend">30 · M11 Dual-Quaternion Skinning, IK Pole Target, Multi-Track NLA, Drivers &amp; Floor</option>
+        <option value="/fixtures/generated/29_m10_boolean_lattice_curve_ocean.blend">29 · M10 Boolean CSG, Lattice FFD, Skin, Decimate, Ocean &amp; Volume</option>
+        <option value="/fixtures/generated/28_m9_hdri_ibl_bloom_agx.blend">28 · M9 HDRI Skybox, Mipmapped IBL, HDR Bloom &amp; AgX Tone Mapping</option>
+        <option value="/fixtures/generated/27_m8_shadows_sss_volumes_cycles.blend">27 · M8 Dual Shadows (Sun+Spot), Sky Dome, SSS, Volumes &amp; Cycles Nodes</option>
+        <option value="/fixtures/generated/26_m7_shapekeys_constraints_ik.blend">26 · M7 Shape Keys, 2-Bone IK, Bone-Parenting, Constraints &amp; Cycles</option>
+        <option value="/fixtures/generated/25_m6_geometry_and_modifiers.blend">25 · M6 MetaBalls, SimpleDeform Twist, Wireframe &amp; Screw Lathe</option>
+        <option value="/fixtures/generated/24_m5_shading_lighting_shadows.blend">24 · M5 World, PCF Shadows, Clearcoat, Glass+MixShader, VCol &amp; Brick/Wave</option>
+        <option value="/fixtures/generated/21_m4_procedural_shader_graph.blend">21 · M4 Procedural Shader Graph (Noise/Voronoi/ColorRamp/Bump)</option>
+        <option value="/fixtures/generated/22_m4_keyframe_animation.blend">22 · M4 Keyframe Animation (Bezier + Linear FCurves)</option>
+        <option value="/fixtures/generated/23_m4_armature_skinning.blend">23 · M4 Armature Skinning (2-Bone GPU LBS + Pose Action)</option>
+        <option value="/fixtures/generated/11_showcase_mechanical_flange.blend">11 · Mechanical Flange (Zstd · Multi-part PBR)</option>
+        <option value="/fixtures/generated/13_m3_collection_instances.blend">13 · M3 Collection Instances (3x Kitbash Pillars)</option>
+        <option value="/fixtures/generated/14_m3_curves_and_text.blend">14 · M3 Bezier/NURBS Curves &amp; 3D Text</option>
+        <option value="/fixtures/generated/15_m3_mod_mirror.blend">15 · M3 Modifier: Mirror X+Y (Bisect)</option>
+        <option value="/fixtures/generated/16_m3_mod_array.blend">16 · M3 Modifier: Array (Relative + Constant)</option>
+        <option value="/fixtures/generated/17_m3_mod_solidify.blend">17 · M3 Modifier: Solidify Shell + Rim</option>
+        <option value="/fixtures/generated/18_m3_mod_subsurf.blend">18 · M3 Modifier: Catmull-Clark &amp; Simple Subsurf</option>
+        <option value="/fixtures/generated/19_m3_mod_bevel.blend">19 · M3 Modifier: Bevel (2 Segments)</option>
+        <option value="/fixtures/generated/20_m3_mod_stack_graceful_stop.blend">20 · M3 Graceful Stack Stop (Mirror+Subsurf → GeoNodes)</option>
+        <option value="/fixtures/generated/05_pbr_packed_textures.blend">05 · PBR + Packed PNG Texture (Zstd)</option>
+        <option value="/fixtures/generated/02_suzanne_zstd.blend">02 · Suzanne Smooth (Zstd)</option>
+        <option value="/fixtures/generated/04_ngons_sharp_smooth.blend">04 · Concave 7-gon + Mixed Sharp/Smooth</option>
+        <option value="/fixtures/generated/03_collections_hierarchy.blend">03 · Nested Collections &amp; Parenting</option>
+        <option value="/fixtures/generated/06_modifiers_geonodes.blend">06 · Subsurf → GeoNodes (Partial Stack Stop)</option>
+        <option value="/fixtures/generated/07_missing_texture_and_procedural_shader.blend">07 · Missing Texture + Procedural Noise Node</option>
+        <option value="/fixtures/generated/08_negative_scale_and_transforms.blend">08 · Negative Scale / Mirrored Transforms</option>
+        <option value="/fixtures/generated/09_unsupported_objects_and_lights.blend">09 · Curve/Text/Meta + Lights + Ortho Cam</option>
+        <option value="/fixtures/generated/10_legacy_non_node_material.blend">10 · Legacy Non-Node Viewport Material</option>
+        <option value="/fixtures/generated/01_cube_raw.blend">01 · Cube Raw (Uncompressed)</option>
+        <option value="/fixtures/generated/01_cube_raw.blend.gz">01 · Cube Gzip (.blend.gz)</option>
+        <option value="/fixtures/generated/12_linked_library.blend">12 · Linked External Library</option>
+      </select>
+      <label class="file-btn" for="file-input">Open local .blend…</label>
+      <input id="file-input" type="file" accept=".blend,.gz" />
+      <button id="mock-bake-btn" title="Attach a mock BakeProvider that hot-swaps the Blender-exported reference .glb">
+        Mock BakeProvider: OFF
+      </button>
+    </div>
+  </header>
+  <main>
+    <blend-viewer
+      id="viewer"
+      src="/fixtures/generated/21_m4_procedural_shader_graph.blend"
+      wasm-src="/packages/blend-viewer/wasm/blend_wasm.wasm"
+      shading="auto"
+      outliner="open"
+      diagnostics="badge"
+      camera="orbit"
+    ></blend-viewer>
+  </main>
+
+  <script type="module">
+    import { NoopBakeProvider } from "../dist/blend-viewer.js";
+
+    const viewer = document.getElementById("viewer");
+    const select = document.getElementById("fixture-select");
+    const fileInput = document.getElementById("file-input");
+    const mockBakeBtn = document.getElementById("mock-bake-btn");
+
+    select.addEventListener("change", () => {
+      viewer.setAttribute("src", select.value);
+    });
+
+    fileInput.addEventListener("change", async () => {
+      const file = fileInput.files?.[0];
+      if (!file) return;
+      const buf = await file.arrayBuffer();
+      await viewer.loadBuffer(buf);
+    });
+
+    /** Demo BakeProvider that hot-swaps the corpus fixture's Blender-exported reference .glb */
+    class MockRefGlbBakeProvider {
+      name = "mock-ref-glb";
+      shouldBake(diagnostics) {
+        return diagnostics.fidelity !== "full";
+      }
+      async bake(req) {
+        if (typeof req.source !== "string" || !req.source.endsWith(".blend")) {
+          throw new Error("Mock provider only maps corpus .blend URLs to .ref.glb");
+        }
+        req.onProgress?.("Fetching reference baked GLB", 0.5);
+        const glbUrl = req.source.replace(/\.blend$/, ".ref.glb");
+        const resp = await fetch(glbUrl, { signal: req.signal });
+        if (!resp.ok) throw new Error(`No reference GLB at ${glbUrl}`);
+        const data = await resp.arrayBuffer();
+        req.onProgress?.("Done", 1.0);
+        return { format: "glb", data, notes: ["Hot-swapped Blender reference GLB"] };
+      }
+    }
+
+    let mockEnabled = false;
+    mockBakeBtn.addEventListener("click", () => {
+      mockEnabled = !mockEnabled;
+      mockBakeBtn.classList.toggle("active", mockEnabled);
+      mockBakeBtn.textContent = mockEnabled ? "Mock BakeProvider: ON" : "Mock BakeProvider: OFF";
+      viewer.bakeProvider = mockEnabled ? new MockRefGlbBakeProvider() : new NoopBakeProvider();
+    });
+  </script>
+</body>
+</html>
