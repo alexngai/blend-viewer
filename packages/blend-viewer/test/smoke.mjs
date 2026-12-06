@@ -209,7 +209,22 @@ for (const [file, expectedTris] of [
   session.dispose();
 }
 
-// 10. Verify error handling on corrupted input
+// 10. Verify M5 World, Clearcoat, Glass+MixShader, Vertex Colors, and Brick/Wave graphs
+{
+  const data = fs.readFileSync(path.join(fixturesDir, "24_m5_shading_lighting_shadows.blend"));
+  const session = engine.load(data);
+  assert.equal(session.manifest.diagnostics.fidelity, "full");
+  assert.equal(session.manifest.world?.name, "StudioSky");
+  const coatMat = session.manifest.materials.find((m) => m.name === "CarPaintRed");
+  assert.ok(coatMat && coatMat.coatWeight === 1.0);
+  const glassMat = session.manifest.materials.find((m) => m.name === "CrystalGlass");
+  assert.ok(glassMat && glassMat.isTransparent && glassMat.shaderGraph?.glsl.includes("bv_fresnel"));
+  const vcDc = session.manifest.drawCalls.find((d) => d.objectName === "VertexColorCube");
+  assert.ok(vcDc && vcDc.primitive.colorOffset !== null);
+  session.dispose();
+}
+
+// 11. Verify error handling on corrupted input
 {
   assert.throws(() => engine.load(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])));
 }

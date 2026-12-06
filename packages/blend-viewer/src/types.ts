@@ -154,6 +154,7 @@ export interface PrimitiveBufferDesc {
   posOffset: number;
   normOffset: number;
   uvOffset: number;
+  colorOffset: number | null;
   jointsOffset: number | null;
   weightsOffset: number | null;
   idxOffset: number;
@@ -189,6 +190,11 @@ export interface MaterialData {
   roughness: number;
   emissive: [number, number, number];
   alpha: number;
+  coatWeight?: number;
+  coatRoughness?: number;
+  transmission?: number;
+  ior?: number;
+  isTransparent?: boolean;
   baseColorTexture: number | null;
   metallicTexture: number | null;
   roughnessTexture: number | null;
@@ -196,6 +202,13 @@ export interface MaterialData {
   normalTexture: number | null;
   alphaTexture: number | null;
   shaderGraph?: ShaderGraphData | null;
+}
+
+export interface WorldData {
+  name: string;
+  color: [number, number, number];
+  strength: number;
+  envTexture: number | null;
 }
 
 export interface ManifestImage {
@@ -235,6 +248,7 @@ export interface ManifestThumbnail {
 export interface ViewerManifest {
   sceneName: string;
   activeCamera: number | null;
+  world?: WorldData | null;
   worldAabb: Aabb | null;
   rootCollection: CollectionNode;
   objects: ManifestObject[];

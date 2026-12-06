@@ -5,9 +5,10 @@ import type {
   MaterialData,
   ResolvedShadingMode,
   ViewerManifest,
+  WorldData,
 } from "../types.js";
 import type { LoadedBlendSession } from "../wasm-bridge.js";
-import { type EvaluatedFrame, SceneAnimator } from "./animation.js";
+import { type EvaluatedFrame, mat4Mul, SceneAnimator } from "./animation.js";
 import { parseGlb } from "./glb-loader.js";
 import {
   mat3NormalFromMat4,
@@ -24,6 +25,8 @@ import {
   GRID_VERT,
   MESH_VERT,
   PBR_FRAG,
+  SHADOW_FRAG,
+  SHADOW_VERT,
   SILHOUETTE_FRAG,
   WIRE_FRAG,
   WIRE_VERT,
@@ -48,6 +51,7 @@ interface GpuDrawCall {
   vboPos: WebGLBuffer;
   vboNorm: WebGLBuffer;
   vboUv: WebGLBuffer;
+  vboColor: WebGLBuffer | null;
   vboJoints: WebGLBuffer | null;
   vboWeights: WebGLBuffer | null;
   eboTri: WebGLBuffer;
@@ -79,11 +83,14 @@ const DEFAULT_MAT: MaterialData = {
   alphaTexture: null,
 };
 
+const SHADOW_SIZE = 1024;
+
 const PBR_UNIFORMS = [
   "uModel",
   "uView",
   "uProj",
   "uNormalMat",
+  "uLightSpaceMat",
   "uLocalMin",
   "uLocalSize",
   "uSkinned",
@@ -93,6 +100,13 @@ const PBR_UNIFORMS = [
   "uMetallic",
   "uRoughness",
   "uEmissive",
+  "uCoatWeight",
+  "uCoatRoughness",
+  "uTransmission",
+  "uIor",
+  "uWorldColor",
+  "uHasShadow",
+  "uShadowMap",
   "uHasBaseColorTex",
   "uBaseColorTex",
   "uHasMetallicTex",
@@ -113,10 +127,17 @@ export class WebGL2Renderer {
   private readonly gl: WebGL2RenderingContext;
   private readonly clayProg: ProgramBundle;
   private readonly pbrProg: ProgramBundle;
+  private readonly shadowProg: ProgramBundle;
   private readonly silhouetteProg: ProgramBundle;
   private readonly wireProg: ProgramBundle;
   private readonly gridProg: ProgramBundle;
   private readonly graphProgs = new Map<string, ProgramBundle | null>();
+
+  private shadowFbo: WebGLFramebuffer | null = null;
+  private shadowTex: WebGLTexture | null = null;
+  private lightSpaceMat = new Float32Array([
+    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+  ]);
 
   private gridVao: WebGLVertexArrayObject | null = null;
   private gridVbo: WebGLBuffer | null = null;
@@ -127,6 +148,7 @@ export class WebGL2Renderer {
   private materials: MaterialData[] = [];
   private lights: ManifestLight[] = [];
   private cameras: ManifestCamera[] = [];
+  private world: WorldData | null = null;
   private sceneBounds: Aabb | null = null;
 
   private animator: SceneAnimator | null = null;
@@ -189,6 +211,13 @@ export class WebGL2Renderer {
       "uBaseTint",
     ]);
     this.pbrProg = compileProgram(gl, MESH_VERT, PBR_FRAG, PBR_UNIFORMS);
+    this.shadowProg = compileProgram(gl, SHADOW_VERT, SHADOW_FRAG, [
+      "uModel",
+      "uLightSpaceMat",
+      "uSkinned",
+      "uBoneMatrices",
+    ]);
+    this.initShadowMap();
     this.silhouetteProg = compileProgram(gl, MESH_VERT, SILHOUETTE_FRAG, [
       "uModel",
       "uView",
@@ -229,6 +258,7 @@ export class WebGL2Renderer {
     this.materials = manifest.materials;
     this.lights = manifest.lights;
     this.cameras = manifest.cameras;
+    this.world = manifest.world ?? null;
     this.sceneBounds = manifest.worldAabb;
 
     const arena = session.getGeometryArena();
@@ -260,6 +290,10 @@ export class WebGL2Renderer {
         arena.byteOffset + p.wireIdxOffset,
         p.wireIdxCount
       );
+      const colorView =
+        p.colorOffset !== null && p.colorOffset !== undefined
+          ? new Float32Array(arena.buffer, arena.byteOffset + p.colorOffset, p.vertCount * 4)
+          : null;
       const jointsView =
         p.jointsOffset !== null && p.jointsOffset !== undefined
           ? new Float32Array(arena.buffer, arena.byteOffset + p.jointsOffset, p.vertCount * 4)
@@ -293,6 +327,7 @@ export class WebGL2Renderer {
           posView,
           normView,
           uvView,
+          colorView,
           jointsView,
           weightsView,
           idxView,
@@ -439,6 +474,7 @@ export class WebGL2Renderer {
           prim.uvs,
           null,
           null,
+          null,
           prim.indices,
           prim.wireIndices,
           [0, 0, 0],
@@ -560,8 +596,11 @@ export class WebGL2Renderer {
     const gl = this.gl;
     if (this.gridVao) gl.deleteVertexArray(this.gridVao);
     if (this.gridVbo) gl.deleteBuffer(this.gridVbo);
+    if (this.shadowFbo) gl.deleteFramebuffer(this.shadowFbo);
+    if (this.shadowTex) gl.deleteTexture(this.shadowTex);
     gl.deleteProgram(this.clayProg.program);
     gl.deleteProgram(this.pbrProg.program);
+    gl.deleteProgram(this.shadowProg.program);
     gl.deleteProgram(this.silhouetteProg.program);
     gl.deleteProgram(this.wireProg.program);
     gl.deleteProgram(this.gridProg.program);
@@ -569,6 +608,43 @@ export class WebGL2Renderer {
       if (p) gl.deleteProgram(p.program);
     }
     this.graphProgs.clear();
+  }
+
+  private initShadowMap(): void {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    const fbo = gl.createFramebuffer();
+    if (!tex || !fbo) return;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.DEPTH_COMPONENT24,
+      SHADOW_SIZE,
+      SHADOW_SIZE,
+      0,
+      gl.DEPTH_COMPONENT,
+      gl.UNSIGNED_INT,
+      null
+    );
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex, 0);
+    gl.drawBuffers([gl.NONE]);
+    gl.readBuffer(gl.NONE);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
+      this.shadowFbo = fbo;
+      this.shadowTex = tex;
+    } else {
+      gl.deleteFramebuffer(fbo);
+      gl.deleteTexture(tex);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
   }
 
   private uploadPrimitive(
@@ -585,6 +661,7 @@ export class WebGL2Renderer {
     pos: Float32Array,
     norm: Float32Array,
     uv: Float32Array,
+    color: Float32Array | null,
     joints: Float32Array | null,
     weights: Float32Array | null,
     idx: Uint32Array,
@@ -634,6 +711,18 @@ export class WebGL2Renderer {
       gl.vertexAttrib4f(4, 1, 0, 0, 0);
     }
 
+    let vboColor: WebGLBuffer | null = null;
+    if (color) {
+      vboColor = gl.createBuffer()!;
+      gl.bindBuffer(gl.ARRAY_BUFFER, vboColor);
+      gl.bufferData(gl.ARRAY_BUFFER, color, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(5);
+      gl.vertexAttribPointer(5, 4, gl.FLOAT, false, 0, 0);
+    } else {
+      gl.disableVertexAttribArray(5);
+      gl.vertexAttrib4f(5, 1, 1, 1, 1);
+    }
+
     const eboTri = gl.createBuffer()!;
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, eboTri);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
@@ -676,6 +765,7 @@ export class WebGL2Renderer {
       vboPos,
       vboNorm,
       vboUv,
+      vboColor,
       vboJoints,
       vboWeights,
       eboTri,
@@ -695,6 +785,7 @@ export class WebGL2Renderer {
       gl.deleteBuffer(dc.vboPos);
       gl.deleteBuffer(dc.vboNorm);
       gl.deleteBuffer(dc.vboUv);
+      if (dc.vboColor) gl.deleteBuffer(dc.vboColor);
       if (dc.vboJoints) gl.deleteBuffer(dc.vboJoints);
       if (dc.vboWeights) gl.deleteBuffer(dc.vboWeights);
       gl.deleteBuffer(dc.eboTri);
@@ -867,13 +958,88 @@ export class WebGL2Renderer {
     return { view, proj, eye };
   }
 
+  private renderShadowMap(): boolean {
+    if (!this.shadowFbo || !this.shadowTex || this.drawCalls.length === 0) return false;
+    const gl = this.gl;
+
+    // Aim shadow frustum from primary Sun light (or studio key light) fitted to sceneBounds
+    let lx = 0.52, ly = 0.78, lz = 0.45;
+    for (const l of this.lights) {
+      if (l.kind === "sun") {
+        lx = l.matrixWorld[8];
+        ly = l.matrixWorld[9];
+        lz = l.matrixWorld[10];
+        break;
+      }
+    }
+    const llen = Math.hypot(lx, ly, lz) || 1;
+    lx /= llen; ly /= llen; lz /= llen;
+
+    let cx = 0, cy = 0.5, cz = 0, radius = 4.0;
+    if (this.sceneBounds) {
+      const { min, max } = this.sceneBounds;
+      cx = (min[0] + max[0]) * 0.5;
+      cy = (min[1] + max[1]) * 0.5;
+      cz = (min[2] + max[2]) * 0.5;
+      radius = Math.max(
+        Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]) * 0.6,
+        1.5
+      );
+    }
+
+    const eye: Vec3 = [cx + lx * radius * 2.5, cy + ly * radius * 2.5, cz + lz * radius * 2.5];
+    const up: Vec3 = Math.abs(ly) > 0.96 ? [0, 0, 1] : [0, 1, 0];
+    const lView = mat4LookAt(eye, [cx, cy, cz], up);
+    const lProj = mat4Ortho(-radius, radius, -radius, radius, 0.1, radius * 6.0);
+    this.lightSpaceMat.set(mat4Mul(lProj, lView));
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
+    gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.CULL_FACE);
+
+    gl.useProgram(this.shadowProg.program);
+    gl.uniformMatrix4fv(this.shadowProg.uniforms["uLightSpaceMat"], false, this.lightSpaceMat);
+
+    for (const dc of this.drawCalls) {
+      if (!dc.visible) continue;
+      const mat =
+        dc.materialIndex !== null && this.materials[dc.materialIndex]
+          ? this.materials[dc.materialIndex]
+          : DEFAULT_MAT;
+      // Skip fully transparent surfaces from casting opaque shadows
+      if (mat.alpha < 0.15) continue;
+      gl.uniformMatrix4fv(this.shadowProg.uniforms["uModel"], false, dc.matrixWorld);
+      this.uploadSkinUniforms(this.shadowProg, dc);
+      gl.bindVertexArray(dc.vao);
+      gl.drawElements(gl.TRIANGLES, dc.idxCount, gl.UNSIGNED_INT, 0);
+    }
+
+    gl.bindVertexArray(null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return true;
+  }
+
   private render(): void {
     const gl = this.gl;
     this.resize();
 
+    const hasShadow = this.shading === "material" ? this.renderShadowMap() : false;
+
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-    // Blender-style slate viewport background
-    gl.clearColor(0.145, 0.153, 0.169, 1.0);
+    // Tint viewport background with World color in Material Preview mode
+    if (this.shading === "material" && this.world) {
+      const st = Math.min(this.world.strength, 2.5);
+      const r = Math.min(1, Math.pow(Math.max(this.world.color[0] * st, 0.012), 1 / 2.2));
+      const g = Math.min(1, Math.pow(Math.max(this.world.color[1] * st, 0.013), 1 / 2.2));
+      const b = Math.min(1, Math.pow(Math.max(this.world.color[2] * st, 0.016), 1 / 2.2));
+      gl.clearColor(r * 0.55 + 0.06, g * 0.55 + 0.065, b * 0.55 + 0.075, 1.0);
+    } else {
+      gl.clearColor(0.145, 0.153, 0.169, 1.0);
+    }
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LESS);
@@ -886,7 +1052,7 @@ export class WebGL2Renderer {
     } else if (this.shading === "clay") {
       this.renderClay(view, proj, eye);
     } else {
-      this.renderPbr(view, proj, eye);
+      this.renderPbr(view, proj, eye, hasShadow);
     }
 
     // 2. Render transparent ground grid
@@ -963,9 +1129,27 @@ export class WebGL2Renderer {
     gl.frontFace(gl.CCW);
   }
 
-  private renderPbr(view: Float32Array, proj: Float32Array, eye: Vec3): void {
+  private renderPbr(
+    view: Float32Array,
+    proj: Float32Array,
+    eye: Vec3,
+    hasShadow: boolean
+  ): void {
     const gl = this.gl;
     gl.disable(gl.CULL_FACE);
+
+    const worldColor: [number, number, number] = this.world
+      ? [
+          Math.min(this.world.color[0] * this.world.strength, 3.0),
+          Math.min(this.world.color[1] * this.world.strength, 3.0),
+          Math.min(this.world.color[2] * this.world.strength, 3.0),
+        ]
+      : [0.35, 0.37, 0.42];
+
+    if (hasShadow && this.shadowTex) {
+      gl.activeTexture(gl.TEXTURE5);
+      gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
+    }
 
     // Prepare up to 4 scene lights once per frame
     const count = Math.min(this.lights.length, 4);
@@ -1010,30 +1194,45 @@ export class WebGL2Renderer {
       }
     };
 
+    const opaqueList: Array<{ dc: GpuDrawCall; mat: MaterialData }> = [];
+    const transparentList: Array<{ dc: GpuDrawCall; mat: MaterialData; dist2: number }> = [];
+
     for (const dc of this.drawCalls) {
       if (!dc.visible) continue;
       const mat =
         dc.materialIndex !== null && this.materials[dc.materialIndex]
           ? this.materials[dc.materialIndex]
           : DEFAULT_MAT;
+      const isTrans =
+        Boolean(mat.isTransparent) || mat.alpha < 0.999 || (mat.transmission ?? 0) > 0.01;
+      if (isTrans) {
+        const dx = dc.worldCenter[0] - eye[0];
+        const dy = dc.worldCenter[1] - eye[1];
+        const dz = dc.worldCenter[2] - eye[2];
+        transparentList.push({ dc, mat, dist2: dx * dx + dy * dy + dz * dz });
+      } else {
+        opaqueList.push({ dc, mat });
+      }
+    }
 
+    // Back-to-front sorting for transparent/transmissive objects
+    transparentList.sort((a, b) => b.dist2 - a.dist2);
+
+    const drawOne = (dc: GpuDrawCall, mat: MaterialData) => {
       const prog = this.getGraphProgram(mat);
       if (prog !== activeProg) {
         activeProg = prog;
         gl.useProgram(prog.program);
         gl.uniformMatrix4fv(prog.uniforms["uView"], false, view);
         gl.uniformMatrix4fv(prog.uniforms["uProj"], false, proj);
+        gl.uniformMatrix4fv(prog.uniforms["uLightSpaceMat"], false, this.lightSpaceMat);
         gl.uniform3fv(prog.uniforms["uCameraPos"], eye);
+        gl.uniform3fv(prog.uniforms["uWorldColor"], worldColor);
+        gl.uniform1i(prog.uniforms["uHasShadow"], hasShadow ? 1 : 0);
+        gl.uniform1i(prog.uniforms["uShadowMap"], 5);
         gl.uniform1i(prog.uniforms["uLightCount"], count);
         gl.uniform4fv(prog.uniforms["uLightPosDir"], posDir);
         gl.uniform4fv(prog.uniforms["uLightColorEnergy"], colEnergy);
-      }
-
-      if (mat.alpha < 0.999) {
-        gl.enable(gl.BLEND);
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      } else {
-        gl.disable(gl.BLEND);
       }
 
       gl.frontFace(dc.negativeScale ? gl.CW : gl.CCW);
@@ -1046,6 +1245,10 @@ export class WebGL2Renderer {
       gl.uniform1f(prog.uniforms["uMetallic"], mat.metallic);
       gl.uniform1f(prog.uniforms["uRoughness"], mat.roughness);
       gl.uniform3fv(prog.uniforms["uEmissive"], mat.emissive);
+      gl.uniform1f(prog.uniforms["uCoatWeight"], mat.coatWeight ?? 0.0);
+      gl.uniform1f(prog.uniforms["uCoatRoughness"], mat.coatRoughness ?? 0.03);
+      gl.uniform1f(prog.uniforms["uTransmission"], mat.transmission ?? 0.0);
+      gl.uniform1f(prog.uniforms["uIor"], mat.ior ?? 1.5);
 
       bindTex(prog, 0, mat.baseColorTexture, "uHasBaseColorTex", "uBaseColorTex");
       bindTex(prog, 1, mat.metallicTexture, "uHasMetallicTex", "uMetallicTex");
@@ -1057,7 +1260,7 @@ export class WebGL2Renderer {
         for (let gi = 0; gi < mat.shaderGraph.textures.length; gi++) {
           const tid = mat.shaderGraph.textures[gi];
           const tex = this.textures.get(tid);
-          const unit = 5 + gi;
+          const unit = 6 + gi;
           gl.activeTexture(gl.TEXTURE0 + unit);
           gl.bindTexture(gl.TEXTURE_2D, tex ?? null);
           gl.uniform1i(prog.uniforms[`uGTex${gi}`], unit);
@@ -1066,6 +1269,24 @@ export class WebGL2Renderer {
 
       gl.bindVertexArray(dc.vao);
       gl.drawElements(gl.TRIANGLES, dc.idxCount, gl.UNSIGNED_INT, 0);
+    };
+
+    // Pass 1: opaque draw calls
+    gl.disable(gl.BLEND);
+    gl.depthMask(true);
+    for (const item of opaqueList) {
+      drawOne(item.dc, item.mat);
+    }
+
+    // Pass 2: back-to-front transparent & transmissive draw calls
+    if (transparentList.length > 0) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      for (const item of transparentList) {
+        drawOne(item.dc, item.mat);
+      }
+      gl.depthMask(true);
     }
 
     gl.bindVertexArray(null);

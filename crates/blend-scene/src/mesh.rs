@@ -11,6 +11,8 @@ use crate::ir::MeshData;
 const CD_MDEFORMVERT: i32 = 2;
 const CD_PROP_INT32: i32 = 11;
 const CD_MLOOPUV: i32 = 16;
+const CD_PROP_BYTE_COLOR: i32 = 17;
+const CD_PROP_COLOR: i32 = 47;
 const CD_PROP_FLOAT3: i32 = 48;
 const CD_PROP_FLOAT2: i32 = 49;
 const CD_PROP_BOOL: i32 = 50;
@@ -66,6 +68,7 @@ pub fn extract_mesh(
         face_offsets: vec![0],
         corner_verts: Vec::new(),
         corner_uvs: None,
+        corner_colors: None,
         face_sharp: Vec::new(),
         face_material_indices: Vec::new(),
         materials,
@@ -76,6 +79,14 @@ pub fn extract_mesh(
 }
 
 fn attach_deform_data(blend: &BlendFile<'_>, view: &StructView<'_>, mesh: &mut MeshData) {
+    // Also extract primary Color Attribute (corner or vertex domain, byte or float RGBA)
+    if mesh.corner_colors.is_none() && !mesh.corner_verts.is_empty() {
+        let llayers = read_customdata_layers(blend, view, "loop_data", "ldata");
+        let vlayers = read_customdata_layers(blend, view, "vert_data", "vdata");
+        mesh.corner_colors =
+            extract_colors_from_layers(blend, &llayers, &vlayers, &mesh.corner_verts);
+    }
+
     let mut vg_names = Vec::new();
     for (_, dg) in view.iter_listbase("vertex_group_names") {
         vg_names.push(dg.get_str("name").unwrap_or_default());
@@ -139,6 +150,87 @@ fn attach_deform_data(blend: &BlendFile<'_>, view: &StructView<'_>, mesh: &mut M
     if any_weight {
         mesh.deform_weights = weights_per_vert;
     }
+}
+
+fn read_rgba_color_block(
+    blend: &BlendFile<'_>,
+    bid: BlockId,
+    layer_type: i32,
+    count: usize,
+) -> Vec<[f32; 4]> {
+    let data = blend.block_data(bid);
+    if layer_type == CD_PROP_BYTE_COLOR {
+        let mut out = Vec::with_capacity(count);
+        for chunk in data.chunks_exact(4).take(count) {
+            // MLoopCol stores sRGB u8 RGBA -> convert RGB to linear for PBR
+            let s2l = |c: u8| ((c as f32) / 255.0).powf(2.2);
+            out.push([
+                s2l(chunk[0]),
+                s2l(chunk[1]),
+                s2l(chunk[2]),
+                (chunk[3] as f32) / 255.0,
+            ]);
+        }
+        out
+    } else {
+        let h = blend.header();
+        let mut out = Vec::with_capacity(count);
+        for chunk in data.chunks_exact(16).take(count) {
+            out.push([
+                sanitize(h.read_f32(&chunk[0..4])).clamp(0.0, 10.0),
+                sanitize(h.read_f32(&chunk[4..8])).clamp(0.0, 10.0),
+                sanitize(h.read_f32(&chunk[8..12])).clamp(0.0, 10.0),
+                sanitize(h.read_f32(&chunk[12..16])).clamp(0.0, 1.0),
+            ]);
+        }
+        out
+    }
+}
+
+fn extract_colors_from_layers(
+    blend: &BlendFile<'_>,
+    llayers: &[CdLayerInfo],
+    vlayers: &[CdLayerInfo],
+    corner_verts: &[u32],
+) -> Option<Vec<[f32; 4]>> {
+    // 1. Prefer corner-domain color attribute (MLoopCol / CD_PROP_BYTE_COLOR or CD_PROP_COLOR)
+    let corner_layers: Vec<&CdLayerInfo> = llayers
+        .iter()
+        .filter(|l| l.layer_type == CD_PROP_BYTE_COLOR || l.layer_type == CD_PROP_COLOR)
+        .collect();
+    if let Some(chosen) = corner_layers
+        .iter()
+        .find(|l| l.active != 0)
+        .or_else(|| corner_layers.first())
+    {
+        let mut cols = read_rgba_color_block(blend, chosen.data_bid, chosen.layer_type, corner_verts.len());
+        if !cols.is_empty() {
+            cols.resize(corner_verts.len(), [1.0, 1.0, 1.0, 1.0]);
+            return Some(cols);
+        }
+    }
+
+    // 2. Fallback to vertex-domain color attribute, broadcast to corners
+    let vert_layers: Vec<&CdLayerInfo> = vlayers
+        .iter()
+        .filter(|l| l.layer_type == CD_PROP_BYTE_COLOR || l.layer_type == CD_PROP_COLOR)
+        .collect();
+    if let Some(chosen) = vert_layers
+        .iter()
+        .find(|l| l.active != 0)
+        .or_else(|| vert_layers.first())
+    {
+        let vcount = corner_verts.iter().copied().max().unwrap_or(0) as usize + 1;
+        let vcols = read_rgba_color_block(blend, chosen.data_bid, chosen.layer_type, vcount);
+        if !vcols.is_empty() {
+            let mut out = Vec::with_capacity(corner_verts.len());
+            for &vi in corner_verts {
+                out.push(vcols.get(vi as usize).copied().unwrap_or([1.0, 1.0, 1.0, 1.0]));
+            }
+            return Some(out);
+        }
+    }
+    None
 }
 
 pub fn extract_material_slots(
@@ -359,6 +451,7 @@ fn try_extract_era3_attribute_storage(
         face_offsets,
         corner_verts,
         corner_uvs,
+        corner_colors: None,
         face_sharp: sharp,
         face_material_indices: mats,
         materials: Vec::new(),
@@ -516,6 +609,7 @@ fn try_extract_era2_customdata(
         face_offsets,
         corner_verts,
         corner_uvs,
+        corner_colors: None,
         face_sharp,
         face_material_indices,
         materials: Vec::new(),
@@ -676,6 +770,7 @@ fn try_extract_era1_legacy(
         face_offsets,
         corner_verts,
         corner_uvs,
+        corner_colors: None,
         face_sharp,
         face_material_indices,
         materials: Vec::new(),

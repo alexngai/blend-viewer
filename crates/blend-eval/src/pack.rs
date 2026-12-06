@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use blend_scene::{
     ActionData, ArmatureData, CameraProjection, CollectionNode, Fidelity, LightKind, MaterialData,
     MeshData, ModifierSpec, ObjectKind, PackedImageData, PoseChannelData, SceneDiagnostics,
-    SceneIR, SceneObject, Timeline, TransformChannels, UnsupportedModifier,
+    SceneIR, SceneObject, Timeline, TransformChannels, UnsupportedModifier, WorldData,
 };
 use serde::Serialize;
 
@@ -48,6 +48,8 @@ pub struct PrimitiveBufferDesc {
     pub pos_offset: usize,
     pub norm_offset: usize,
     pub uv_offset: usize,
+    /// Optional 4x`f32` linear RGBA vertex colors per vertex.
+    pub color_offset: Option<usize>,
     /// Optional 4x`f32` bone indices per vertex for GPU LBS skinning.
     pub joints_offset: Option<usize>,
     /// Optional 4x`f32` normalized bone weights per vertex for GPU LBS skinning.
@@ -149,6 +151,7 @@ pub struct ManifestThumbnail {
 pub struct ViewerManifest {
     pub scene_name: String,
     pub active_camera: Option<usize>,
+    pub world: Option<WorldData>,
     pub world_aabb: Option<Aabb>,
     pub root_collection: CollectionNode,
     pub objects: Vec<ManifestObject>,
@@ -588,6 +591,7 @@ pub fn evaluate_scene(mut scene: SceneIR, options: &EvalOptions) -> EvaluatedSce
     let manifest = ViewerManifest {
         scene_name: scene.scene_name,
         active_camera: scene.active_camera,
+        world: scene.world,
         world_aabb,
         root_collection: scene.root_collection,
         objects: manifest_objects,
@@ -714,6 +718,8 @@ fn evaluate_mesh_to_arena(
         let mut out_pos: Vec<[f32; 3]> = Vec::new();
         let mut out_norm: Vec<[f32; 3]> = Vec::new();
         let mut out_uv: Vec<[f32; 2]> = Vec::new();
+        let mut out_color: Vec<[f32; 4]> = Vec::new();
+        let has_colors = mesh.corner_colors.is_some();
         let mut out_joints: Vec<[f32; 4]> = Vec::new();
         let mut out_weights: Vec<[f32; 4]> = Vec::new();
         let mut out_idx: Vec<u32> = Vec::new();
@@ -764,13 +770,18 @@ fn evaluate_mesh_to_arena(
                     .as_ref()
                     .and_then(|uvs| uvs.get(start + ci).copied())
                     .unwrap_or([0.0, 0.0]);
+                let col = mesh
+                    .corner_colors
+                    .as_ref()
+                    .and_then(|cs| cs.get(start + ci).copied())
+                    .unwrap_or([1.0, 1.0, 1.0, 1.0]);
                 let n = if is_sharp {
                     f_norm
                 } else {
                     smooth_normals[vi as usize]
                 };
 
-                let vid = if !is_sharp {
+                let vid = if !is_sharp && !has_colors {
                     let key = (vi, uv[0].to_bits(), uv[1].to_bits());
                     *smooth_dedup.entry(key).or_insert_with(|| {
                         let id = out_pos.len() as u32;
@@ -790,6 +801,9 @@ fn evaluate_mesh_to_arena(
                     out_pos.push(p);
                     out_norm.push(n);
                     out_uv.push(uv);
+                    if has_colors {
+                        out_color.push(col);
+                    }
                     if let Some(vg) = vgroup_to_bone {
                         let (j, w) = compute_vertex_skin_pair(mesh, vi as usize, vg);
                         out_joints.push(j);
@@ -824,6 +838,11 @@ fn evaluate_mesh_to_arena(
         let pos_offset = append_f32x3_slice(arena, &out_pos);
         let norm_offset = append_f32x3_slice(arena, &out_norm);
         let uv_offset = append_f32x2_slice(arena, &out_uv);
+        let color_offset = if !out_color.is_empty() {
+            Some(append_f32x4_slice(arena, &out_color))
+        } else {
+            None
+        };
         let (joints_offset, weights_offset) = if !out_joints.is_empty() {
             (
                 Some(append_f32x4_slice(arena, &out_joints)),
@@ -840,6 +859,7 @@ fn evaluate_mesh_to_arena(
             pos_offset,
             norm_offset,
             uv_offset,
+            color_offset,
             joints_offset,
             weights_offset,
             idx_offset,

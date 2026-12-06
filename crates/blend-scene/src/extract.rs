@@ -168,6 +168,11 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         rgba: t.rgba,
     });
 
+    let world = scene_view
+        .as_ref()
+        .and_then(|s| s.deref_block("world"))
+        .and_then(|wbid| ctx.mat_ctx.extract_world(blend, wbid));
+
     let diagnostics = SceneDiagnostics {
         blender_version: blend.full_version_string(),
         file_format_version: blend.header().format_version as u8,
@@ -192,6 +197,7 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
     SceneIR {
         scene_name,
         active_camera: ctx.active_camera,
+        world,
         root_collection,
         objects: ctx.objects,
         instanced_collections: ctx.instanced_collections,

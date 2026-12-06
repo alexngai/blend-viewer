@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use blend_dna::{BlendFile, BlockId, StructView};
 
-use crate::ir::{MaterialData, PackedImageData, UnsupportedShaderNode};
+use crate::ir::{MaterialData, PackedImageData, UnsupportedShaderNode, WorldData};
 use crate::shader_graph::{transpile_surface_graph, SocketLinkMap};
 
 /// Tracks deduplicated materials and packed images while extracting a scene.
@@ -61,6 +61,11 @@ impl MaterialContext {
             roughness,
             emissive: [0.0, 0.0, 0.0],
             alpha: a,
+            coat_weight: 0.0,
+            coat_roughness: 0.03,
+            transmission: 0.0,
+            ior: 1.5,
+            is_transparent: a < 0.999,
             base_color_texture: None,
             metallic_texture: None,
             roughness_texture: None,
@@ -155,6 +160,15 @@ impl MaterialContext {
                     mat.base_color = rgba;
                 }
             }
+            "ShaderNodeMixShader"
+            | "ShaderNodeAddShader"
+            | "ShaderNodeBsdfGlass"
+            | "ShaderNodeBsdfGlossy"
+            | "ShaderNodeBsdfAnisotropic"
+            | "ShaderNodeBsdfTransparent"
+            | "ShaderNodeBsdfTranslucent" => {
+                // Fully handled by transpile_surface_graph below
+            }
             other => {
                 self.unsupported_shader_nodes.push(UnsupportedShaderNode {
                     material_name: name.clone(),
@@ -166,9 +180,10 @@ impl MaterialContext {
 
         // Run the bNodeTree -> GLSL subset transpiler for any non-trivial upstream graph
         let mut unsupported_out = Vec::new();
-        let graph = transpile_surface_graph(
+        let res = transpile_surface_graph(
             blend,
             &name,
+            surf_bid,
             &surf_idname,
             &surf_node,
             &nodes_by_bid,
@@ -177,9 +192,76 @@ impl MaterialContext {
             &mut unsupported_out,
         );
         self.unsupported_shader_nodes.extend(unsupported_out);
-        mat.shader_graph = graph;
+        mat.shader_graph = res.graph;
+        if res.is_transparent || mat.alpha < 0.999 || mat.transmission > 0.01 {
+            mat.is_transparent = true;
+        }
 
         mat
+    }
+
+    /// Extracts `Scene.world` background color, strength, and optional packed environment texture.
+    pub fn extract_world(&mut self, blend: &BlendFile<'_>, world_bid: BlockId) -> Option<WorldData> {
+        let view = blend.block_view(world_bid)?;
+        let name = view.id_name().unwrap_or_else(|| "World".to_string());
+        let mut color = [
+            sanitize_nonneg(view.get_f32("horr").unwrap_or(0.05)),
+            sanitize_nonneg(view.get_f32("horg").unwrap_or(0.05)),
+            sanitize_nonneg(view.get_f32("horb").unwrap_or(0.05)),
+        ];
+        let mut strength = 1.0f32;
+        let mut env_texture = None;
+
+        let use_nodes = view.get_int_any("use_nodes").unwrap_or(0) != 0;
+        if use_nodes {
+            if let Some(ntree) = view.deref_struct("nodetree") {
+                let mut nodes_by_bid: HashMap<BlockId, StructView<'_>> = HashMap::new();
+                let mut out_bid = None;
+                for (nbid, nview) in ntree.iter_listbase("nodes") {
+                    if nview.get_str("idname").as_deref() == Some("ShaderNodeOutputWorld") {
+                        out_bid = Some(nbid);
+                    }
+                    nodes_by_bid.insert(nbid, nview);
+                }
+                let mut incoming: HashMap<BlockId, BlockId> = HashMap::new();
+                for (_, lview) in ntree.iter_listbase("links") {
+                    if let (Some(fn_b), Some(ts_b)) =
+                        (lview.deref_block("fromnode"), lview.deref_block("tosock"))
+                    {
+                        incoming.insert(ts_b, fn_b);
+                    }
+                }
+                if let Some(ob) = out_bid.and_then(|b| nodes_by_bid.get(&b)) {
+                    if let Some(bg_bid) = find_input_socket_link(ob, "Surface", &incoming) {
+                        if let Some(bg) = nodes_by_bid.get(&bg_bid) {
+                            if let Some(rgba) = read_socket_rgba(bg, "Color") {
+                                color = [rgba[0], rgba[1], rgba[2]];
+                            }
+                            if let Some(st) = read_socket_float(bg, "Strength") {
+                                strength = st.clamp(0.0, 20.0);
+                            }
+                            if let Some(env_bid) = find_input_socket_link(bg, "Color", &incoming) {
+                                if let Some(en) = nodes_by_bid.get(&env_bid) {
+                                    let eid = en.get_str("idname").unwrap_or_default();
+                                    if eid == "ShaderNodeTexEnvironment" || eid == "ShaderNodeTexImage" {
+                                        if let Some(img_bid) = en.deref_block("id") {
+                                            env_texture = self.resolve_image(blend, img_bid);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(WorldData {
+            name,
+            color,
+            strength,
+            env_texture,
+        })
     }
 
     fn extract_principled_bsdf(
@@ -200,10 +282,29 @@ impl MaterialContext {
         if let Some(r) = read_socket_float(node, "Roughness") {
             mat.roughness = r.clamp(0.04, 1.0);
         }
+        if let Some(cw) = read_socket_float(node, "Coat Weight")
+            .or_else(|| read_socket_float(node, "Clearcoat"))
+        {
+            mat.coat_weight = cw.clamp(0.0, 1.0);
+        }
+        if let Some(cr) = read_socket_float(node, "Coat Roughness")
+            .or_else(|| read_socket_float(node, "Clearcoat Roughness"))
+        {
+            mat.coat_roughness = cr.clamp(0.02, 1.0);
+        }
+        if let Some(tr) = read_socket_float(node, "Transmission Weight")
+            .or_else(|| read_socket_float(node, "Transmission"))
+        {
+            mat.transmission = tr.clamp(0.0, 1.0);
+        }
+        if let Some(ior) = read_socket_float(node, "IOR") {
+            mat.ior = ior.clamp(1.0, 3.0);
+        }
         if let Some(alpha) = read_socket_float(node, "Alpha") {
             mat.alpha = alpha.clamp(0.0, 1.0);
             mat.base_color[3] = mat.alpha;
         }
+        mat.is_transparent = mat.alpha < 0.999 || mat.transmission > 0.01;
         let em_strength = read_socket_float(node, "Emission Strength").unwrap_or(0.0);
         if let Some(em) = read_socket_rgba(node, "Emission Color")
             .or_else(|| read_socket_rgba(node, "Emission"))

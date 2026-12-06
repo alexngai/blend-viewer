@@ -6,11 +6,13 @@ layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUv;
 layout(location = 3) in vec4 aJoints;
 layout(location = 4) in vec4 aWeights;
+layout(location = 5) in vec4 aColor;
 
 uniform mat4 uModel;
 uniform mat4 uView;
 uniform mat4 uProj;
 uniform mat3 uNormalMat;
+uniform mat4 uLightSpaceMat;
 uniform vec3 uLocalMin;
 uniform vec3 uLocalSize;
 uniform int uSkinned;
@@ -23,6 +25,8 @@ out vec2 vUv;
 out vec3 vLocalPos;
 out vec3 vGeneratedPos;
 out vec3 vLocalNormal;
+out vec4 vColor;
+out vec4 vLightSpacePos;
 
 void main() {
   vec4 localP = vec4(aPosition, 1.0);
@@ -49,12 +53,46 @@ void main() {
 
   vec4 worldPos = uModel * localP;
   vWorldPos = worldPos.xyz;
+  vLightSpacePos = uLightSpaceMat * worldPos;
   vec3 wn = normalize(uNormalMat * localN);
   vWorldNormal = wn;
   vViewNormal = normalize(mat3(uView) * wn);
   vUv = aUv;
+  vColor = aColor;
   gl_Position = uProj * uView * worldPos;
 }
+`;
+
+export const SHADOW_VERT = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec3 aPosition;
+layout(location = 3) in vec4 aJoints;
+layout(location = 4) in vec4 aWeights;
+
+uniform mat4 uModel;
+uniform mat4 uLightSpaceMat;
+uniform int uSkinned;
+uniform mat4 uBoneMatrices[64];
+
+void main() {
+  vec4 localP = vec4(aPosition, 1.0);
+  if (uSkinned != 0) {
+    ivec4 j = clamp(ivec4(aJoints + 0.5), ivec4(0), ivec4(63));
+    mat4 skinMat =
+      aWeights.x * uBoneMatrices[j.x] +
+      aWeights.y * uBoneMatrices[j.y] +
+      aWeights.z * uBoneMatrices[j.z] +
+      aWeights.w * uBoneMatrices[j.w];
+    localP = skinMat * localP;
+  }
+  gl_Position = uLightSpaceMat * uModel * localP;
+}
+`;
+
+export const SHADOW_FRAG = `#version 300 es
+precision highp float;
+void main() {}
 `;
 
 /**
@@ -81,7 +119,6 @@ void main() {
   vec3 wn = normalize(vWorldNormal);
   if (!gl_FrontFacing) wn = -wn;
 
-  // Analytic warm studio clay MatCap in view space
   vec3 keyDir = normalize(vec3(0.45, 0.70, 0.55));
   vec3 fillDir = normalize(vec3(-0.65, 0.25, 0.40));
   vec3 rimDir = normalize(vec3(0.0, 0.45, -0.88));
@@ -89,22 +126,18 @@ void main() {
   float ndlFill = max(dot(vn, fillDir), 0.0);
   float hemi = vn.y * 0.5 + 0.5;
 
-  // Soft studio clay diffuse wrap
   float wrapKey = max((dot(vn, keyDir) + 0.25) / 1.25, 0.0);
   vec3 clayBase = uBaseTint;
   vec3 warmKey = vec3(1.02, 0.98, 0.93) * wrapKey * 0.72;
   vec3 coolFill = vec3(0.58, 0.68, 0.84) * ndlFill * 0.26;
   vec3 dome = mix(vec3(0.14, 0.15, 0.18), vec3(0.30, 0.31, 0.34), hemi);
 
-  // Subtle ceramic/clay broad specular highlight
   vec3 halfKey = normalize(keyDir + vec3(0.0, 0.0, 1.0));
   float spec = pow(max(dot(vn, halfKey), 0.0), 32.0) * 0.16;
 
-  // Fresnel rim lift
   float fresnel = pow(1.0 - max(vn.z, 0.0), 3.0);
   float rim = fresnel * (0.14 + 0.12 * max(dot(vn, rimDir) * 0.5 + 0.5, 0.0));
 
-  // Screen-space curvature / cavity accent (Blender Workbench ridge/valley feel)
   vec3 dnx = dFdx(vn);
   vec3 dny = dFdy(vn);
   float curvature = clamp((dnx.x + dny.y) * 1.4, -0.25, 0.25);
@@ -112,7 +145,6 @@ void main() {
   vec3 col = clayBase * (dome + warmKey + coolFill) + vec3(spec + rim);
   col *= (1.0 + curvature * 0.28);
 
-  // Subtle gamma & filmic rolloff
   col = col / (col + vec3(0.15));
   col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
   fragColor = vec4(col, 1.0);
@@ -135,17 +167,44 @@ vec3 F_Schlick(float cosTheta, vec3 f0) {
   return f0 + (1.0 - f0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
-vec3 sampleStudioEnv(vec3 dir, float roughness) {
+float bv_fresnel(vec3 N, vec3 V, float ior) {
+  float cosT = clamp(abs(dot(N, V)), 0.0, 1.0);
+  float f0 = (ior - 1.0) / (ior + 1.0);
+  f0 = f0 * f0;
+  return f0 + (1.0 - f0) * pow(1.0 - cosT, 5.0);
+}
+
+// 3x3 PCF soft directional shadow lookup
+float sampleShadowPcf(sampler2D shadowMap, vec4 lightSpacePos, float ndl, int hasShadow) {
+  if (hasShadow == 0) return 1.0;
+  vec3 proj = lightSpacePos.xyz / max(lightSpacePos.w, 1e-5);
+  proj = proj * 0.5 + 0.5;
+  if (proj.z > 1.0 || proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0) {
+    return 1.0;
+  }
+  float bias = max(0.004 * (1.0 - ndl), 0.0012);
+  vec2 texel = 1.0 / vec2(textureSize(shadowMap, 0));
+  float lit = 0.0;
+  for (int x = -1; x <= 1; x++) {
+    for (int y = -1; y <= 1; y++) {
+      float depth = texture(shadowMap, proj.xy + vec2(float(x), float(y)) * texel).r;
+      lit += (proj.z - bias <= depth) ? 1.0 : 0.0;
+    }
+  }
+  return mix(0.20, 1.0, lit / 9.0);
+}
+
+vec3 sampleStudioEnv(vec3 dir, float roughness, vec3 worldTint) {
   float y = dir.y;
-  vec3 ground = vec3(0.09, 0.095, 0.11);
-  vec3 horizon = vec3(0.32, 0.34, 0.38);
-  vec3 zenith = vec3(0.55, 0.62, 0.74);
+  vec3 ground = mix(vec3(0.09, 0.095, 0.11), worldTint * 0.35, 0.45);
+  vec3 horizon = mix(vec3(0.32, 0.34, 0.38), worldTint * 0.95, 0.55);
+  vec3 zenith = mix(vec3(0.55, 0.62, 0.74), worldTint * 1.35, 0.55);
 
   vec3 env = y >= 0.0
     ? mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), 0.7))
     : mix(horizon, ground, pow(clamp(-y, 0.0, 1.0), 0.55));
 
-  float sharp = mix(28.0, 2.0, roughness * roughness);
+  float sharp = mix(36.0, 2.0, roughness * roughness);
   vec3 box1 = normalize(vec3(0.55, 0.72, 0.42));
   vec3 box2 = normalize(vec3(-0.72, 0.42, -0.55));
   float s1 = pow(max(dot(dir, box1), 0.0), sharp);
@@ -187,23 +246,39 @@ vec4 shadePbrSurface(
   float metallic,
   float roughness,
   vec3 emissive,
+  float coatWeight,
+  float coatRoughness,
+  float transmission,
+  float ior,
+  vec3 worldTint,
+  int hasShadow,
+  sampler2D shadowMap,
+  vec4 lightSpacePos,
   int lightCount,
   vec4 lightPosDir[4],
   vec4 lightColorEnergy[4]
 ) {
   metallic = clamp(metallic, 0.0, 1.0);
-  roughness = clamp(roughness, 0.05, 1.0);
+  roughness = clamp(roughness, 0.04, 1.0);
+  coatWeight = clamp(coatWeight, 0.0, 1.0);
+  coatRoughness = clamp(coatRoughness, 0.02, 1.0);
+  transmission = clamp(transmission, 0.0, 1.0);
   vec3 V = normalize(camPos - worldPos);
   float ndv = max(dot(N, V), 0.001);
 
-  vec3 f0 = mix(vec3(0.04), albedo.rgb, metallic);
+  float dielecF0 = pow((max(ior, 1.0) - 1.0) / (max(ior, 1.0) + 1.0), 2.0);
+  vec3 f0 = mix(vec3(dielecF0), albedo.rgb, metallic);
   float a = roughness * roughness;
   float a2 = a * a;
   float k = ((roughness + 1.0) * (roughness + 1.0)) * 0.125;
 
+  float ca = coatRoughness * coatRoughness;
+  float ca2 = ca * ca;
+  float ck = ((coatRoughness + 1.0) * (coatRoughness + 1.0)) * 0.125;
+
   vec3 Lo = vec3(0.0);
 
-  // Studio key directional light
+  // Studio key directional light (shadowed when no scene Sun drives shadow map)
   vec3 studioL = normalize(vec3(0.52, 0.78, 0.45));
   {
     vec3 H = normalize(V + studioL);
@@ -214,8 +289,16 @@ vec4 shadePbrSurface(
     float G = G_SchlickGGX(ndv, k) * G_SchlickGGX(ndl, k);
     vec3 F = F_Schlick(hdv, f0);
     vec3 spec = (D * G * F) / max(4.0 * ndv * ndl, 0.001);
-    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
-    Lo += (kD * albedo.rgb / PI + spec) * vec3(1.85, 1.80, 1.72) * ndl;
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic) * (1.0 - transmission);
+    vec3 coatSpec = vec3(0.0);
+    if (coatWeight > 0.001) {
+      float cD = D_GGX(ndh, ca2);
+      float cG = G_SchlickGGX(ndv, ck) * G_SchlickGGX(ndl, ck);
+      float cF = F_Schlick(hdv, vec3(0.04)).r;
+      coatSpec = vec3(coatWeight * (cD * cG * cF) / max(4.0 * ndv * ndl, 0.001));
+    }
+    float sh = (lightCount == 0) ? sampleShadowPcf(shadowMap, lightSpacePos, ndl, hasShadow) : 1.0;
+    Lo += (kD * albedo.rgb / PI + spec + coatSpec) * vec3(1.55, 1.50, 1.44) * ndl * sh;
   }
 
   for (int i = 0; i < 4; i++) {
@@ -224,9 +307,11 @@ vec4 shadePbrSurface(
     vec4 ce = lightColorEnergy[i];
     vec3 L;
     float atten = 1.0;
+    float sh = 1.0;
     if (pd.w > 0.5 && pd.w < 1.5) {
       L = normalize(pd.xyz);
-      atten = clamp(ce.w, 0.0, 6.0) * 0.45;
+      atten = clamp(ce.w, 0.0, 6.0) * 0.52;
+      sh = sampleShadowPcf(shadowMap, lightSpacePos, max(dot(N, L), 0.0), hasShadow);
     } else {
       vec3 toL = pd.xyz - worldPos;
       float dist2 = max(dot(toL, toL), 0.25);
@@ -242,28 +327,47 @@ vec4 shadePbrSurface(
     float G = G_SchlickGGX(ndv, k) * G_SchlickGGX(ndl, k);
     vec3 F = F_Schlick(hdv, f0);
     vec3 spec = (D * G * F) / max(4.0 * ndv * ndl, 0.001);
-    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
-    Lo += (kD * albedo.rgb / PI + spec) * ce.rgb * atten * ndl;
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic) * (1.0 - transmission);
+    vec3 coatSpec = vec3(0.0);
+    if (coatWeight > 0.001) {
+      float cD = D_GGX(ndh, ca2);
+      float cG = G_SchlickGGX(ndv, ck) * G_SchlickGGX(ndl, ck);
+      float cF = F_Schlick(hdv, vec3(0.04)).r;
+      coatSpec = vec3(coatWeight * (cD * cG * cF) / max(4.0 * ndv * ndl, 0.001));
+    }
+    Lo += (kD * albedo.rgb / PI + spec + coatSpec) * ce.rgb * atten * ndl * sh;
   }
 
   vec3 R = reflect(-V, N);
   vec3 F_ibl = F_Schlick(ndv, f0);
-  vec3 kD_ibl = (vec3(1.0) - F_ibl) * (1.0 - metallic);
-  vec3 irradiance = sampleStudioEnv(N, 0.92);
-  vec3 prefiltered = sampleStudioEnv(R, roughness);
+  vec3 kD_ibl = (vec3(1.0) - F_ibl) * (1.0 - metallic) * (1.0 - transmission);
+  vec3 irradiance = sampleStudioEnv(N, 0.92, worldTint);
+  vec3 prefiltered = sampleStudioEnv(R, roughness, worldTint);
   vec3 ambient = kD_ibl * albedo.rgb * irradiance * 0.85 + prefiltered * F_ibl * (1.0 - roughness * 0.45);
+
+  if (coatWeight > 0.001) {
+    vec3 coatEnv = sampleStudioEnv(R, coatRoughness, worldTint);
+    float cF = F_Schlick(ndv, vec3(0.04)).r;
+    ambient += coatEnv * cF * coatWeight * 1.15;
+  }
+
+  float outAlpha = albedo.a;
+  if (transmission > 0.01) {
+    vec3 refrDir = refract(-V, N, 1.0 / max(ior, 1.01));
+    if (dot(refrDir, refrDir) < 1e-4) refrDir = R;
+    vec3 refrEnv = sampleStudioEnv(normalize(refrDir), roughness * 0.5, worldTint);
+    float fr = bv_fresnel(N, V, max(ior, 1.01));
+    ambient += refrEnv * albedo.rgb * transmission * (1.0 - fr) * 0.85;
+    outAlpha = mix(albedo.a, clamp(0.18 + fr * 0.82, 0.15, 0.95), transmission);
+  }
 
   vec3 color = ambient + Lo + emissive;
   color = acesToneMap(color);
   color = pow(color, vec3(1.0 / 2.2));
-  return vec4(color, albedo.a);
+  return vec4(color, outAlpha);
 }
 `;
 
-/**
- * Cook-Torrance GGX Metallic-Roughness PBR shader with procedural studio IBL
- * and lazy-loaded packed textures (BaseColor, Metallic, Roughness, Normal, Emissive).
- */
 export const PBR_FRAG = `#version 300 es
 precision highp float;
 
@@ -271,12 +375,21 @@ in vec3 vWorldPos;
 in vec3 vWorldNormal;
 in vec3 vViewNormal;
 in vec2 vUv;
+in vec4 vColor;
+in vec4 vLightSpacePos;
 
 uniform vec3 uCameraPos;
 uniform vec4 uBaseColor;
 uniform float uMetallic;
 uniform float uRoughness;
 uniform vec3 uEmissive;
+uniform float uCoatWeight;
+uniform float uCoatRoughness;
+uniform float uTransmission;
+uniform float uIor;
+uniform vec3 uWorldColor;
+uniform int uHasShadow;
+uniform sampler2D uShadowMap;
 
 uniform int uHasBaseColorTex;
 uniform sampler2D uBaseColorTex;
@@ -330,6 +443,8 @@ void main() {
 
   fragColor = shadePbrSurface(
     N, vWorldPos, uCameraPos, albedo, metallic, roughness, emissive,
+    uCoatWeight, uCoatRoughness, uTransmission, uIor, uWorldColor,
+    uHasShadow, uShadowMap, vLightSpacePos,
     uLightCount, uLightPosDir, uLightColorEnergy
   );
 }
@@ -342,6 +457,10 @@ struct BVSurface {
   float roughness;
   vec3 emissive;
   float alpha;
+  float coatWeight;
+  float coatRoughness;
+  float transmission;
+  float ior;
   vec3 normal;
 };
 
@@ -431,6 +550,36 @@ vec3 bv_noise_col(vec3 p, float scale, float detail, float roughness, float lacu
   );
 }
 
+float bv_wave(vec3 p, float scale, float distortion, float detail, float phase, int waveType) {
+  vec3 q = p * scale;
+  float n = (waveType == 1) ? length(q) * 20.0 : (q.x + q.y + q.z) * 10.0;
+  if (abs(distortion) > 1e-4) {
+    n += distortion * (bv_fbm(q * 2.0, detail, 0.5, 2.0) * 2.0 - 1.0) * 6.0;
+  }
+  return 0.5 + 0.5 * sin(n + phase);
+}
+
+vec3 bv_brick(
+  vec3 p, vec3 c1, vec3 c2, vec3 mortar,
+  float scale, float mortarSize, float brickW, float rowH, out float outFac
+) {
+  vec2 q = p.xy * scale;
+  float rh = max(rowH, 1e-4);
+  float bw = max(brickW, 1e-4);
+  float row = floor(q.y / rh);
+  float offset = mod(row, 2.0) * 0.5 * bw;
+  float col = floor((q.x + offset) / bw);
+  float x = fract((q.x + offset) / bw);
+  float y = fract(q.y / rh);
+  float mx = mortarSize / bw;
+  float my = mortarSize / rh;
+  float isMortar = (x < mx || x > 1.0 - mx || y < my || y > 1.0 - my) ? 1.0 : 0.0;
+  float tint = bv_hash31(vec3(col, row, 1.0));
+  vec3 bcol = mix(c1, c2, tint);
+  outFac = isMortar;
+  return mix(bcol, mortar, isMortar);
+}
+
 float bv_voronoi(vec3 p, float scale, float randomness, int metric, out vec3 outColor, out vec3 outPos) {
   vec3 q = p * scale;
   vec3 cell = floor(q);
@@ -518,12 +667,21 @@ in vec2 vUv;
 in vec3 vLocalPos;
 in vec3 vGeneratedPos;
 in vec3 vLocalNormal;
+in vec4 vColor;
+in vec4 vLightSpacePos;
 
 uniform vec3 uCameraPos;
 uniform vec4 uBaseColor;
 uniform float uMetallic;
 uniform float uRoughness;
 uniform vec3 uEmissive;
+uniform float uCoatWeight;
+uniform float uCoatRoughness;
+uniform float uTransmission;
+uniform float uIor;
+uniform vec3 uWorldColor;
+uniform int uHasShadow;
+uniform sampler2D uShadowMap;
 
 uniform int uHasBaseColorTex;
 uniform sampler2D uBaseColorTex;
@@ -569,12 +727,18 @@ void main() {
   s.emissive = uEmissive;
   if (uHasEmissiveTex != 0) s.emissive += pow(texture(uEmissiveTex, texUv).rgb, vec3(2.2));
   s.alpha = s.baseColor.a;
+  s.coatWeight = uCoatWeight;
+  s.coatRoughness = uCoatRoughness;
+  s.transmission = uTransmission;
+  s.ior = uIor;
   s.normal = N;
 
   bvGraph(s);
 
   fragColor = shadePbrSurface(
     normalize(s.normal), vWorldPos, uCameraPos, s.baseColor, s.metallic, s.roughness, s.emissive,
+    s.coatWeight, s.coatRoughness, s.transmission, s.ior, uWorldColor,
+    uHasShadow, uShadowMap, vLightSpacePos,
     uLightCount, uLightPosDir, uLightColorEnergy
   );
 }

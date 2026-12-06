@@ -69,24 +69,29 @@ struct Transpiler<'a, 'b> {
     visited_nodes: HashSet<BlockId>,
     var_counter: usize,
     has_non_trivial_nodes: bool,
+    is_transparent: bool,
 }
 
-/// Attempts to transpile upstream shader nodes feeding `surf_node` into a [`ShaderGraphData`].
-///
-/// Returns `Some(ShaderGraphData)` when at least one non-trivial node (procedural, math,
-/// color ramp, mix, mapping, bump, etc.) is evaluated. Simple direct `TexImage` -> BSDF
-/// materials return `None` so the fast standard PBR shader handles them with zero extra
-/// shader compilation.
+/// Result of transpiling a material's surface shader graph.
+pub struct TranspileResult {
+    pub graph: Option<ShaderGraphData>,
+    pub is_transparent: bool,
+}
+
+/// Attempts to transpile a material's surface shader tree (supporting `Principled BSDF`,
+/// `Diffuse`, `Emission`, `Glass`, `Glossy`, `Transparent`, `Translucent`, `MixShader`, and
+/// `AddShader`) into a [`ShaderGraphData`].
 pub fn transpile_surface_graph<'a>(
     blend: &'a BlendFile<'a>,
     mat_name: &'a str,
+    surf_bid: BlockId,
     surf_idname: &str,
     surf_node: &StructView<'a>,
     nodes: &'a HashMap<BlockId, StructView<'a>>,
     links: &'a SocketLinkMap,
     resolve_image: &mut dyn FnMut(BlockId) -> Option<usize>,
     unsupported: &mut Vec<UnsupportedShaderNode>,
-) -> Option<ShaderGraphData> {
+) -> TranspileResult {
     let mut t = Transpiler {
         blend,
         mat_name,
@@ -102,6 +107,7 @@ pub fn transpile_surface_graph<'a>(
         visited_nodes: HashSet::new(),
         var_counter: 0,
         has_non_trivial_nodes: false,
+        is_transparent: false,
     };
 
     let mut assignments = String::new();
@@ -121,14 +127,37 @@ pub fn transpile_surface_graph<'a>(
                     e.as_float()
                 );
             }
+            if let Some(e) = t.eval_linked_input(surf_node, &["Coat Weight", "Clearcoat"], false) {
+                let _ = writeln!(assignments, "  s.coatWeight = clamp({}, 0.0, 1.0);", e.as_float());
+            }
+            if let Some(e) =
+                t.eval_linked_input(surf_node, &["Coat Roughness", "Clearcoat Roughness"], false)
+            {
+                let _ = writeln!(
+                    assignments,
+                    "  s.coatRoughness = clamp({}, 0.02, 1.0);",
+                    e.as_float()
+                );
+            }
+            if let Some(e) =
+                t.eval_linked_input(surf_node, &["Transmission Weight", "Transmission"], false)
+            {
+                let _ = writeln!(
+                    assignments,
+                    "  s.transmission = clamp({}, 0.0, 1.0);",
+                    e.as_float()
+                );
+                t.is_transparent = true;
+            }
             if let Some(e) = t.eval_linked_input(surf_node, &["Alpha"], false) {
                 let _ = writeln!(assignments, "  s.alpha = clamp({}, 0.0, 1.0);", e.as_float());
                 let _ = writeln!(assignments, "  s.baseColor.a = s.alpha;");
+                t.is_transparent = true;
             }
             if let Some(e) = t.eval_linked_input(surf_node, &["Emission Color", "Emission"], false)
             {
-                let strength = read_socket_float_by_name(surf_node, "Emission Strength")
-                    .unwrap_or(1.0);
+                let strength =
+                    read_socket_float_by_name(surf_node, "Emission Strength").unwrap_or(1.0);
                 if let Some(se) = t.eval_linked_input(surf_node, &["Emission Strength"], false) {
                     let _ = writeln!(
                         assignments,
@@ -171,19 +200,35 @@ pub fn transpile_surface_graph<'a>(
                 let c = color_e
                     .map(|e| e.as_vec3())
                     .unwrap_or_else(|| "s.baseColor.rgb".to_string());
-                let st = strength_e
-                    .map(|e| e.as_float())
-                    .unwrap_or_else(|| {
-                        fmt_f(read_socket_float_by_name(surf_node, "Strength").unwrap_or(1.0))
-                    });
+                let st = strength_e.map(|e| e.as_float()).unwrap_or_else(|| {
+                    fmt_f(read_socket_float_by_name(surf_node, "Strength").unwrap_or(1.0))
+                });
                 let _ = writeln!(assignments, "  s.emissive = ({}) * max({}, 0.0);", c, st);
             }
         }
-        _ => return None,
+        "ShaderNodeMixShader"
+        | "ShaderNodeAddShader"
+        | "ShaderNodeBsdfGlass"
+        | "ShaderNodeBsdfGlossy"
+        | "ShaderNodeBsdfAnisotropic"
+        | "ShaderNodeBsdfTransparent"
+        | "ShaderNodeBsdfTranslucent" => {
+            t.has_non_trivial_nodes = true;
+            t.emit_bsdf_into(surf_bid, "s", 0);
+        }
+        _ => {
+            return TranspileResult {
+                graph: None,
+                is_transparent: false,
+            };
+        }
     }
 
-    if !t.has_non_trivial_nodes || assignments.is_empty() {
-        return None;
+    if !t.has_non_trivial_nodes || (t.body.is_empty() && assignments.is_empty()) {
+        return TranspileResult {
+            graph: None,
+            is_transparent: t.is_transparent,
+        };
     }
 
     let mut glsl = String::with_capacity(t.body.len() + assignments.len() + 64);
@@ -192,11 +237,14 @@ pub fn transpile_surface_graph<'a>(
     glsl.push_str(&assignments);
     glsl.push_str("}\n");
 
-    Some(ShaderGraphData {
-        glsl,
-        textures: t.textures,
-        node_count: t.visited_nodes.len(),
-    })
+    TranspileResult {
+        graph: Some(ShaderGraphData {
+            glsl,
+            textures: t.textures,
+            node_count: t.visited_nodes.len(),
+        }),
+        is_transparent: t.is_transparent,
+    }
 }
 
 impl<'a, 'b> Transpiler<'a, 'b> {
@@ -569,9 +617,25 @@ impl<'a, 'b> Transpiler<'a, 'b> {
             "ShaderNodeValToRGB" => self.emit_color_ramp(&nview, &out_name),
             "ShaderNodeTexNoise" => self.emit_tex_noise(&nview, &out_name),
             "ShaderNodeTexVoronoi" => self.emit_tex_voronoi(&nview, &out_name),
+            "ShaderNodeTexWave" => self.emit_tex_wave(&nview, &out_name),
+            "ShaderNodeTexBrick" => self.emit_tex_brick(&nview, &out_name),
+            "ShaderNodeTexWhiteNoise" => self.emit_tex_white_noise(&nview, &out_name),
             "ShaderNodeTexChecker" => self.emit_tex_checker(&nview, &out_name),
             "ShaderNodeTexGradient" => self.emit_tex_gradient(&nview, &out_name),
             "ShaderNodeTexImage" => self.emit_tex_image(&nview, &out_name),
+            "ShaderNodeLayerWeight" => self.emit_layer_weight(&nview, &out_name),
+            "ShaderNodeFresnel" => self.emit_fresnel(&nview),
+            "ShaderNodeNewGeometry" => self.emit_new_geometry(&out_name),
+            "ShaderNodeAmbientOcclusion" => self.emit_ao(&nview, &out_name),
+            "ShaderNodeVertexColor" | "ShaderNodeAttribute" => {
+                self.has_non_trivial_nodes = true;
+                if out_name == "Alpha" || out_name == "Fac" {
+                    Some(Expr { code: "vColor.a".to_string(), ty: ValType::Float })
+                } else {
+                    Some(Expr { code: "vColor".to_string(), ty: ValType::Vec4 })
+                }
+            }
+            "ShaderNodeGroup" => self.emit_node_group(&nview, &out_name),
             "ShaderNodeBump" => self.emit_bump(&nview),
             "ShaderNodeNormalMap" => self.emit_normal_map(&nview),
             other => {
@@ -1177,6 +1241,284 @@ impl<'a, 'b> Transpiler<'a, 'b> {
             code: v,
             ty: ValType::Vec3,
         })
+    }
+
+    fn emit_tex_wave(&mut self, node: &StructView<'a>, out_name: &str) -> Option<Expr> {
+        self.has_non_trivial_nodes = true;
+        let vec = self.eval_linked_or_implicit(node, &["Vector"], ValType::Vec3, "vGeneratedPos").as_vec3();
+        let scale = self.eval_input_by_ident(node, &["Scale"], ValType::Float, "5.0").as_float();
+        let dist = self.eval_input_by_ident(node, &["Distortion"], ValType::Float, "0.0").as_float();
+        let detail = self.eval_input_by_ident(node, &["Detail"], ValType::Float, "2.0").as_float();
+        let phase = self.eval_input_by_ident(node, &["Phase Offset"], ValType::Float, "0.0").as_float();
+        let wave_type = node
+            .deref_struct_as("storage", "NodeTexWave")
+            .and_then(|s| s.get_int_any("wave_type"))
+            .unwrap_or(0);
+        let v = self.next_var("wav");
+        let _ = writeln!(
+            self.body,
+            "  float {v} = bv_wave({vec}, {scale}, {dist}, {detail}, {phase}, {wave_type});"
+        );
+        if out_name == "Color" {
+            Some(Expr { code: format!("vec4(vec3({v}), 1.0)"), ty: ValType::Vec4 })
+        } else {
+            Some(Expr { code: v, ty: ValType::Float })
+        }
+    }
+
+    fn emit_tex_brick(&mut self, node: &StructView<'a>, out_name: &str) -> Option<Expr> {
+        self.has_non_trivial_nodes = true;
+        let vec = self.eval_linked_or_implicit(node, &["Vector"], ValType::Vec3, "vGeneratedPos").as_vec3();
+        let c1 = self.eval_input_by_ident(node, &["Color1"], ValType::Vec3, "vec3(0.8,0.3,0.2)").as_vec3();
+        let c2 = self.eval_input_by_ident(node, &["Color2"], ValType::Vec3, "vec3(0.5,0.2,0.15)").as_vec3();
+        let mortar = self.eval_input_by_ident(node, &["Mortar"], ValType::Vec3, "vec3(0.15)").as_vec3();
+        let scale = self.eval_input_by_ident(node, &["Scale"], ValType::Float, "5.0").as_float();
+        let msize = self.eval_input_by_ident(node, &["Mortar Size"], ValType::Float, "0.02").as_float();
+        let bw = self.eval_input_by_ident(node, &["Brick Width"], ValType::Float, "0.5").as_float();
+        let rh = self.eval_input_by_ident(node, &["Row Height"], ValType::Float, "0.25").as_float();
+        let v = self.next_var("brk");
+        let _ = writeln!(
+            self.body,
+            "  float {v}_fac; vec3 {v}_col = bv_brick({vec}, {c1}, {c2}, {mortar}, {scale}, {msize}, {bw}, {rh}, {v}_fac);"
+        );
+        if out_name == "Fac" {
+            Some(Expr { code: format!("{v}_fac"), ty: ValType::Float })
+        } else {
+            Some(Expr { code: format!("vec4({v}_col, 1.0)"), ty: ValType::Vec4 })
+        }
+    }
+
+    fn emit_tex_white_noise(&mut self, node: &StructView<'a>, out_name: &str) -> Option<Expr> {
+        self.has_non_trivial_nodes = true;
+        let vec = self.eval_linked_or_implicit(node, &["Vector"], ValType::Vec3, "vGeneratedPos").as_vec3();
+        let v = self.next_var("wn");
+        if out_name == "Color" {
+            let _ = writeln!(self.body, "  vec4 {v} = vec4(bv_hash33({vec}), 1.0);");
+            Some(Expr { code: v, ty: ValType::Vec4 })
+        } else {
+            let _ = writeln!(self.body, "  float {v} = bv_hash31({vec});");
+            Some(Expr { code: v, ty: ValType::Float })
+        }
+    }
+
+    fn emit_layer_weight(&mut self, node: &StructView<'a>, out_name: &str) -> Option<Expr> {
+        self.has_non_trivial_nodes = true;
+        let blend = self.eval_input_by_ident(node, &["Blend"], ValType::Float, "0.5").as_float();
+        let nrm = self.eval_linked_or_implicit(node, &["Normal"], ValType::Vec3, "s.normal").as_vec3();
+        let v = self.next_var("lw");
+        if out_name == "Facing" {
+            let _ = writeln!(
+                self.body,
+                "  float {v} = 1.0 - pow(abs(dot(normalize({nrm}), normalize(uCameraPos - vWorldPos))), max(1.0 - clamp({blend}, 0.0, 0.999), 0.001));"
+            );
+        } else {
+            // Fresnel
+            let _ = writeln!(
+                self.body,
+                "  float {v}_b = clamp({blend}, 0.001, 0.999); float {v} = bv_fresnel(normalize({nrm}), normalize(uCameraPos - vWorldPos), 1.0 / (1.0 - {v}_b));"
+            );
+        }
+        Some(Expr { code: v, ty: ValType::Float })
+    }
+
+    fn emit_fresnel(&mut self, node: &StructView<'a>) -> Option<Expr> {
+        self.has_non_trivial_nodes = true;
+        let ior = self.eval_input_by_ident(node, &["IOR"], ValType::Float, "1.45").as_float();
+        let nrm = self.eval_linked_or_implicit(node, &["Normal"], ValType::Vec3, "s.normal").as_vec3();
+        let v = self.next_var("frs");
+        let _ = writeln!(
+            self.body,
+            "  float {v} = bv_fresnel(normalize({nrm}), normalize(uCameraPos - vWorldPos), max({ior}, 1.0));"
+        );
+        Some(Expr { code: v, ty: ValType::Float })
+    }
+
+    fn emit_new_geometry(&mut self, out_name: &str) -> Option<Expr> {
+        self.has_non_trivial_nodes = true;
+        match out_name {
+            "Position" => Some(Expr { code: "vWorldPos".to_string(), ty: ValType::Vec3 }),
+            "Normal" | "True Normal" => Some(Expr { code: "normalize(vWorldNormal)".to_string(), ty: ValType::Vec3 }),
+            "Incoming" => Some(Expr { code: "normalize(uCameraPos - vWorldPos)".to_string(), ty: ValType::Vec3 }),
+            "Backfacing" => Some(Expr { code: "(gl_FrontFacing ? 0.0 : 1.0)".to_string(), ty: ValType::Float }),
+            _ => Some(Expr { code: "vLocalPos".to_string(), ty: ValType::Vec3 }),
+        }
+    }
+
+    fn emit_ao(&mut self, node: &StructView<'a>, out_name: &str) -> Option<Expr> {
+        self.has_non_trivial_nodes = true;
+        let col = self.eval_input_by_ident(node, &["Color"], ValType::Vec3, "vec3(1.0)").as_vec3();
+        let v = self.next_var("ao");
+        let _ = writeln!(
+            self.body,
+            "  float {v}_f = clamp(0.65 + 0.35 * normalize(vWorldNormal).y, 0.25, 1.0);"
+        );
+        if out_name == "AO" {
+            Some(Expr { code: format!("{v}_f"), ty: ValType::Float })
+        } else {
+            Some(Expr { code: format!("vec4(({col}) * {v}_f, 1.0)"), ty: ValType::Vec4 })
+        }
+    }
+
+    fn emit_node_group(&mut self, node: &StructView<'a>, out_name: &str) -> Option<Expr> {
+        // Basic single-level ShaderNodeGroup fallback: inspect the linked bNodeTree's GroupOutput
+        let grp_tree = node.deref_struct("id")?;
+        let mut g_nodes = HashMap::new();
+        let mut out_bid = None;
+        for (nbid, nview) in grp_tree.iter_listbase("nodes") {
+            if nview.get_str("idname").as_deref() == Some("NodeGroupOutput") {
+                out_bid = Some(nbid);
+            }
+            g_nodes.insert(nbid, nview);
+        }
+        let out_node = g_nodes.get(&out_bid?)?;
+        for (_, sv) in out_node.iter_listbase("inputs") {
+            let nm = sv.get_str("name").unwrap_or_default();
+            if nm == out_name || out_name.is_empty() {
+                if let Some(def) = read_socket_default(&sv, ValType::Vec4) {
+                    self.has_non_trivial_nodes = true;
+                    return Some(def);
+                }
+            }
+        }
+        None
+    }
+
+    /// Recursively emits a surface BSDF node (including `MixShader` and `AddShader`) into
+    /// a GLSL `BVSurface` variable named `dst`.
+    fn emit_bsdf_into(&mut self, node_bid: BlockId, dst: &str, depth: usize) {
+        if depth > 6 {
+            return;
+        }
+        let Some(&nview) = self.nodes.get(&node_bid) else {
+            return;
+        };
+        let idname = nview.get_str("idname").unwrap_or_default();
+        self.visited_nodes.insert(node_bid);
+
+        match idname.as_str() {
+            "ShaderNodeMixShader" => {
+                let fac = self.eval_input_at(&nview, 0, ValType::Float, "0.5").as_float();
+                let s1_var = self.next_var("bsdfA");
+                let s2_var = self.next_var("bsdfB");
+                let _ = writeln!(self.body, "  BVSurface {s1_var} = {dst};");
+                let _ = writeln!(self.body, "  BVSurface {s2_var} = {dst};");
+                if let Some((sbid, sv)) = nview.iter_listbase("inputs").nth(1) {
+                    if let Some((src, _)) = self.find_socket_source(sbid, &sv) {
+                        self.emit_bsdf_into(src, &s1_var, depth + 1);
+                    }
+                }
+                if let Some((sbid, sv)) = nview.iter_listbase("inputs").nth(2) {
+                    if let Some((src, _)) = self.find_socket_source(sbid, &sv) {
+                        self.emit_bsdf_into(src, &s2_var, depth + 1);
+                    }
+                }
+                let f = self.next_var("mxf");
+                let _ = writeln!(self.body, "  float {f} = clamp({fac}, 0.0, 1.0);");
+                let _ = writeln!(self.body, "  {dst}.baseColor = mix({s1_var}.baseColor, {s2_var}.baseColor, {f});");
+                let _ = writeln!(self.body, "  {dst}.metallic = mix({s1_var}.metallic, {s2_var}.metallic, {f});");
+                let _ = writeln!(self.body, "  {dst}.roughness = mix({s1_var}.roughness, {s2_var}.roughness, {f});");
+                let _ = writeln!(self.body, "  {dst}.emissive = mix({s1_var}.emissive, {s2_var}.emissive, {f});");
+                let _ = writeln!(self.body, "  {dst}.alpha = mix({s1_var}.alpha, {s2_var}.alpha, {f});");
+                let _ = writeln!(self.body, "  {dst}.baseColor.a = {dst}.alpha;");
+                let _ = writeln!(self.body, "  {dst}.coatWeight = mix({s1_var}.coatWeight, {s2_var}.coatWeight, {f});");
+                let _ = writeln!(self.body, "  {dst}.coatRoughness = mix({s1_var}.coatRoughness, {s2_var}.coatRoughness, {f});");
+                let _ = writeln!(self.body, "  {dst}.transmission = mix({s1_var}.transmission, {s2_var}.transmission, {f});");
+                let _ = writeln!(self.body, "  {dst}.ior = mix({s1_var}.ior, {s2_var}.ior, {f});");
+                let _ = writeln!(self.body, "  {dst}.normal = normalize(mix({s1_var}.normal, {s2_var}.normal, {f}));");
+            }
+            "ShaderNodeAddShader" => {
+                let s1_var = self.next_var("addA");
+                let s2_var = self.next_var("addB");
+                let _ = writeln!(self.body, "  BVSurface {s1_var} = {dst};");
+                let _ = writeln!(self.body, "  BVSurface {s2_var} = {dst};");
+                if let Some((sbid, sv)) = nview.iter_listbase("inputs").next() {
+                    if let Some((src, _)) = self.find_socket_source(sbid, &sv) {
+                        self.emit_bsdf_into(src, &s1_var, depth + 1);
+                    }
+                }
+                if let Some((sbid, sv)) = nview.iter_listbase("inputs").nth(1) {
+                    if let Some((src, _)) = self.find_socket_source(sbid, &sv) {
+                        self.emit_bsdf_into(src, &s2_var, depth + 1);
+                    }
+                }
+                let _ = writeln!(self.body, "  {dst}.baseColor = vec4(clamp({s1_var}.baseColor.rgb + {s2_var}.baseColor.rgb, 0.0, 2.0), clamp(max({s1_var}.alpha, {s2_var}.alpha), 0.0, 1.0));");
+                let _ = writeln!(self.body, "  {dst}.emissive = {s1_var}.emissive + {s2_var}.emissive;");
+                let _ = writeln!(self.body, "  {dst}.metallic = max({s1_var}.metallic, {s2_var}.metallic);");
+                let _ = writeln!(self.body, "  {dst}.roughness = min({s1_var}.roughness, {s2_var}.roughness);");
+                let _ = writeln!(self.body, "  {dst}.alpha = {dst}.baseColor.a;");
+            }
+            "ShaderNodeBsdfGlass" => {
+                self.is_transparent = true;
+                let col = self.eval_input_by_ident(&nview, &["Color"], ValType::Vec4, "vec4(0.95,0.98,1.0,1.0)").as_vec4();
+                let rough = self.eval_input_by_ident(&nview, &["Roughness"], ValType::Float, "0.05").as_float();
+                let ior = self.eval_input_by_ident(&nview, &["IOR"], ValType::Float, "1.45").as_float();
+                let nrm = self.eval_linked_or_implicit(&nview, &["Normal"], ValType::Vec3, &format!("{dst}.normal")).as_vec3();
+                let _ = writeln!(self.body, "  {dst}.baseColor = {col};");
+                let _ = writeln!(self.body, "  {dst}.metallic = 0.0;");
+                let _ = writeln!(self.body, "  {dst}.roughness = clamp({rough}, 0.02, 1.0);");
+                let _ = writeln!(self.body, "  {dst}.ior = max({ior}, 1.0);");
+                let _ = writeln!(self.body, "  {dst}.transmission = 1.0;");
+                let _ = writeln!(self.body, "  {dst}.alpha = 0.28;");
+                let _ = writeln!(self.body, "  {dst}.baseColor.a = 0.28;");
+                let _ = writeln!(self.body, "  {dst}.normal = normalize({nrm});");
+            }
+            "ShaderNodeBsdfGlossy" | "ShaderNodeBsdfAnisotropic" => {
+                let col = self.eval_input_by_ident(&nview, &["Color"], ValType::Vec4, "vec4(0.9,0.9,0.9,1.0)").as_vec4();
+                let rough = self.eval_input_by_ident(&nview, &["Roughness"], ValType::Float, "0.15").as_float();
+                let nrm = self.eval_linked_or_implicit(&nview, &["Normal"], ValType::Vec3, &format!("{dst}.normal")).as_vec3();
+                let _ = writeln!(self.body, "  {dst}.baseColor = {col};");
+                let _ = writeln!(self.body, "  {dst}.metallic = 1.0;");
+                let _ = writeln!(self.body, "  {dst}.roughness = clamp({rough}, 0.03, 1.0);");
+                let _ = writeln!(self.body, "  {dst}.transmission = 0.0;");
+                let _ = writeln!(self.body, "  {dst}.alpha = 1.0;");
+                let _ = writeln!(self.body, "  {dst}.baseColor.a = 1.0;");
+                let _ = writeln!(self.body, "  {dst}.normal = normalize({nrm});");
+            }
+            "ShaderNodeBsdfTransparent" => {
+                self.is_transparent = true;
+                let col = self.eval_input_by_ident(&nview, &["Color"], ValType::Vec4, "vec4(1.0)").as_vec4();
+                let _ = writeln!(self.body, "  {dst}.baseColor = vec4(({col}).rgb, 0.0);");
+                let _ = writeln!(self.body, "  {dst}.alpha = 0.0;");
+                let _ = writeln!(self.body, "  {dst}.transmission = 1.0;");
+            }
+            "ShaderNodeBsdfTranslucent" => {
+                self.is_transparent = true;
+                let col = self.eval_input_by_ident(&nview, &["Color"], ValType::Vec4, "vec4(0.8,0.8,0.8,1.0)").as_vec4();
+                let _ = writeln!(self.body, "  {dst}.baseColor = vec4(({col}).rgb, 0.65);");
+                let _ = writeln!(self.body, "  {dst}.roughness = 0.7;");
+                let _ = writeln!(self.body, "  {dst}.transmission = 0.45;");
+                let _ = writeln!(self.body, "  {dst}.alpha = 0.65;");
+            }
+            "ShaderNodeBsdfDiffuse" => {
+                let col = self.eval_input_by_ident(&nview, &["Color"], ValType::Vec4, "vec4(0.8,0.8,0.8,1.0)").as_vec4();
+                let rough = self.eval_input_by_ident(&nview, &["Roughness"], ValType::Float, "0.8").as_float();
+                let _ = writeln!(self.body, "  {dst}.baseColor = {col};");
+                let _ = writeln!(self.body, "  {dst}.metallic = 0.0;");
+                let _ = writeln!(self.body, "  {dst}.roughness = clamp({rough}, 0.04, 1.0);");
+                let _ = writeln!(self.body, "  {dst}.alpha = 1.0;");
+            }
+            "ShaderNodeEmission" => {
+                let col = self.eval_input_by_ident(&nview, &["Color"], ValType::Vec3, "vec3(1.0)").as_vec3();
+                let st = self.eval_input_by_ident(&nview, &["Strength"], ValType::Float, "1.0").as_float();
+                let _ = writeln!(self.body, "  {dst}.emissive = ({col}) * max({st}, 0.0);");
+                let _ = writeln!(self.body, "  {dst}.baseColor = vec4(0.0, 0.0, 0.0, 1.0);");
+                let _ = writeln!(self.body, "  {dst}.alpha = 1.0;");
+            }
+            "ShaderNodeBsdfPrincipled" => {
+                let col = self.eval_input_by_ident(&nview, &["Base Color"], ValType::Vec4, "vec4(0.8,0.8,0.8,1.0)").as_vec4();
+                let met = self.eval_input_by_ident(&nview, &["Metallic"], ValType::Float, "0.0").as_float();
+                let rough = self.eval_input_by_ident(&nview, &["Roughness"], ValType::Float, "0.5").as_float();
+                let alpha = self.eval_input_by_ident(&nview, &["Alpha"], ValType::Float, "1.0").as_float();
+                let _ = writeln!(self.body, "  {dst}.baseColor = {col};");
+                let _ = writeln!(self.body, "  {dst}.metallic = clamp({met}, 0.0, 1.0);");
+                let _ = writeln!(self.body, "  {dst}.roughness = clamp({rough}, 0.04, 1.0);");
+                let _ = writeln!(self.body, "  {dst}.alpha = clamp({alpha}, 0.0, 1.0);");
+                let _ = writeln!(self.body, "  {dst}.baseColor.a = {dst}.alpha;");
+            }
+            other => {
+                self.record_unsupported(other);
+            }
+        }
     }
 }
 

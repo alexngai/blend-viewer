@@ -913,12 +913,130 @@ def build_all_fixtures(out_dir):
     write_anim_samples(out_dir, "23_m4_armature_skinning", ["SkinnedColumn"], [1, 10, 20, 30, 40])
     scene.frame_set(1)
 
+    # =========================================================================
+    # MILESTONE 5 FIXTURE — World, Shadows, Clearcoat, Glass, MixShader, VCol, Brick/Wave
+    # =========================================================================
+    clear_scene()
+    scene = bpy.context.scene
+    # 1. Tinted World with Background shader node
+    world = bpy.data.worlds.new("StudioSky")
+    scene.world = world
+    world.use_nodes = True
+    w_bg = world.node_tree.nodes.get("Background")
+    if w_bg:
+        w_bg.inputs["Color"].default_value = (0.14, 0.20, 0.30, 1.0)
+        w_bg.inputs["Strength"].default_value = 1.2
+
+    # 2. Ground plane with Brick procedural material (receives Sun shadows)
+    bpy.ops.mesh.primitive_plane_add(size=10.0, location=(0.0, 0.0, 0.0))
+    ground = bpy.context.active_object
+    ground.name = "BrickFloor"
+    mat_brick = bpy.data.materials.new("BrickMat")
+    mat_brick.use_nodes = True
+    nt = mat_brick.node_tree
+    bsdf = nt.nodes.get("Principled BSDF")
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    brick = nt.nodes.new("ShaderNodeTexBrick")
+    brick.inputs["Color1"].default_value = (0.62, 0.24, 0.16, 1.0)
+    brick.inputs["Color2"].default_value = (0.48, 0.18, 0.12, 1.0)
+    brick.inputs["Mortar"].default_value = (0.20, 0.20, 0.22, 1.0)
+    brick.inputs["Scale"].default_value = 4.0
+    nt.links.new(tc.outputs["UV"], brick.inputs["Vector"])
+    nt.links.new(brick.outputs["Color"], bsdf.inputs["Base Color"])
+    bsdf.inputs["Roughness"].default_value = 0.72
+    ground.data.materials.append(mat_brick)
+
+    # 3. Clearcoat metallic-red car-paint sphere (casts shadow)
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=40, ring_count=20, radius=0.85, location=(-2.0, 0.0, 0.9))
+    coat_sph = bpy.context.active_object
+    coat_sph.name = "ClearcoatSphere"
+    for p in coat_sph.data.polygons:
+        p.use_smooth = True
+    mat_coat = make_pbr_mat("CarPaintRed", (0.78, 0.06, 0.08, 1.0), metallic=0.55, roughness=0.32)
+    coat_bsdf = mat_coat.node_tree.nodes.get("Principled BSDF")
+    if "Coat Weight" in coat_bsdf.inputs:
+        coat_bsdf.inputs["Coat Weight"].default_value = 1.0
+        coat_bsdf.inputs["Coat Roughness"].default_value = 0.05
+    coat_sph.data.materials.append(mat_coat)
+
+    # 4. Glass + MixShader + LayerWeight sphere (transparent back-to-front sorted)
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=40, ring_count=20, radius=0.85, location=(0.0, 0.0, 0.9))
+    glass_sph = bpy.context.active_object
+    glass_sph.name = "GlassSphere"
+    for p in glass_sph.data.polygons:
+        p.use_smooth = True
+    mat_glass = bpy.data.materials.new("CrystalGlass")
+    mat_glass.use_nodes = True
+    nt_g = mat_glass.node_tree
+    nt_g.nodes.clear()
+    out_g = nt_g.nodes.new("ShaderNodeOutputMaterial")
+    mix_s = nt_g.nodes.new("ShaderNodeMixShader")
+    glass_n = nt_g.nodes.new("ShaderNodeBsdfGlass")
+    glass_n.inputs["Color"].default_value = (0.72, 0.92, 1.0, 1.0)
+    glass_n.inputs["Roughness"].default_value = 0.06
+    glass_n.inputs["IOR"].default_value = 1.5
+    glossy_n = nt_g.nodes.new("ShaderNodeBsdfGlossy")
+    glossy_n.inputs["Color"].default_value = (0.95, 0.98, 1.0, 1.0)
+    glossy_n.inputs["Roughness"].default_value = 0.04
+    lw = nt_g.nodes.new("ShaderNodeLayerWeight")
+    lw.inputs["Blend"].default_value = 0.25
+    nt_g.links.new(lw.outputs["Fresnel"], mix_s.inputs["Fac"])
+    nt_g.links.new(glass_n.outputs["BSDF"], mix_s.inputs[1])
+    nt_g.links.new(glossy_n.outputs["BSDF"], mix_s.inputs[2])
+    nt_g.links.new(mix_s.outputs["Shader"], out_g.inputs["Surface"])
+    glass_sph.data.materials.append(mat_glass)
+
+    # 5. Vertex-color painted cube + Wave procedural roughness
+    bpy.ops.mesh.primitive_cube_add(size=1.4, location=(2.0, 0.0, 0.75))
+    vc_cube = bpy.context.active_object
+    vc_cube.name = "VertexColorCube"
+    vcol = vc_cube.data.color_attributes.new(name="Color", type="BYTE_COLOR", domain="CORNER")
+    for poly in vc_cube.data.polygons:
+        for li in poly.loop_indices:
+            v = vc_cube.data.vertices[vc_cube.data.loops[li].vertex_index].co
+            vcol.data[li].color = (
+                0.5 + 0.5 * v.x,
+                0.5 + 0.5 * v.y,
+                0.5 + 0.5 * v.z,
+                1.0,
+            )
+    mat_vc = bpy.data.materials.new("VertexColorWave")
+    mat_vc.use_nodes = True
+    nt_v = mat_vc.node_tree
+    bsdf_v = nt_v.nodes.get("Principled BSDF")
+    vcol_node = nt_v.nodes.new("ShaderNodeVertexColor")
+    vcol_node.layer_name = "Color"
+    wave = nt_v.nodes.new("ShaderNodeTexWave")
+    wave.inputs["Scale"].default_value = 5.0
+    nt_v.links.new(vcol_node.outputs["Color"], bsdf_v.inputs["Base Color"])
+    nt_v.links.new(wave.outputs["Fac"], bsdf_v.inputs["Roughness"])
+    vc_cube.data.materials.append(mat_vc)
+
+    # Angled Sun for crisp shadows
+    bpy.ops.object.camera_add(
+        location=(4.8, -5.2, 3.6),
+        rotation=(math.radians(64), 0.0, math.radians(42)),
+    )
+    cam = bpy.context.active_object
+    cam.name = "MainCamera"
+    scene.camera = cam
+
+    bpy.ops.object.light_add(
+        type="SUN",
+        location=(4.0, -4.0, 6.0),
+        rotation=(math.radians(48), math.radians(12), math.radians(35)),
+    )
+    sun = bpy.context.active_object
+    sun.name = "ShadowSun"
+    sun.data.energy = 3.2
+    save_fixture(out_dir, "24_m5_shading_lighting_shadows", compress_zstd=True)
+
     shutil.rmtree(tmp_dir, ignore_errors=True)
     # Remove any .blend1 backup files
     for fname in os.listdir(out_dir):
         if fname.endswith(".blend1"):
             os.remove(os.path.join(out_dir, fname))
-    print(f"Generated 23 fixtures in {out_dir}")
+    print(f"Generated 24 fixtures in {out_dir}")
 
 
 if __name__ == "__main__":

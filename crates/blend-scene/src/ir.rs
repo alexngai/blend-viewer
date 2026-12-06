@@ -345,6 +345,9 @@ pub struct MeshData {
     pub face_offsets: Vec<u32>,
     pub corner_verts: Vec<u32>,
     pub corner_uvs: Option<Vec<[f32; 2]>>,
+    /// Optional per-corner RGBA linear vertex colors (from Color Attributes / MLoopCol).
+    #[serde(skip_serializing)]
+    pub corner_colors: Option<Vec<[f32; 4]>>,
     /// One entry per face (`true` = flat/sharp shading, `false` = smooth shading).
     pub face_sharp: Vec<bool>,
     /// One entry per face indexing into `materials`.
@@ -460,6 +463,11 @@ pub struct MaterialData {
     pub roughness: f32,
     pub emissive: [f32; 3],
     pub alpha: f32,
+    pub coat_weight: f32,
+    pub coat_roughness: f32,
+    pub transmission: f32,
+    pub ior: f32,
+    pub is_transparent: bool,
     pub base_color_texture: Option<usize>,
     pub metallic_texture: Option<usize>,
     pub roughness_texture: Option<usize>,
@@ -493,6 +501,11 @@ impl Default for MaterialData {
             roughness: 0.5,
             emissive: [0.0, 0.0, 0.0],
             alpha: 1.0,
+            coat_weight: 0.0,
+            coat_roughness: 0.03,
+            transmission: 0.0,
+            ior: 1.5,
+            is_transparent: false,
             base_color_texture: None,
             metallic_texture: None,
             roughness_texture: None,
@@ -559,6 +572,15 @@ pub struct LightData {
     pub matrix_world: [f32; 16],
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorldData {
+    pub name: String,
+    pub color: [f32; 3],
+    pub strength: f32,
+    pub env_texture: Option<usize>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ThumbnailData {
     pub width: u32,
@@ -572,6 +594,7 @@ pub struct ThumbnailData {
 pub struct SceneIR {
     pub scene_name: String,
     pub active_camera: Option<usize>,
+    pub world: Option<WorldData>,
     pub root_collection: CollectionNode,
     pub objects: Vec<SceneObject>,
     pub instanced_collections: Vec<InstancedCollectionData>,
