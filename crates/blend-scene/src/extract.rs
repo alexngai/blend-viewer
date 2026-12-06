@@ -958,6 +958,8 @@ fn extract_light(
         .unwrap_or(10.0)
         .max(0.0);
     let spot_size_rad = view.get_f32("spotsize").unwrap_or(0.785).clamp(0.05, 3.14);
+    let spot_blend = view.get_f32("spotblend").unwrap_or(0.15).clamp(0.0, 1.0);
+    let area_size = view.get_f32("area_size").unwrap_or(0.25).max(0.01);
 
     Some(LightData {
         name,
@@ -966,6 +968,8 @@ fn extract_light(
         color: [r, g, b],
         energy,
         spot_size_rad,
+        spot_blend,
+        area_size,
         matrix_world,
     })
 }

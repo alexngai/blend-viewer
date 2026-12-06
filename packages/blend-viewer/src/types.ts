@@ -291,6 +291,15 @@ export interface MaterialData {
   coatRoughness?: number;
   transmission?: number;
   ior?: number;
+  subsurfaceWeight?: number;
+  subsurfaceRadius?: [number, number, number];
+  subsurfaceScale?: number;
+  sheenWeight?: number;
+  isVolume?: boolean;
+  volumeDensity?: number;
+  volumeColor?: [number, number, number];
+  volumeEmission?: [number, number, number];
+  volumeAnisotropy?: number;
   isTransparent?: boolean;
   baseColorTexture: number | null;
   metallicTexture: number | null;
@@ -306,6 +315,9 @@ export interface WorldData {
   color: [number, number, number];
   strength: number;
   envTexture: number | null;
+  hasSky?: boolean;
+  sunElevation?: number;
+  sunRotation?: number;
 }
 
 export interface ManifestImage {
@@ -334,6 +346,8 @@ export interface ManifestLight {
   color: [number, number, number];
   energy: number;
   spotSizeRad: number;
+  spotBlend?: number;
+  areaSize?: number;
   matrixWorld: number[];
 }
 

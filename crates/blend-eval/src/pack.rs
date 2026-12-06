@@ -145,6 +145,8 @@ pub struct ManifestLight {
     pub color: [f32; 3],
     pub energy: f32,
     pub spot_size_rad: f32,
+    pub spot_blend: f32,
+    pub area_size: f32,
     /// Column-major 4x4 world matrix in WebGL Y-up space.
     pub matrix_world: [f32; 16],
 }
@@ -598,6 +600,8 @@ pub fn evaluate_scene(mut scene: SceneIR, options: &EvalOptions) -> EvaluatedSce
             color: l.color,
             energy: l.energy,
             spot_size_rad: l.spot_size_rad,
+            spot_blend: l.spot_blend,
+            area_size: l.area_size,
             matrix_world: camera_matrix_zup_to_yup(&l.matrix_world),
         })
         .collect();

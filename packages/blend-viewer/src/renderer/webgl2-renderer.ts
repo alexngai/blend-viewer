@@ -28,6 +28,8 @@ import {
   SHADOW_FRAG,
   SHADOW_VERT,
   SILHOUETTE_FRAG,
+  SKY_FRAG,
+  SKY_VERT,
   WIRE_FRAG,
   WIRE_VERT,
 } from "./shaders.js";
@@ -93,7 +95,8 @@ const PBR_UNIFORMS = [
   "uView",
   "uProj",
   "uNormalMat",
-  "uLightSpaceMat",
+  "uLightSpaceMat0",
+  "uLightSpaceMat1",
   "uLocalMin",
   "uLocalSize",
   "uSkinned",
@@ -107,9 +110,20 @@ const PBR_UNIFORMS = [
   "uCoatRoughness",
   "uTransmission",
   "uIor",
+  "uSubsurfaceWeight",
+  "uSubsurfaceRadius",
+  "uSubsurfaceScale",
+  "uSheenWeight",
+  "uIsVolume",
+  "uVolumeDensity",
+  "uVolumeColor",
+  "uVolumeEmission",
+  "uVolumeAnisotropy",
   "uWorldColor",
-  "uHasShadow",
-  "uShadowMap",
+  "uShadowLightIdx0",
+  "uShadowLightIdx1",
+  "uShadowMap0",
+  "uShadowMap1",
   "uHasBaseColorTex",
   "uBaseColorTex",
   "uHasMetallicTex",
@@ -123,6 +137,8 @@ const PBR_UNIFORMS = [
   "uLightCount",
   "uLightPosDir",
   "uLightColorEnergy",
+  "uLightSpotDirCos",
+  "uLightSpotInner",
 ];
 
 export class WebGL2Renderer {
@@ -131,16 +147,19 @@ export class WebGL2Renderer {
   private readonly clayProg: ProgramBundle;
   private readonly pbrProg: ProgramBundle;
   private readonly shadowProg: ProgramBundle;
+  private readonly skyProg: ProgramBundle;
   private readonly silhouetteProg: ProgramBundle;
   private readonly wireProg: ProgramBundle;
   private readonly gridProg: ProgramBundle;
   private readonly graphProgs = new Map<string, ProgramBundle | null>();
 
-  private shadowFbo: WebGLFramebuffer | null = null;
-  private shadowTex: WebGLTexture | null = null;
-  private lightSpaceMat = new Float32Array([
-    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
-  ]);
+  private shadowFbos: [WebGLFramebuffer | null, WebGLFramebuffer | null] = [null, null];
+  private shadowTexs: [WebGLTexture | null, WebGLTexture | null] = [null, null];
+  private lightSpaceMats: [Float32Array, Float32Array] = [
+    new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+    new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+  ];
+  private shadowLightIdxs: [number, number] = [-1, -1];
 
   private gridVao: WebGLVertexArrayObject | null = null;
   private gridVbo: WebGLBuffer | null = null;
@@ -219,6 +238,12 @@ export class WebGL2Renderer {
       "uLightSpaceMat",
       "uSkinned",
       "uBoneMatrices",
+    ]);
+    this.skyProg = compileProgram(gl, SKY_VERT, SKY_FRAG, [
+      "uInvViewProj",
+      "uCameraPos",
+      "uSunDir",
+      "uStrength",
     ]);
     this.initShadowMap();
     this.silhouetteProg = compileProgram(gl, MESH_VERT, SILHOUETTE_FRAG, [
@@ -639,11 +664,14 @@ export class WebGL2Renderer {
     const gl = this.gl;
     if (this.gridVao) gl.deleteVertexArray(this.gridVao);
     if (this.gridVbo) gl.deleteBuffer(this.gridVbo);
-    if (this.shadowFbo) gl.deleteFramebuffer(this.shadowFbo);
-    if (this.shadowTex) gl.deleteTexture(this.shadowTex);
+    for (let i = 0; i < 2; i++) {
+      if (this.shadowFbos[i]) gl.deleteFramebuffer(this.shadowFbos[i]);
+      if (this.shadowTexs[i]) gl.deleteTexture(this.shadowTexs[i]);
+    }
     gl.deleteProgram(this.clayProg.program);
     gl.deleteProgram(this.pbrProg.program);
     gl.deleteProgram(this.shadowProg.program);
+    gl.deleteProgram(this.skyProg.program);
     gl.deleteProgram(this.silhouetteProg.program);
     gl.deleteProgram(this.wireProg.program);
     gl.deleteProgram(this.gridProg.program);
@@ -655,36 +683,38 @@ export class WebGL2Renderer {
 
   private initShadowMap(): void {
     const gl = this.gl;
-    const tex = gl.createTexture();
-    const fbo = gl.createFramebuffer();
-    if (!tex || !fbo) return;
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.DEPTH_COMPONENT24,
-      SHADOW_SIZE,
-      SHADOW_SIZE,
-      0,
-      gl.DEPTH_COMPONENT,
-      gl.UNSIGNED_INT,
-      null
-    );
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    for (let slot = 0; slot < 2; slot++) {
+      const tex = gl.createTexture();
+      const fbo = gl.createFramebuffer();
+      if (!tex || !fbo) continue;
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.DEPTH_COMPONENT24,
+        SHADOW_SIZE,
+        SHADOW_SIZE,
+        0,
+        gl.DEPTH_COMPONENT,
+        gl.UNSIGNED_INT,
+        null
+      );
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex, 0);
-    gl.drawBuffers([gl.NONE]);
-    gl.readBuffer(gl.NONE);
-    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
-      this.shadowFbo = fbo;
-      this.shadowTex = tex;
-    } else {
-      gl.deleteFramebuffer(fbo);
-      gl.deleteTexture(tex);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex, 0);
+      gl.drawBuffers([gl.NONE]);
+      gl.readBuffer(gl.NONE);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
+        this.shadowFbos[slot] = fbo;
+        this.shadowTexs[slot] = tex;
+      } else {
+        gl.deleteFramebuffer(fbo);
+        gl.deleteTexture(tex);
+      }
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.bindTexture(gl.TEXTURE_2D, null);
@@ -1001,22 +1031,10 @@ export class WebGL2Renderer {
     return { view, proj, eye };
   }
 
-  private renderShadowMap(): boolean {
-    if (!this.shadowFbo || !this.shadowTex || this.drawCalls.length === 0) return false;
+  private renderShadowMap(): void {
+    this.shadowLightIdxs = [-1, -1];
+    if (this.drawCalls.length === 0) return;
     const gl = this.gl;
-
-    // Aim shadow frustum from primary Sun light (or studio key light) fitted to sceneBounds
-    let lx = 0.52, ly = 0.78, lz = 0.45;
-    for (const l of this.lights) {
-      if (l.kind === "sun") {
-        lx = l.matrixWorld[8];
-        ly = l.matrixWorld[9];
-        lz = l.matrixWorld[10];
-        break;
-      }
-    }
-    const llen = Math.hypot(lx, ly, lz) || 1;
-    lx /= llen; ly /= llen; lz /= llen;
 
     let cx = 0, cy = 0.5, cz = 0, radius = 4.0;
     if (this.sceneBounds) {
@@ -1030,50 +1048,100 @@ export class WebGL2Renderer {
       );
     }
 
-    const eye: Vec3 = [cx + lx * radius * 2.5, cy + ly * radius * 2.5, cz + lz * radius * 2.5];
-    const up: Vec3 = Math.abs(ly) > 0.96 ? [0, 0, 1] : [0, 1, 0];
-    const lView = mat4LookAt(eye, [cx, cy, cz], up);
-    const lProj = mat4Ortho(-radius, radius, -radius, radius, 0.1, radius * 6.0);
-    this.lightSpaceMat.set(mat4Mul(lProj, lView));
+    // Pick up to 2 shadow-casting lights (prioritize Sun & Spot, then Point/Area, else studio key)
+    const count = Math.min(this.lights.length, 4);
+    const chosen: Array<{ lightIdx: number; mat: Float32Array }> = [];
+    if (count === 0) {
+      const lx = 0.52, ly = 0.78, lz = 0.45;
+      const llen = Math.hypot(lx, ly, lz);
+      const eye: Vec3 = [cx + (lx / llen) * radius * 2.5, cy + (ly / llen) * radius * 2.5, cz + (lz / llen) * radius * 2.5];
+      const lView = mat4LookAt(eye, [cx, cy, cz], [0, 1, 0]);
+      const lProj = mat4Ortho(-radius, radius, -radius, radius, 0.1, radius * 6.0);
+      chosen.push({ lightIdx: -2, mat: mat4Mul(lProj, lView) });
+    } else {
+      for (let i = 0; i < count && chosen.length < 2; i++) {
+        const l = this.lights[i];
+        const m = l.matrixWorld;
+        if (l.kind === "sun") {
+          const lx = m[8], ly = m[9], lz = m[10];
+          const llen = Math.hypot(lx, ly, lz) || 1;
+          const eye: Vec3 = [cx + (lx / llen) * radius * 2.5, cy + (ly / llen) * radius * 2.5, cz + (lz / llen) * radius * 2.5];
+          const up: Vec3 = Math.abs(ly / llen) > 0.96 ? [0, 0, 1] : [0, 1, 0];
+          const lView = mat4LookAt(eye, [cx, cy, cz], up);
+          const lProj = mat4Ortho(-radius, radius, -radius, radius, 0.1, radius * 6.0);
+          chosen.push({ lightIdx: i, mat: mat4Mul(lProj, lView) });
+        } else if (l.kind === "spot") {
+          const eye: Vec3 = [m[12], m[13], m[14]];
+          const fwd: Vec3 = [-m[8], -m[9], -m[10]];
+          const flen = Math.hypot(fwd[0], fwd[1], fwd[2]) || 1;
+          const target: Vec3 = [eye[0] + fwd[0] / flen, eye[1] + fwd[1] / flen, eye[2] + fwd[2] / flen];
+          const up: Vec3 = Math.abs(fwd[1] / flen) > 0.96 ? [0, 0, 1] : [0, 1, 0];
+          const lView = mat4LookAt(eye, target, up);
+          const fov = Math.min(Math.max(l.spotSizeRad, 0.2), 2.5);
+          const far = Math.max(Math.hypot(eye[0] - cx, eye[1] - cy, eye[2] - cz) + radius * 2.5, 10.0);
+          const lProj = mat4Perspective(fov, 1.0, 0.2, far);
+          chosen.push({ lightIdx: i, mat: mat4Mul(lProj, lView) });
+        } else {
+          // Point / Area light: perspective frustum aimed at scene center
+          const eye: Vec3 = [m[12], m[13], m[14]];
+          const dist = Math.hypot(cx - eye[0], cy - eye[1], cz - eye[2]);
+          if (dist > 0.2) {
+            const dy = (cy - eye[1]) / dist;
+            const up: Vec3 = Math.abs(dy) > 0.96 ? [0, 0, 1] : [0, 1, 0];
+            const lView = mat4LookAt(eye, [cx, cy, cz], up);
+            const lProj = mat4Perspective(1.65, 1.0, 0.2, dist + radius * 2.5);
+            chosen.push({ lightIdx: i, mat: mat4Mul(lProj, lView) });
+          }
+        }
+      }
+    }
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
-    gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
-    gl.clear(gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
     gl.depthMask(true);
     gl.disable(gl.BLEND);
     gl.disable(gl.CULL_FACE);
-
     gl.useProgram(this.shadowProg.program);
-    gl.uniformMatrix4fv(this.shadowProg.uniforms["uLightSpaceMat"], false, this.lightSpaceMat);
 
-    for (const dc of this.drawCalls) {
-      if (!dc.visible) continue;
-      const mat =
-        dc.materialIndex !== null && this.materials[dc.materialIndex]
-          ? this.materials[dc.materialIndex]
-          : DEFAULT_MAT;
-      // Skip fully transparent surfaces from casting opaque shadows
-      if (mat.alpha < 0.15) continue;
-      gl.uniformMatrix4fv(this.shadowProg.uniforms["uModel"], false, dc.matrixWorld);
-      this.uploadSkinUniforms(this.shadowProg, dc);
-      gl.bindVertexArray(dc.vao);
-      gl.drawElements(gl.TRIANGLES, dc.idxCount, gl.UNSIGNED_INT, 0);
+    for (let slot = 0; slot < chosen.length; slot++) {
+      const fbo = this.shadowFbos[slot];
+      if (!fbo) continue;
+      this.shadowLightIdxs[slot] = chosen[slot].lightIdx;
+      this.lightSpaceMats[slot].set(chosen[slot].mat);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.uniformMatrix4fv(this.shadowProg.uniforms["uLightSpaceMat"], false, this.lightSpaceMats[slot]);
+
+      for (const dc of this.drawCalls) {
+        if (!dc.visible) continue;
+        const mat =
+          dc.materialIndex !== null && this.materials[dc.materialIndex]
+            ? this.materials[dc.materialIndex]
+            : DEFAULT_MAT;
+        if (mat.alpha < 0.15 || mat.isVolume) continue;
+        gl.uniformMatrix4fv(this.shadowProg.uniforms["uModel"], false, dc.matrixWorld);
+        this.uploadSkinUniforms(this.shadowProg, dc);
+        gl.bindVertexArray(dc.vao);
+        gl.drawElements(gl.TRIANGLES, dc.idxCount, gl.UNSIGNED_INT, 0);
+      }
     }
 
     gl.bindVertexArray(null);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    return true;
   }
 
   private render(): void {
     const gl = this.gl;
     this.resize();
 
-    const hasShadow = this.shading === "material" ? this.renderShadowMap() : false;
+    if (this.shading === "material") {
+      this.renderShadowMap();
+    } else {
+      this.shadowLightIdxs = [-1, -1];
+    }
 
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-    // Tint viewport background with World color in Material Preview mode
     if (this.shading === "material" && this.world) {
       const st = Math.min(this.world.strength, 2.5);
       const r = Math.min(1, Math.pow(Math.max(this.world.color[0] * st, 0.012), 1 / 2.2));
@@ -1084,10 +1152,34 @@ export class WebGL2Renderer {
       gl.clearColor(0.145, 0.153, 0.169, 1.0);
     }
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    gl.enable(gl.DEPTH_TEST);
-    gl.depthFunc(gl.LESS);
 
     const { view, proj, eye } = this.computeViewProj();
+
+    // 0. Render procedural Nishita/Preetham Sky Dome backdrop when World uses ShaderNodeTexSky
+    if (this.shading === "material" && this.world?.hasSky) {
+      const vp = mat4Mul(proj, view);
+      const invVp = mat4InvertRigidOrAffine(vp);
+      const el = this.world.sunElevation ?? 0.45;
+      const rot = this.world.sunRotation ?? 0.5;
+      const sunDir: [number, number, number] = [
+        Math.cos(el) * Math.sin(rot),
+        Math.sin(el),
+        Math.cos(el) * Math.cos(rot),
+      ];
+      gl.disable(gl.DEPTH_TEST);
+      gl.depthMask(false);
+      gl.disable(gl.BLEND);
+      gl.useProgram(this.skyProg.program);
+      gl.uniformMatrix4fv(this.skyProg.uniforms["uInvViewProj"], false, invVp);
+      gl.uniform3fv(this.skyProg.uniforms["uCameraPos"], eye);
+      gl.uniform3fv(this.skyProg.uniforms["uSunDir"], sunDir);
+      gl.uniform1f(this.skyProg.uniforms["uStrength"], this.world.strength);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.depthMask(true);
+    }
+
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LESS);
 
     // 1. Render scene meshes according to active shading mode
     if (this.shading === "wireframe") {
@@ -1095,7 +1187,7 @@ export class WebGL2Renderer {
     } else if (this.shading === "clay") {
       this.renderClay(view, proj, eye);
     } else {
-      this.renderPbr(view, proj, eye, hasShadow);
+      this.renderPbr(view, proj, eye);
     }
 
     // 2. Render transparent ground grid
@@ -1172,12 +1264,7 @@ export class WebGL2Renderer {
     gl.frontFace(gl.CCW);
   }
 
-  private renderPbr(
-    view: Float32Array,
-    proj: Float32Array,
-    eye: Vec3,
-    hasShadow: boolean
-  ): void {
+  private renderPbr(view: Float32Array, proj: Float32Array, eye: Vec3): void {
     const gl = this.gl;
     gl.disable(gl.CULL_FACE);
 
@@ -1189,15 +1276,21 @@ export class WebGL2Renderer {
         ]
       : [0.35, 0.37, 0.42];
 
-    if (hasShadow && this.shadowTex) {
+    if (this.shadowTexs[0]) {
       gl.activeTexture(gl.TEXTURE5);
-      gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
+      gl.bindTexture(gl.TEXTURE_2D, this.shadowTexs[0]);
+    }
+    if (this.shadowTexs[1]) {
+      gl.activeTexture(gl.TEXTURE6);
+      gl.bindTexture(gl.TEXTURE_2D, this.shadowTexs[1]);
     }
 
-    // Prepare up to 4 scene lights once per frame
+    // Prepare up to 4 scene lights once per frame (0=point, 1=sun, 2=spot, 3=area)
     const count = Math.min(this.lights.length, 4);
     const posDir = new Float32Array(16);
     const colEnergy = new Float32Array(16);
+    const spotDirCos = new Float32Array(16);
+    const spotInner = new Float32Array(4);
     for (let i = 0; i < count; i++) {
       const l = this.lights[i];
       const m = l.matrixWorld;
@@ -1210,8 +1303,16 @@ export class WebGL2Renderer {
         posDir[i * 4] = m[12];
         posDir[i * 4 + 1] = m[13];
         posDir[i * 4 + 2] = m[14];
-        posDir[i * 4 + 3] = 0.0;
+        posDir[i * 4 + 3] = l.kind === "spot" ? 2.0 : l.kind === "area" ? 3.0 : 0.0;
       }
+      spotDirCos[i * 4] = -m[8];
+      spotDirCos[i * 4 + 1] = -m[9];
+      spotDirCos[i * 4 + 2] = -m[10];
+      const halfCone = Math.min(Math.max(l.spotSizeRad * 0.5, 0.05), 1.55);
+      const blend = Math.min(Math.max(l.spotBlend ?? 0.15, 0.01), 0.99);
+      spotDirCos[i * 4 + 3] = Math.cos(halfCone);
+      spotInner[i] = Math.cos(halfCone * (1.0 - blend));
+
       colEnergy[i * 4] = l.color[0];
       colEnergy[i * 4 + 1] = l.color[1];
       colEnergy[i * 4 + 2] = l.color[2];
@@ -1247,7 +1348,10 @@ export class WebGL2Renderer {
           ? this.materials[dc.materialIndex]
           : DEFAULT_MAT;
       const isTrans =
-        Boolean(mat.isTransparent) || mat.alpha < 0.999 || (mat.transmission ?? 0) > 0.01;
+        Boolean(mat.isTransparent) ||
+        Boolean(mat.isVolume) ||
+        mat.alpha < 0.999 ||
+        (mat.transmission ?? 0) > 0.01;
       if (isTrans) {
         const dx = dc.worldCenter[0] - eye[0];
         const dy = dc.worldCenter[1] - eye[1];
@@ -1258,7 +1362,7 @@ export class WebGL2Renderer {
       }
     }
 
-    // Back-to-front sorting for transparent/transmissive objects
+    // Back-to-front sorting for transparent/transmissive/volumetric objects
     transparentList.sort((a, b) => b.dist2 - a.dist2);
 
     const drawOne = (dc: GpuDrawCall, mat: MaterialData) => {
@@ -1268,14 +1372,19 @@ export class WebGL2Renderer {
         gl.useProgram(prog.program);
         gl.uniformMatrix4fv(prog.uniforms["uView"], false, view);
         gl.uniformMatrix4fv(prog.uniforms["uProj"], false, proj);
-        gl.uniformMatrix4fv(prog.uniforms["uLightSpaceMat"], false, this.lightSpaceMat);
+        gl.uniformMatrix4fv(prog.uniforms["uLightSpaceMat0"], false, this.lightSpaceMats[0]);
+        gl.uniformMatrix4fv(prog.uniforms["uLightSpaceMat1"], false, this.lightSpaceMats[1]);
         gl.uniform3fv(prog.uniforms["uCameraPos"], eye);
         gl.uniform3fv(prog.uniforms["uWorldColor"], worldColor);
-        gl.uniform1i(prog.uniforms["uHasShadow"], hasShadow ? 1 : 0);
-        gl.uniform1i(prog.uniforms["uShadowMap"], 5);
+        gl.uniform1i(prog.uniforms["uShadowLightIdx0"], this.shadowLightIdxs[0]);
+        gl.uniform1i(prog.uniforms["uShadowLightIdx1"], this.shadowLightIdxs[1]);
+        gl.uniform1i(prog.uniforms["uShadowMap0"], 5);
+        gl.uniform1i(prog.uniforms["uShadowMap1"], 6);
         gl.uniform1i(prog.uniforms["uLightCount"], count);
         gl.uniform4fv(prog.uniforms["uLightPosDir"], posDir);
         gl.uniform4fv(prog.uniforms["uLightColorEnergy"], colEnergy);
+        gl.uniform4fv(prog.uniforms["uLightSpotDirCos"], spotDirCos);
+        gl.uniform1fv(prog.uniforms["uLightSpotInner"], spotInner);
       }
 
       gl.frontFace(dc.negativeScale ? gl.CW : gl.CCW);
@@ -1292,6 +1401,15 @@ export class WebGL2Renderer {
       gl.uniform1f(prog.uniforms["uCoatRoughness"], mat.coatRoughness ?? 0.03);
       gl.uniform1f(prog.uniforms["uTransmission"], mat.transmission ?? 0.0);
       gl.uniform1f(prog.uniforms["uIor"], mat.ior ?? 1.5);
+      gl.uniform1f(prog.uniforms["uSubsurfaceWeight"], mat.subsurfaceWeight ?? 0.0);
+      gl.uniform3fv(prog.uniforms["uSubsurfaceRadius"], mat.subsurfaceRadius ?? [1.0, 0.2, 0.1]);
+      gl.uniform1f(prog.uniforms["uSubsurfaceScale"], mat.subsurfaceScale ?? 0.05);
+      gl.uniform1f(prog.uniforms["uSheenWeight"], mat.sheenWeight ?? 0.0);
+      gl.uniform1f(prog.uniforms["uIsVolume"], mat.isVolume ? 1.0 : 0.0);
+      gl.uniform1f(prog.uniforms["uVolumeDensity"], mat.volumeDensity ?? 0.0);
+      gl.uniform3fv(prog.uniforms["uVolumeColor"], mat.volumeColor ?? [0.8, 0.8, 0.8]);
+      gl.uniform3fv(prog.uniforms["uVolumeEmission"], mat.volumeEmission ?? [0.0, 0.0, 0.0]);
+      gl.uniform1f(prog.uniforms["uVolumeAnisotropy"], mat.volumeAnisotropy ?? 0.0);
 
       bindTex(prog, 0, mat.baseColorTexture, "uHasBaseColorTex", "uBaseColorTex");
       bindTex(prog, 1, mat.metallicTexture, "uHasMetallicTex", "uMetallicTex");
@@ -1303,7 +1421,7 @@ export class WebGL2Renderer {
         for (let gi = 0; gi < mat.shaderGraph.textures.length; gi++) {
           const tid = mat.shaderGraph.textures[gi];
           const tex = this.textures.get(tid);
-          const unit = 6 + gi;
+          const unit = 7 + gi;
           gl.activeTexture(gl.TEXTURE0 + unit);
           gl.bindTexture(gl.TEXTURE_2D, tex ?? null);
           gl.uniform1i(prog.uniforms[`uGTex${gi}`], unit);

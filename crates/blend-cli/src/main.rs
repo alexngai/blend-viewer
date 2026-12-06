@@ -431,6 +431,20 @@ fn cmd_corpus_test(dir: &Path) -> Result<(), String> {
                     errs.push("expected CopyLocSphere to have constraints".into());
                 }
             }
+            "27_m8_shadows_sss_volumes_cycles" => {
+                if diag.fidelity != blend_scene::Fidelity::Full {
+                    errs.push(format!("expected Full fidelity, got {:?}", diag.fidelity));
+                }
+                if !eval.manifest.world.as_ref().is_some_and(|w| w.has_sky) {
+                    errs.push("expected World with ShaderNodeTexSky".into());
+                }
+                if !eval.manifest.materials.iter().any(|m| m.subsurface_weight > 0.5) {
+                    errs.push("expected SSS material with subsurface_weight > 0.5".into());
+                }
+                if !eval.manifest.materials.iter().any(|m| m.is_volume) {
+                    errs.push("expected Volume material with is_volume = true".into());
+                }
+            }
             // All static M0/M1 mesh fixtures: strict < 1e-4 parity with Blender base geometry
             _ => {
                 if diag.stats.triangles != meta.total_base_triangles {

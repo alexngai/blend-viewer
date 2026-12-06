@@ -319,9 +319,28 @@ for (const [file, expectedTris] of [
   session.dispose();
 }
 
-// 13. Verify error handling on corrupted input
+// 13. Verify M8 Multi-Light Shadows (Sun+Spot), Sky World, SSS, Volumes & Cycles Nodes
+{
+  const data = fs.readFileSync(path.join(fixturesDir, "27_m8_shadows_sss_volumes_cycles.blend"));
+  const session = engine.load(data);
+  assert.equal(session.manifest.diagnostics.fidelity, "full");
+  assert.equal(session.manifest.world?.hasSky, true);
+  assert.ok(session.manifest.lights.some((l) => l.kind === "spot" && (l.spotBlend ?? 0) > 0.2));
+  assert.ok(session.manifest.lights.some((l) => l.kind === "sun"));
+  const sssMat = session.manifest.materials.find((m) => m.name === "WarmWaxSSS");
+  assert.ok(sssMat && (sssMat.subsurfaceWeight ?? 0) > 0.8);
+  const volMat = session.manifest.materials.find((m) => m.name === "NebulaVolume");
+  assert.ok(volMat && volMat.isVolume && volMat.isTransparent);
+  assert.ok(volMat.shaderGraph?.glsl.includes("s.volumeDensity"));
+  const cycMat = session.manifest.materials.find((m) => m.name === "CyclesMagicMat");
+  assert.ok(cycMat && (cycMat.sheenWeight ?? 0) > 0.5);
+  assert.ok(cycMat.shaderGraph?.glsl.includes("bv_bump"));
+  session.dispose();
+}
+
+// 14. Verify error handling on corrupted input
 {
   assert.throws(() => engine.load(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])));
 }
 
-console.log("All M0-M7 blend-viewer JS/WASM/GLB/ShaderGraph/Animation/Skinning/M5/M6/M7 tests passed!");
+console.log("All M0-M8 blend-viewer JS/WASM/GLB/ShaderGraph/Animation/Skinning/M5-M8 tests passed!");

@@ -21,6 +21,7 @@ Clean-room, pure-Rust → WebAssembly `.blend` reader/evaluator and embeddable `
 - **Animation & Rigging (Milestone 7):**
   - **Shape Keys (`Key`/`KeyBlock`)** morph targets packed zero-copy in `geometry_arena` and blended per frame, **Bone-Parented Objects** (`PARBONE`), **Object & Pose-Bone Constraints** (`CopyLocation`, `CopyRotation`, `CopyScale`, `CopyTransforms`, `TrackTo`, `DampedTrack`, `Limit*`) + **CCD IK Solver**, **NLA Strip Actions & `FMod_Cycles`** periodic repetition, and animated **Camera `lens` & Light `energy`/`color`**.
 - **Permissively licensed:** Clean-room implementation (`MIT OR Apache-2.0`).
+- **Roadmap:** See [ROADMAP.md](./ROADMAP.md) for completed milestones (M0–M7) and upcoming waves (M8–M12).
 
 ---
 
@@ -99,12 +100,12 @@ npm --prefix packages/bake-http test
 
 ---
 
-## Measured Budgets (Through Milestone 7)
+## Measured Budgets (Through Milestone 8)
 
 | Metric | Budget | Measured |
 |---|---:|---:|
-| WASM payload (gzipped) | ≤ 600 KB | **222.6 KB** (539.4 KB raw) |
-| Total JS + WASM embed (gzipped) | ≤ 800 KB | **251.6 KB** (29.0 KB JS + 222.6 KB WASM) |
+| WASM payload (gzipped) | ≤ 600 KB | **225.4 KB** (549.8 KB raw) |
+| Total JS + WASM embed (gzipped) | ≤ 800 KB | **256.8 KB** (31.4 KB JS + 225.4 KB WASM) |
 | WASM imports | 0 | **0** |
-| Corpus parity tests | 100% | **27 / 27 passing** |
+| Corpus parity tests | 100% | **28 / 28 passing** |
 | Animation, Skinning, IK & Constraints parity | 100% | **All sampled frames verified vs Blender depsgraph** |

@@ -1,0 +1,44 @@
+# Implementation Roadmap (`blend-view`)
+
+This roadmap tracks completed milestones (**M0–M7**) and planned waves (**M8–M12**) for the clean-room Rust → WASM `.blend` engine and `<blend-viewer>` Web Component.
+
+---
+
+## Completed Milestones (M0–M7)
+
+- **M0–M2 (Core MVP):** Zero-import Rust WASM (`blend-dna`, `blend-scene`, `blend-eval`, `blend-wasm`), uncompressed/gzip/zstd, v0/v1 headers (`BHead4`/`SmallBHead8`/`LargeBHead8`), scoped `DATA` pointer table, all 3 mesh storage eras, N-gon triangulation, `<blend-viewer>` WebGL2 renderer (Wireframe / MatCap Clay / PBR), Outliner, Camera presets, Diagnostics badge, and `BakeProvider` hot-swap seam.
+- **M3 (Progressive Fidelity Wave 1):** Collection Instances, Bezier/Poly/NURBS Curves & 3D Text, Top 5 modifiers (`Mirror`, `Array`, `Solidify`, `Subsurf`, `Bevel`), graceful modifier stack stop.
+- **M4 (Progressive Fidelity Wave 2):** `bNodeTree` → GLSL ES 3.0 transpiler, Armatures & GPU LBS skinning, classic + Blender 4.4+ layered Actions/FCurves, Timeline playback bar, and `@blend-viewer/bake-http` headless-Blender worker.
+- **M5 (Shading, Lighting & Rendering):** World background & IBL tinting, `1024×1024` PCF directional shadows, Clearcoat & Glass/Transmission, Multi-BSDF & extra procedural nodes (`Brick`, `Wave`, `WhiteNoise`, `LayerWeight`, `Fresnel`, `NewGeometry`, `AO`, `VertexColor`, `NodeGroup`), Vertex Colors, transparent draw sorting.
+- **M6 (Geometry & Object Types):** `MetaBall` (Surface Nets), `NURBS Surface`, `PointCloud`, `HairCurves`, `GreasePencil` (legacy), and 10 modifiers (`SimpleDeform`, `Screw`, `Wireframe`, `Smooth`, `Cast`, `Displace`, `EdgeSplit`, `Triangulate`, `Weld`, `WeightedNormal`).
+- **M7 (Animation & Rigging):** Shape Keys (`Key`/`KeyBlock`) morph targets, Bone-parented objects (`PARBONE`), Object & Pose-Bone constraints (`CopyLocation`/`Rotation`/`Scale`/`Transforms`, `TrackTo`, `DampedTrack`, `Limit*`), CCD IK solver, NLA strip fallback, `FMod_Cycles`, and animated Camera `lens` / Light `energy` & `color`.
+
+---
+
+## Upcoming Milestones (M8–M12)
+
+### Milestone 8 — Multi-Light Shadows, Subsurface Scattering, Volumes & Cycles Nodes *(Completed)*
+- **Multi-Light Real-Time Shadows:** Up to 2 simultaneous `1024×1024` PCF shadow maps supporting `SUN` (orthographic), `SPOT` (perspective cone + `spot_blend` soft penumbra), and `POINT` / `AREA` (directional perspective + cosine-lobe area falloff).
+- **Subsurface Scattering (SSS) & Sheen:** `Principled BSDF` (`Subsurface Weight`, `Subsurface Radius`, `Subsurface Scale`, `Sheen Weight`), `ShaderNodeSubsurfaceScattering`, and `ShaderNodeBsdfSheen` with per-channel RGB wrap-diffuse + view-dependent back-lit translucency.
+- **Volume Shaders:** `Material Output.Volume` inspection for `ShaderNodeVolumePrincipled`, `ShaderNodeVolumeScatter`, and `ShaderNodeVolumeAbsorption` rendered with Beer-Lambert optical-depth attenuation + Henyey-Greenstein scattering phase + volumetric emission (and procedural 3D shader graph inputs).
+- **Cycles Shader Nodes:** `ShaderNodeTexSky` (Nishita/Preetham procedural sky dome backdrop + shader node), `ShaderNodeLightPath`, `ShaderNodeDisplacement` / `ShaderNodeVectorDisplacement` (converted to screen-space bump relief), `ShaderNodeTexMagic`, and `ShaderNodeBevel`.
+
+### Milestone 9 — HDRI / EXR Environment Maps, Real PMREM IBL & Post-Processing
+- Pure-JS/WASM Radiance `.hdr` (RGBE) and OpenEXR `.exr` decoders for packed `ShaderNodeTexEnvironment` textures.
+- GPU equirectangular-to-cubemap conversion, prefiltered GGX specular PMREM mip chain, and spherical-harmonics diffuse irradiance IBL.
+- Post-processing pipeline: HDR offscreen render target, Bloom/Glare pass, AgX / Filmic tone-mapping curve selector, and optional FXAA / Depth-of-Field.
+
+### Milestone 10 — Remaining Geometry, Modifiers & Object Types
+- **Modifiers:** `Boolean` (CSG union/difference/intersection), `Decimate`, `Remesh` (voxel Surface Nets), `Shrinkwrap`, `Curve` deform, `Lattice` deform (`OB_LATTICE`), `Skin`, `MeshDeform`, `SurfaceDeform`, `Hook`, `Mask`, `Build`, `Ocean`, `Wave`, `Multires`.
+- **Object Types:** Blender 4.3+ **Grease Pencil v3** (`OB_GREASE_PENCIL`), **Volumes** (`OB_VOLUME` / OpenVDB slice/raymarch preview), **Lattices** (`OB_LATTICE`), and true **TTF/OTF glyph outline** parsing for `OB_FONT`.
+- **External Assets:** Optional user-supplied asset resolver hook for unpacked textures, UDIM tiles, and linked external `.blend` libraries.
+
+### Milestone 11 — Advanced Animation, Rigging & Drivers
+- **Skinning & Morphs:** True Dual-Quaternion Skinning (`ARM_DEF_QUATERNION` / `Preserve Volume`) in WebGL2, `> 64` bones via floating-point bone data textures, `B-Bones` (segmented bendy bones), and per-frame Shape Key vertex normal recomputation.
+- **Constraints & IK:** IK **Pole Targets** (`pole_target_object` + `pole_angle`), `LimitRotation`, `LOCAL`/`POSE`/`CUSTOM` constraint space conversions, and `ChildOf`, `FollowPath`, `SplineIK`, `StretchTo`, `ClampTo`, `Shrinkwrap`, `Floor`, and `Action` constraints.
+- **NLA, Drivers & Property Animation:** Multi-track NLA blending (`ADD`/`MULTIPLY`, `blendin`/`blendout`, `repeat`), safe sandboxed arithmetic expression Drivers, and per-frame animated shader node & modifier parameters.
+
+### Milestone 12 — Geometry Nodes Subset, Physics Caches & Real-World Corpus Hardening
+- Clean-room evaluator for common **Geometry Nodes** primitives, transforms, instancing (`Instance on Points`), and mesh/curve operations.
+- Baked **Physics / Point Cache** playback (Cloth, Soft Body, Rigid Body, Particle Systems).
+- Hardening against real-world **Blender 5.0+** files in the wild (and expanded corpus fixtures covering every M6/M7/M8 object type, modifier, and constraint).

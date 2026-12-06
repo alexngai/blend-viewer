@@ -1267,12 +1267,147 @@ def build_all_fixtures(out_dir):
     )
     scene.frame_set(1)
 
+    # =========================================================================
+    # MILESTONE 8 FIXTURE — Multi-Light Shadows (Sun+Spot), SSS, Volumes & Cycles Nodes
+    # =========================================================================
+    clear_scene()
+    scene = bpy.context.scene
+
+    # 1. Procedural Nishita Sky World
+    world = bpy.data.worlds.new("NishitaSkyWorld")
+    scene.world = world
+    world.use_nodes = True
+    w_nt = world.node_tree
+    w_bg = w_nt.nodes.get("Background")
+    if w_bg:
+        sky = w_nt.nodes.new("ShaderNodeTexSky")
+        sky.sky_type = "NISHITA"
+        sky.sun_elevation = math.radians(28)
+        sky.sun_rotation = math.radians(35)
+        w_nt.links.new(sky.outputs["Color"], w_bg.inputs["Color"])
+        w_bg.inputs["Strength"].default_value = 0.9
+
+    # 2. Ground plane receiving dual shadows (Sun + Spot)
+    bpy.ops.mesh.primitive_plane_add(size=12.0, location=(0.0, 0.0, 0.0))
+    floor = bpy.context.active_object
+    floor.name = "ShadowFloor"
+    floor.data.materials.append(make_pbr_mat("MattePlaster", (0.72, 0.72, 0.74, 1.0), 0.0, 0.78))
+
+    # 3. Subsurface Scattering Suzanne (wax/skin SSS)
+    bpy.ops.mesh.primitive_monkey_add(size=1.35, location=(-2.0, 0.0, 0.9))
+    sss_ob = bpy.context.active_object
+    sss_ob.name = "SssSuzanne"
+    for p in sss_ob.data.polygons:
+        p.use_smooth = True
+    mat_sss = make_pbr_mat("WarmWaxSSS", (0.92, 0.68, 0.56, 1.0), 0.0, 0.35)
+    sss_bsdf = mat_sss.node_tree.nodes.get("Principled BSDF")
+    if "Subsurface Weight" in sss_bsdf.inputs:
+        sss_bsdf.inputs["Subsurface Weight"].default_value = 0.85
+    elif "Subsurface" in sss_bsdf.inputs:
+        sss_bsdf.inputs["Subsurface"].default_value = 0.85
+    if "Subsurface Scale" in sss_bsdf.inputs:
+        sss_bsdf.inputs["Subsurface Scale"].default_value = 0.15
+    if "Subsurface Radius" in sss_bsdf.inputs:
+        sss_bsdf.inputs["Subsurface Radius"].default_value = (1.0, 0.25, 0.12)
+    sss_ob.data.materials.append(mat_sss)
+
+    # 4. Volumetric Cloud Sphere (pure Material Output.Volume with procedural Noise Density)
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16, radius=0.95, location=(0.0, 0.0, 1.05))
+    vol_ob = bpy.context.active_object
+    vol_ob.name = "VolumeCloud"
+    for p in vol_ob.data.polygons:
+        p.use_smooth = True
+    mat_vol = bpy.data.materials.new("NebulaVolume")
+    mat_vol.use_nodes = True
+    vnt = mat_vol.node_tree
+    vnt.nodes.clear()
+    v_out = vnt.nodes.new("ShaderNodeOutputMaterial")
+    v_princ = vnt.nodes.new("ShaderNodeVolumePrincipled")
+    v_princ.inputs["Color"].default_value = (0.55, 0.78, 1.0, 1.0)
+    v_princ.inputs["Anisotropy"].default_value = 0.35
+    v_princ.inputs["Emission Color"].default_value = (0.20, 0.55, 1.0, 1.0)
+    v_princ.inputs["Emission Strength"].default_value = 0.35
+    v_noise = vnt.nodes.new("ShaderNodeTexNoise")
+    v_noise.inputs["Scale"].default_value = 3.5
+    v_math = vnt.nodes.new("ShaderNodeMath")
+    v_math.operation = "MULTIPLY"
+    v_math.inputs[1].default_value = 2.4
+    vnt.links.new(v_noise.outputs["Fac"], v_math.inputs[0])
+    vnt.links.new(v_math.outputs["Value"], v_princ.inputs["Density"])
+    vnt.links.new(v_princ.outputs["Volume"], v_out.inputs["Volume"])
+    vol_ob.data.materials.append(mat_vol)
+
+    # 5. Cycles Nodes Sphere (TexMagic + Displacement + LightPath + Sheen)
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16, radius=0.85, location=(2.1, 0.0, 0.9))
+    cyc_ob = bpy.context.active_object
+    cyc_ob.name = "CyclesMagicSphere"
+    for p in cyc_ob.data.polygons:
+        p.use_smooth = True
+    mat_cyc = bpy.data.materials.new("CyclesMagicMat")
+    mat_cyc.use_nodes = True
+    cnt = mat_cyc.node_tree
+    c_out = cnt.nodes.get("Material Output")
+    c_bsdf = cnt.nodes.get("Principled BSDF")
+    c_magic = cnt.nodes.new("ShaderNodeTexMagic")
+    c_magic.inputs["Scale"].default_value = 3.0
+    c_magic.inputs["Distortion"].default_value = 1.4
+    c_lp = cnt.nodes.new("ShaderNodeLightPath")
+    c_mix = cnt.nodes.new("ShaderNodeMix")
+    c_mix.data_type = "RGBA"
+    c_mix.inputs[6].default_value = (0.2, 0.2, 0.2, 1.0)
+    cnt.links.new(c_lp.outputs["Is Camera Ray"], c_mix.inputs[0])
+    cnt.links.new(c_magic.outputs["Color"], c_mix.inputs[7])
+    cnt.links.new(c_mix.outputs[2], c_bsdf.inputs["Base Color"])
+    if "Sheen Weight" in c_bsdf.inputs:
+        c_bsdf.inputs["Sheen Weight"].default_value = 0.8
+    c_bsdf.inputs["Roughness"].default_value = 0.38
+    c_disp = cnt.nodes.new("ShaderNodeDisplacement")
+    c_disp.inputs["Scale"].default_value = 0.25
+    c_dnoise = cnt.nodes.new("ShaderNodeTexNoise")
+    c_dnoise.inputs["Scale"].default_value = 8.0
+    cnt.links.new(c_dnoise.outputs["Fac"], c_disp.inputs["Height"])
+    cnt.links.new(c_disp.outputs["Displacement"], c_out.inputs["Displacement"])
+    cyc_ob.data.materials.append(mat_cyc)
+
+    # 6. Dual Shadow-Casting Lights: SpotKey + SunFill
+    bpy.ops.object.camera_add(
+        location=(4.8, -5.8, 3.8),
+        rotation=(math.radians(63), 0.0, math.radians(38)),
+    )
+    cam = bpy.context.active_object
+    cam.name = "MainCamera"
+    scene.camera = cam
+
+    bpy.ops.object.light_add(
+        type="SPOT",
+        location=(-3.8, -3.5, 5.2),
+        rotation=(math.radians(46), math.radians(-18), math.radians(-38)),
+    )
+    spot = bpy.context.active_object
+    spot.name = "SpotKey"
+    spot.data.energy = 260.0
+    spot.data.color = (1.0, 0.94, 0.85)
+    spot.data.spot_size = math.radians(65)
+    spot.data.spot_blend = 0.3
+
+    bpy.ops.object.light_add(
+        type="SUN",
+        location=(4.0, -3.0, 6.0),
+        rotation=(math.radians(52), math.radians(15), math.radians(42)),
+    )
+    sun = bpy.context.active_object
+    sun.name = "SunFill"
+    sun.data.energy = 2.2
+    sun.data.color = (0.88, 0.94, 1.0)
+
+    save_fixture(out_dir, "27_m8_shadows_sss_volumes_cycles", compress_zstd=True)
+
     shutil.rmtree(tmp_dir, ignore_errors=True)
     # Remove any .blend1 backup files
     for fname in os.listdir(out_dir):
         if fname.endswith(".blend1"):
             os.remove(os.path.join(out_dir, fname))
-    print(f"Generated 26 fixtures in {out_dir}")
+    print(f"Generated 27 fixtures in {out_dir}")
 
 
 if __name__ == "__main__":
