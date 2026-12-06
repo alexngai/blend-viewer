@@ -1,4 +1,4 @@
-# Implementation Roadmap (`blend-view`)
+# Implementation Roadmap (`blend-viewer`)
 
 This roadmap tracks all completed milestones (**M0–M12**) for the clean-room Rust → WASM `.blend` engine and `<blend-viewer>` Web Component.
 

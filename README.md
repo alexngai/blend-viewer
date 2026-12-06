@@ -1,4 +1,4 @@
-# blend-view
+# blend-viewer
 
 Clean-room, pure-Rust → WebAssembly `.blend` reader/evaluator and embeddable `<blend-viewer>` Web Component.
 
@@ -12,7 +12,7 @@ Clean-room, pure-Rust → WebAssembly `.blend` reader/evaluator and embeddable `
 - **Progressive Fidelity Wave 2 (Milestone 4):**
   - **`bNodeTree` → GLSL ES 3.0 Subset Transpiler** (`UVMap`, `TexCoord`, `Mapping`, `ImageTexture`, `Mix`/`MixRGB`, `ColorRamp`, `Math`, `VectorMath`, `Separate/CombineXYZ`, `Bump`, `NormalMap`, procedural 3D `Noise`, `Voronoi`, `Checker`, `Gradient`).
   - **Armature Skinning & Timeline Animation** (`bArmature`, `bPoseChannel`, `MDeformVert`, classic + Blender 4.4+ layered Actions, GPU LBS skinning, interactive Timeline Playback Bar).
-  - **Optional HTTP Bake Provider (`@blend-viewer/bake-http`)** with stateless headless-Blender worker + SHA-256 disk cache.
+  - **Optional HTTP Bake Provider (`blend-viewer/bake-http`)** with a reference headless-Blender worker (`packages/bake-http`) + SHA-256 disk cache.
 - **Shading, Lighting & Rendering (Milestone 5):**
   - **World Background & IBL Tinting** (`Scene.world` / `ShaderNodeBackground`), **1024×1024 PCF Directional Shadow Mapping** (including GPU-skinned shadow casters), **Clearcoat & Glass/Transmission** on `Principled BSDF`, **Multi-BSDF & Extra Nodes** (`MixShader`, `AddShader`, `Glass`, `Glossy`/`Anisotropic`, `Transparent`, `Translucent`, `LayerWeight`, `Fresnel`, `NewGeometry`, `Wave`, `Brick`, `WhiteNoise`, `AmbientOcclusion`, `VertexColor`, `Attribute`, `NodeGroup`), **Vertex Colors / Color Attributes**, and back-to-front transparent draw sorting.
 - **Geometry & Object Types (Milestone 6):**
@@ -40,7 +40,7 @@ Clean-room, pure-Rust → WebAssembly `.blend` reader/evaluator and embeddable `
 ## Workspace Layout
 
 ```text
-blend-view/
+blend-viewer/
 ├── Cargo.toml                  # Workspace (opt-level="z", lto=true, codegen-units=1)
 ├── crates/
 │   ├── blend-dna/              # Decompression (zstd/gzip), v0/v1 headers, BHead, per-ID DATA table, SDNA, TEST thumbnail
@@ -50,7 +50,7 @@ blend-view/
 │   └── blend-wasm/             # Zero-import wasm32-unknown-unknown C-ABI
 ├── packages/
 │   ├── blend-viewer/           # Publishable `blend-viewer` npm package (Web Component, WebGL2 renderer, `blend-viewer/engine`, `blend-viewer/bake-http`, WASM)
-│   └── bake-http/              # Reference stateless headless-Blender HTTP bake worker + Dockerfile (private)
+│   └── bake-http/              # Reference headless-Blender bake worker + Dockerfile (private; client is `blend-viewer/bake-http`)
 ├── docs/
 │   └── API.md                  # Full TypeScript API, entry points, diagnostics & bundler guide
 ├── fixtures/
