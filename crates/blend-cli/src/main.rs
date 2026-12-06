@@ -223,6 +223,21 @@ const SUPPORTED_MODIFIERS: &[&str] = &[
     "TRIANGULATE",
     "WELD",
     "WEIGHTED_NORMAL",
+    "BOOLEAN",
+    "DECIMATE",
+    "REMESH",
+    "SHRINKWRAP",
+    "CURVE",
+    "LATTICE",
+    "SKIN",
+    "HOOK",
+    "MASK",
+    "BUILD",
+    "WAVE",
+    "MULTIRES",
+    "OCEAN",
+    "MESH_DEFORM",
+    "SURFACE_DEFORM",
 ];
 
 fn expected_skipped_modifiers(meta: &RefMetadata) -> Vec<(&str, &str, &str, usize)> {
@@ -464,6 +479,30 @@ fn cmd_corpus_test(dir: &Path) -> Result<(), String> {
                     .is_some_and(|w| w.env_texture.is_some())
                 {
                     errs.push("expected World with env_texture".into());
+                }
+            }
+            "29_m10_boolean_lattice_curve_ocean" => {
+                if diag.fidelity != blend_scene::Fidelity::Full {
+                    errs.push(format!("expected Full fidelity, got {:?}", diag.fidelity));
+                }
+                if !diag.unsupported_modifiers.is_empty() || !diag.unsupported_object_types.is_empty() {
+                    errs.push(format!(
+                        "expected 0 unsupported modifiers/types, got {}/{}",
+                        diag.unsupported_modifiers.len(),
+                        diag.unsupported_object_types.len()
+                    ));
+                }
+                for req in [
+                    "BoolCarvedCube",
+                    "LatticeBentoCube",
+                    "SkinBranch",
+                    "DecimatedSphere",
+                    "OceanPatch",
+                    "VolumeCloud",
+                ] {
+                    if !eval.manifest.draw_calls.iter().any(|d| d.object_name == req) {
+                        errs.push(format!("missing evaluated draw call for {req}"));
+                    }
                 }
             }
             // All static M0/M1 mesh fixtures: strict < 1e-4 parity with Blender base geometry

@@ -379,7 +379,13 @@ export interface ViewerManifest {
   diagnostics: SceneDiagnostics;
 }
 
+/** Optional user-supplied hook to resolve unpacked external texture/asset paths (e.g. `//textures/albedo.png`). */
+export type AssetResolver = (
+  filepath: string
+) => Promise<Blob | ArrayBuffer | Uint8Array | string | null>;
+
 export interface LoadOptions {
   maxDecompressedBytes?: number;
   maxTriangles?: number;
+  assetResolver?: AssetResolver;
 }

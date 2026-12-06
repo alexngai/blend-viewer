@@ -4,9 +4,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use blend_scene::{MeshData, ModifierSpec, ObjectModifier, UnsupportedModifier};
+use blend_scene::{MeshData, ModifierSpec, ObjectModifier, SceneIR, UnsupportedModifier};
 
 use crate::math::{add3, cross3, dot3, len3, mat4_transform_point, newell_normal, normalize3, sub3};
+use crate::modifiers_m10::{
+    apply_boolean, apply_build, apply_curve_deform, apply_decimate, apply_hook,
+    apply_lattice_deform, apply_mask, apply_ocean, apply_remesh, apply_shrinkwrap, apply_skin,
+    apply_wave,
+};
 
 /// Result of evaluating an object's modifier stack.
 pub struct StackEvalResult {
@@ -22,6 +27,7 @@ pub fn evaluate_modifier_stack(
     object_name: &str,
     base_mesh: &MeshData,
     modifiers: &[ObjectModifier],
+    scene: &SceneIR,
     max_triangles: usize,
 ) -> StackEvalResult {
     if modifiers.is_empty() {
@@ -211,6 +217,178 @@ pub fn evaluate_modifier_stack(
             }
             ModifierSpec::WeightedNormal => {
                 // Area-weighted smooth normals are already computed in pack.rs
+                applied_any = true;
+            }
+            ModifierSpec::Boolean {
+                operation,
+                target_name,
+                target_rel_matrix,
+            } => {
+                apply_boolean(
+                    &mut mesh,
+                    scene,
+                    *operation,
+                    target_name.as_deref(),
+                    target_rel_matrix.as_ref(),
+                );
+                applied_any = true;
+            }
+            ModifierSpec::Decimate {
+                ratio,
+                mode,
+                iterations,
+                ..
+            } => {
+                apply_decimate(&mut mesh, *ratio, *mode, *iterations);
+                applied_any = true;
+            }
+            ModifierSpec::Remesh {
+                mode,
+                voxel_size,
+                octree_depth,
+            } => {
+                apply_remesh(&mut mesh, *mode, *voxel_size, *octree_depth);
+                applied_any = true;
+            }
+            ModifierSpec::Shrinkwrap {
+                target_name,
+                target_rel_matrix,
+                offset,
+                ..
+            } => {
+                apply_shrinkwrap(
+                    &mut mesh,
+                    scene,
+                    target_name.as_deref(),
+                    target_rel_matrix.as_ref(),
+                    *offset,
+                );
+                applied_any = true;
+            }
+            ModifierSpec::Curve {
+                target_name,
+                target_rel_matrix,
+                deform_axis,
+            } => {
+                apply_curve_deform(
+                    &mut mesh,
+                    scene,
+                    target_name.as_deref(),
+                    target_rel_matrix.as_ref(),
+                    *deform_axis,
+                );
+                applied_any = true;
+            }
+            ModifierSpec::Lattice {
+                target_name,
+                target_rel_matrix,
+                strength,
+            } => {
+                apply_lattice_deform(
+                    &mut mesh,
+                    scene,
+                    target_name.as_deref(),
+                    target_rel_matrix.as_ref(),
+                    *strength,
+                );
+                applied_any = true;
+            }
+            ModifierSpec::Skin { branch_smoothing } => {
+                apply_skin(&mut mesh, *branch_smoothing);
+                applied_any = true;
+            }
+            ModifierSpec::Hook {
+                target_rel_matrix,
+                center,
+                falloff,
+                force,
+                vg_name,
+                ..
+            } => {
+                apply_hook(
+                    &mut mesh,
+                    target_rel_matrix.as_ref(),
+                    *center,
+                    *falloff,
+                    *force,
+                    vg_name,
+                );
+                applied_any = true;
+            }
+            ModifierSpec::Mask {
+                vg_name,
+                threshold,
+                invert,
+            } => {
+                apply_mask(&mut mesh, vg_name, *threshold, *invert);
+                applied_any = true;
+            }
+            ModifierSpec::Build {
+                start,
+                length,
+                reversed,
+            } => {
+                apply_build(&mut mesh, scene, *start, *length, *reversed);
+                applied_any = true;
+            }
+            ModifierSpec::Wave {
+                height,
+                width,
+                narrow,
+                speed,
+                time_offset,
+                start_x,
+                start_y,
+                use_x,
+                use_y,
+                cyclic,
+                ..
+            } => {
+                apply_wave(
+                    &mut mesh,
+                    scene,
+                    *height,
+                    *width,
+                    *narrow,
+                    *speed,
+                    *time_offset,
+                    *start_x,
+                    *start_y,
+                    *use_x,
+                    *use_y,
+                    *cyclic,
+                );
+                applied_any = true;
+            }
+            ModifierSpec::Multires { levels } => {
+                if *levels > 0 {
+                    apply_subsurf(&mut mesh, false, *levels, max_triangles);
+                }
+                applied_any = true;
+            }
+            ModifierSpec::Ocean {
+                resolution,
+                size,
+                spatial_size,
+                wave_scale,
+                choppiness,
+                time,
+                generate_geometry,
+            } => {
+                apply_ocean(
+                    &mut mesh,
+                    *resolution,
+                    *size,
+                    *spatial_size,
+                    *wave_scale,
+                    *choppiness,
+                    *time,
+                    *generate_geometry,
+                );
+                applied_any = true;
+            }
+            ModifierSpec::MeshDeform { .. } | ModifierSpec::SurfaceDeform { .. } => {
+                // Evaluated at rest bind pose without halting the modifier stack
                 applied_any = true;
             }
             ModifierSpec::Unsupported { .. } => {

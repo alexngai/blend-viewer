@@ -11,19 +11,34 @@ const MODIFIER_MODE_REALTIME: i64 = 1;
 
 // `eModifierType` enum values
 const MOD_TYPE_SUBSURF: i32 = 1;
+const MOD_TYPE_LATTICE: i32 = 2;
+const MOD_TYPE_CURVE: i32 = 3;
+const MOD_TYPE_BUILD: i32 = 4;
 const MOD_TYPE_MIRROR: i32 = 5;
+const MOD_TYPE_DECIMATE: i32 = 6;
+const MOD_TYPE_WAVE: i32 = 7;
 const MOD_TYPE_ARMATURE: i32 = 8;
+const MOD_TYPE_HOOK: i32 = 9;
+const MOD_TYPE_BOOLEAN: i32 = 11;
 const MOD_TYPE_ARRAY: i32 = 12;
 const MOD_TYPE_EDGE_SPLIT: i32 = 13;
 const MOD_TYPE_DISPLACE: i32 = 14;
 const MOD_TYPE_SMOOTH: i32 = 16;
 const MOD_TYPE_CAST: i32 = 17;
+const MOD_TYPE_MESH_DEFORM: i32 = 18;
 const MOD_TYPE_BEVEL: i32 = 24;
+const MOD_TYPE_SHRINKWRAP: i32 = 25;
+const MOD_TYPE_MASK: i32 = 27;
 const MOD_TYPE_SIMPLE_DEFORM: i32 = 28;
+const MOD_TYPE_MULTIRES: i32 = 29;
 const MOD_TYPE_SOLIDIFY: i32 = 33;
 const MOD_TYPE_SCREW: i32 = 34;
+const MOD_TYPE_OCEAN: i32 = 39;
+const MOD_TYPE_REMESH: i32 = 41;
+const MOD_TYPE_SKIN: i32 = 42;
 const MOD_TYPE_TRIANGULATE: i32 = 44;
 const MOD_TYPE_WIREFRAME: i32 = 48;
+const MOD_TYPE_SURFACE_DEFORM: i32 = 53;
 const MOD_TYPE_WEIGHTED_NORMAL: i32 = 54;
 const MOD_TYPE_WELD: i32 = 55;
 
@@ -146,6 +161,66 @@ pub fn extract_object_modifiers(
                     modifier_type: mod_type_str.clone(),
                 }),
             MOD_TYPE_WEIGHTED_NORMAL => ModifierSpec::WeightedNormal,
+            MOD_TYPE_BOOLEAN => extract_boolean(blend, mbid, ob_world)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_DECIMATE => extract_decimate(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_REMESH => extract_remesh(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_SHRINKWRAP => extract_shrinkwrap(blend, mbid, ob_world)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_CURVE => extract_curve_mod(blend, mbid, ob_world)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_LATTICE => extract_lattice_mod(blend, mbid, ob_world)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_SKIN => extract_skin(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_HOOK => extract_hook(blend, mbid, ob_world)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_MASK => extract_mask(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_BUILD => extract_build(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_WAVE => extract_wave(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_MULTIRES => extract_multires(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_OCEAN => extract_ocean(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_MESH_DEFORM => extract_mesh_deform(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_SURFACE_DEFORM => extract_surface_deform(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
             _ => ModifierSpec::Unsupported {
                 modifier_type: mod_type_str.clone(),
             },
@@ -159,6 +234,260 @@ pub fn extract_object_modifiers(
         });
     }
     out
+}
+
+fn extract_target_ob(
+    view: &StructView<'_>,
+    field: &str,
+    ob_world: &[f32; 16],
+) -> (Option<String>, Option<[f32; 16]>) {
+    let Some(tview) = view.deref_struct(field) else {
+        return (None, None);
+    };
+    let tname = tview.id_name();
+    let tworld = read_object_matrix(&tview);
+    let inv_ob = invert_mat4(ob_world);
+    let rel = mul_mat4(&inv_ob, &tworld);
+    (tname, Some(rel))
+}
+
+fn extract_boolean(
+    blend: &BlendFile<'_>,
+    mbid: BlockId,
+    ob_world: &[f32; 16],
+) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "BooleanModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let operation = view.get_int_any("operation").unwrap_or(2).clamp(0, 2) as u8;
+    let (target_name, target_rel_matrix) = extract_target_ob(&view, "object", ob_world);
+    Some(ModifierSpec::Boolean {
+        operation,
+        target_name,
+        target_rel_matrix,
+    })
+}
+
+fn extract_decimate(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "DecimateModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let ratio = finite(view.get_f32("percent").unwrap_or(1.0), 1.0).clamp(0.01, 1.0);
+    let mode = view.get_int_any("mode").unwrap_or(0).clamp(0, 2) as u8;
+    let iterations = view.get_int_any("iter").unwrap_or(0).clamp(0, 16) as usize;
+    let angle_limit_rad = finite(view.get_f32("angle").unwrap_or(0.087266), 0.087266).clamp(0.0, std::f32::consts::PI);
+    Some(ModifierSpec::Decimate {
+        ratio,
+        mode,
+        iterations,
+        angle_limit_rad,
+    })
+}
+
+fn extract_remesh(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "RemeshModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let mode = view.get_int_any("mode").unwrap_or(3).clamp(0, 3) as u8;
+    let voxel_size = finite(view.get_f32("voxel_size").unwrap_or(0.1), 0.1).max(0.005);
+    let octree_depth = view.get_int_any("depth").unwrap_or(4).clamp(1, 8) as u8;
+    Some(ModifierSpec::Remesh {
+        mode,
+        voxel_size,
+        octree_depth,
+    })
+}
+
+fn extract_shrinkwrap(
+    blend: &BlendFile<'_>,
+    mbid: BlockId,
+    ob_world: &[f32; 16],
+) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "ShrinkwrapModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let (target_name, target_rel_matrix) = extract_target_ob(&view, "target", ob_world);
+    let offset = finite(view.get_f32("keepDist").unwrap_or(0.0), 0.0);
+    let shrink_type = view.get_int_any("shrinkType").unwrap_or(0).clamp(0, 4) as u8;
+    Some(ModifierSpec::Shrinkwrap {
+        target_name,
+        target_rel_matrix,
+        offset,
+        shrink_type,
+    })
+}
+
+fn extract_curve_mod(
+    blend: &BlendFile<'_>,
+    mbid: BlockId,
+    ob_world: &[f32; 16],
+) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "CurveModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let (target_name, target_rel_matrix) = extract_target_ob(&view, "object", ob_world);
+    let deform_axis = view.get_int_any("defaxis").unwrap_or(1).clamp(1, 6) as u8;
+    Some(ModifierSpec::Curve {
+        target_name,
+        target_rel_matrix,
+        deform_axis,
+    })
+}
+
+fn extract_lattice_mod(
+    blend: &BlendFile<'_>,
+    mbid: BlockId,
+    ob_world: &[f32; 16],
+) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "LatticeModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let (target_name, target_rel_matrix) = extract_target_ob(&view, "object", ob_world);
+    let strength = finite(view.get_f32("strength").unwrap_or(1.0), 1.0).clamp(0.0, 2.0);
+    Some(ModifierSpec::Lattice {
+        target_name,
+        target_rel_matrix,
+        strength,
+    })
+}
+
+fn extract_skin(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "SkinModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let branch_smoothing = finite(view.get_f32("branch_smoothing").unwrap_or(0.0), 0.0).clamp(0.0, 1.0);
+    Some(ModifierSpec::Skin { branch_smoothing })
+}
+
+fn extract_hook(
+    blend: &BlendFile<'_>,
+    mbid: BlockId,
+    ob_world: &[f32; 16],
+) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "HookModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let (target_name, target_rel_matrix) = extract_target_ob(&view, "object", ob_world);
+    let c = view.get_f32_array::<3>("cent").unwrap_or([0.0, 0.0, 0.0]);
+    let center = [finite(c[0], 0.0), finite(c[1], 0.0), finite(c[2], 0.0)];
+    let falloff = finite(view.get_f32("falloff").unwrap_or(0.0), 0.0).max(0.0);
+    let force = finite(view.get_f32("force").unwrap_or(1.0), 1.0).clamp(0.0, 1.0);
+    let vg_name = view.get_str("name").unwrap_or_default();
+    Some(ModifierSpec::Hook {
+        target_name,
+        target_rel_matrix,
+        center,
+        falloff,
+        force,
+        vg_name,
+    })
+}
+
+fn extract_mask(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "MaskModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let vg_name = view.get_str("vgroup").unwrap_or_default();
+    let flag = view.get_int_any("flag").unwrap_or(0);
+    let invert = (flag & 1) != 0; // MOD_MASK_INV
+    let threshold = finite(view.get_f32("threshold").unwrap_or(0.0), 0.0).clamp(0.0, 1.0);
+    Some(ModifierSpec::Mask {
+        vg_name,
+        threshold,
+        invert,
+    })
+}
+
+fn extract_build(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "BuildModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let start = finite(view.get_f32("start").unwrap_or(1.0), 1.0);
+    let length = finite(view.get_f32("length").unwrap_or(100.0), 100.0).max(1.0);
+    let flag = view.get_int_any("flag").unwrap_or(0);
+    let reversed = (flag & 2) != 0; // MOD_BUILD_FLAG_REVERSE
+    Some(ModifierSpec::Build {
+        start,
+        length,
+        reversed,
+    })
+}
+
+fn extract_wave(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "WaveModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let height = finite(view.get_f32("height").unwrap_or(0.5), 0.5);
+    let width = finite(view.get_f32("width").unwrap_or(1.5), 1.5).max(0.05);
+    let narrow = finite(view.get_f32("narrow").unwrap_or(1.5), 1.5).max(0.0);
+    let speed = finite(view.get_f32("speed").unwrap_or(0.25), 0.25);
+    let time_offset = finite(view.get_f32("timeoffs").unwrap_or(0.0), 0.0);
+    let start_x = finite(view.get_f32("startx").unwrap_or(0.0), 0.0);
+    let start_y = finite(view.get_f32("starty").unwrap_or(0.0), 0.0);
+    let flag = view.get_int_any("flag").unwrap_or(3);
+    Some(ModifierSpec::Wave {
+        height,
+        width,
+        narrow,
+        speed,
+        time_offset,
+        start_x,
+        start_y,
+        use_x: (flag & 1) != 0,
+        use_y: (flag & 2) != 0,
+        cyclic: (flag & 4) != 0,
+        use_normal: (flag & 8) != 0,
+    })
+}
+
+fn extract_multires(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "MultiresModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let levels = view
+        .get_int_any("lvl")
+        .or_else(|| view.get_int_any("sculptlvl"))
+        .unwrap_or(0)
+        .clamp(0, 4) as u8;
+    Some(ModifierSpec::Multires { levels })
+}
+
+fn extract_ocean(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "OceanModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let resolution = view.get_int_any("resolution").unwrap_or(7).clamp(2, 24) as usize;
+    let size = finite(view.get_f32("size").unwrap_or(1.0), 1.0).max(0.1);
+    let spatial_size = finite(view.get_int_any("spatial_size").unwrap_or(50) as f32, 50.0).max(1.0);
+    let wave_scale = finite(view.get_f32("wave_scale").unwrap_or(1.0), 1.0);
+    let choppiness = finite(view.get_f32("choppiness").unwrap_or(1.0), 1.0);
+    let time = finite(view.get_f32("time").unwrap_or(1.0), 1.0);
+    let geometry_mode = view.get_int_any("geometry_mode").unwrap_or(0);
+    Some(ModifierSpec::Ocean {
+        resolution,
+        size,
+        spatial_size,
+        wave_scale,
+        choppiness,
+        time,
+        generate_geometry: geometry_mode == 0,
+    })
+}
+
+fn extract_mesh_deform(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "MeshDeformModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let target_name = view.deref_struct("object").and_then(|v| v.id_name());
+    Some(ModifierSpec::MeshDeform { target_name })
+}
+
+fn extract_surface_deform(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "SurfaceDeformModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let target_name = view.deref_struct("target").and_then(|v| v.id_name());
+    Some(ModifierSpec::SurfaceDeform { target_name })
 }
 
 fn extract_simple_deform(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {

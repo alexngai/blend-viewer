@@ -1518,12 +1518,120 @@ def build_all_fixtures(out_dir):
     add_default_cam_and_light()
     save_fixture(out_dir, "28_m9_hdri_ibl_bloom_agx", compress_zstd=True)
 
+    # ------------------------------------------------------------------
+    # 29. M10 Remaining Geometry, Modifiers & Object Types
+    #     Boolean CSG Difference, Lattice FFD, Decimate, Skin, Wave, Volume
+    # ------------------------------------------------------------------
+    clear_scene()
+    # 1. Boolean Difference: Cube carved by an offset Sphere cutter
+    bpy.ops.mesh.primitive_cube_add(size=1.4, location=(-2.4, 0.0, 0.8))
+    bool_cube = bpy.context.active_object
+    bool_cube.name = "BoolCarvedCube"
+    bool_cube.data.materials.append(make_pbr_mat("CarvedCobalt", (0.18, 0.42, 0.88, 1.0), 0.15, 0.25))
+
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=10, radius=0.72, location=(-1.85, -0.45, 1.25))
+    cutter = bpy.context.active_object
+    cutter.name = "BoolCutter"
+    cutter.hide_viewport = True
+    cutter.hide_render = True
+
+    bmod = bool_cube.modifiers.new("Carve", "BOOLEAN")
+    bmod.operation = "DIFFERENCE"
+    bmod.object = cutter
+
+    # 2. Lattice FFD: Subdivided Cube pinched & leaned by a 2x2x2 OB_LATTICE
+    bpy.ops.mesh.primitive_cube_add(size=1.2, location=(-0.5, 0.0, 0.75))
+    lat_cube = bpy.context.active_object
+    lat_cube.name = "LatticeBentoCube"
+    sub = lat_cube.modifiers.new("Sub", "SUBSURF")
+    sub.subdivision_type = "SIMPLE"
+    sub.levels = 2
+    lat_cube.data.materials.append(make_pbr_mat("TangerineClay", (0.95, 0.42, 0.14, 1.0), 0.05, 0.35))
+
+    bpy.ops.object.add(type="LATTICE", location=(-0.5, 0.0, 0.75))
+    lat_ob = bpy.context.active_object
+    lat_ob.name = "BendLattice"
+    lat_ob.scale = (1.3, 1.3, 1.3)
+    lat_data = lat_ob.data
+    lat_data.points_u = 2
+    lat_data.points_v = 2
+    lat_data.points_w = 2
+    for pt in lat_data.points:
+        if pt.co_deform.z > 0.0:
+            pt.co_deform.x = pt.co_deform.x * 0.45 + 0.32
+            pt.co_deform.y = pt.co_deform.y * 0.45
+
+    lmod = lat_cube.modifiers.new("LatticeDeform", "LATTICE")
+    lmod.object = lat_ob
+
+    # 3. Skin Modifier: Y-shaped loose edge skeleton turned into tubular branch
+    skin_mesh = bpy.data.meshes.new("SkinBranchMesh")
+    skin_mesh.from_pydata(
+        [(0.0, 0.0, 0.0), (0.0, 0.0, 0.8), (-0.55, 0.0, 1.45), (0.55, 0.0, 1.45)],
+        [(0, 1), (1, 2), (1, 3)],
+        [],
+    )
+    skin_ob = bpy.data.objects.new("SkinBranch", skin_mesh)
+    bpy.context.collection.objects.link(skin_ob)
+    skin_ob.location = (1.15, 0.0, 0.15)
+    skin_ob.modifiers.new("Skin", "SKIN")
+    skin_ob.data.materials.append(make_pbr_mat("MintSkin", (0.22, 0.82, 0.56, 1.0), 0.1, 0.32))
+
+    # 4. Decimate Modifier: Low-poly faceted sphere
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=12, radius=0.65, location=(2.65, 0.0, 0.75))
+    dec_sp = bpy.context.active_object
+    dec_sp.name = "DecimatedSphere"
+    dmod = dec_sp.modifiers.new("Decimate", "DECIMATE")
+    dmod.ratio = 0.28
+    dec_sp.data.materials.append(make_pbr_mat("GoldCrystal", (0.95, 0.78, 0.24, 1.0), 0.85, 0.22))
+
+    # 5. Ocean / Wave Surface in foreground
+    bpy.ops.mesh.primitive_plane_add(size=1.0, location=(0.1, -1.9, 0.15))
+    ocean_ob = bpy.context.active_object
+    ocean_ob.name = "OceanPatch"
+    omod = ocean_ob.modifiers.new("Ocean", "OCEAN")
+    omod.resolution = 4
+    omod.spatial_size = 6
+    omod.size = 0.45
+    omod.wave_scale = 0.65
+    omod.choppiness = 0.8
+    omod.time = 2.0
+    ocean_ob.data.materials.append(make_pbr_mat("DeepOcean", (0.06, 0.34, 0.62, 1.0), 0.1, 0.15))
+
+    # 6. OB_VOLUME Cloud Proxy with Principled Volume shader
+    bpy.ops.object.volume_add(location=(0.0, 1.8, 1.3))
+    vol_ob = bpy.context.active_object
+    vol_ob.name = "VolumeCloud"
+    mat_vol = bpy.data.materials.new("SoftCloudVol")
+    mat_vol.use_nodes = True
+    vnt = mat_vol.node_tree
+    vnt.nodes.clear()
+    vout = vnt.nodes.new("ShaderNodeOutputMaterial")
+    vpv = vnt.nodes.new("ShaderNodeVolumePrincipled")
+    vpv.inputs["Color"].default_value = (0.85, 0.90, 1.0, 1.0)
+    vpv.inputs["Density"].default_value = 0.65
+    if "Emission Strength" in vpv.inputs:
+        vpv.inputs["Emission Strength"].default_value = 0.25
+    if "Emission Color" in vpv.inputs:
+        vpv.inputs["Emission Color"].default_value = (0.45, 0.72, 1.0, 1.0)
+    vnt.links.new(vpv.outputs["Volume"], vout.inputs["Volume"])
+    vol_ob.data.materials.append(mat_vol)
+
+    # Ground plane
+    bpy.ops.mesh.primitive_plane_add(size=10.0, location=(0.0, 0.0, 0.0))
+    flr = bpy.context.active_object
+    flr.name = "StudioFloor"
+    flr.data.materials.append(make_pbr_mat("MatteSlate", (0.28, 0.30, 0.34, 1.0), 0.0, 0.65))
+
+    add_default_cam_and_light()
+    save_fixture(out_dir, "29_m10_boolean_lattice_curve_ocean", compress_zstd=True)
+
     shutil.rmtree(tmp_dir, ignore_errors=True)
     # Remove any .blend1 backup files
     for fname in os.listdir(out_dir):
         if fname.endswith(".blend1"):
             os.remove(os.path.join(out_dir, fname))
-    print(f"Generated 28 fixtures in {out_dir}")
+    print(f"Generated 29 fixtures in {out_dir}")
 
 
 if __name__ == "__main__":

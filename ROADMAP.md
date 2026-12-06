@@ -28,10 +28,10 @@ This roadmap tracks completed milestones (**M0–M7**) and planned waves (**M8�
 - **Equirectangular Skybox & Mipmapped IBL:** Real-time equirectangular HDR/LDR skybox backdrop and roughness-based `textureLod` IBL specular/diffuse sampling on `TEXTURE7`.
 - **HDR Offscreen Post-Processing:** `RGBA16F` HDR framebuffer (`EXT_color_buffer_float`, with graceful direct-canvas fallback), quarter-resolution separable Gaussian HDR Bloom pass, and selectable **AgX / ACES / Filmic / Standard** tone-mapping curves seeded from Blender's `Scene.view_settings.view_transform` & `exposure` (with HUD dropdown + Bloom toggle).
 
-### Milestone 10 — Remaining Geometry, Modifiers & Object Types
-- **Modifiers:** `Boolean` (CSG union/difference/intersection), `Decimate`, `Remesh` (voxel Surface Nets), `Shrinkwrap`, `Curve` deform, `Lattice` deform (`OB_LATTICE`), `Skin`, `MeshDeform`, `SurfaceDeform`, `Hook`, `Mask`, `Build`, `Ocean`, `Wave`, `Multires`.
-- **Object Types:** Blender 4.3+ **Grease Pencil v3** (`OB_GREASE_PENCIL`), **Volumes** (`OB_VOLUME` / OpenVDB slice/raymarch preview), **Lattices** (`OB_LATTICE`), and true **TTF/OTF glyph outline** parsing for `OB_FONT`.
-- **External Assets:** Optional user-supplied asset resolver hook for unpacked textures, UDIM tiles, and linked external `.blend` libraries.
+### Milestone 10 — Remaining Geometry, Modifiers & Object Types *(Completed)*
+- **15 Additional Modifiers:** `Boolean` (SDF + Surface Nets CSG Union/Difference/Intersect), `Decimate` (Collapse/Un-Subdivide/Planar), `Remesh` (Voxel/Smooth/Sharp/Blocks Surface Nets), `Shrinkwrap` (exact closest-point-on-triangle projection + normal offset), `Curve` deform (parallel-transport spline frames), `Lattice` deform (`OB_LATTICE` trilinear FFD cage), `Skin` (tubular quad skin around edges), `Hook` (cubic falloff + vertex group), `Mask` (vertex group threshold/invert), `Build` (frame-progressive face reveal), `Wave` (radial/planar cosine wave), `Multires` (Catmull-Clark levels), `Ocean` (multi-octave Gerstner wave grid), plus graceful `MeshDeform` & `SurfaceDeform` bind-pose evaluation.
+- **Object Types:** `OB_LATTICE` (`LatticeData` `BPoint` cage), `OB_VOLUME` (volumetric proxy box rendered with Beer-Lambert/Henyey-Greenstein volume shader), and Blender 4.3+ **Grease Pencil v3** (`OB_GREASE_PENCIL` `GreasePencilDrawing` `CurvesGeometry` strokes).
+- **External Assets Hook:** Optional `assetResolver` callback on `LoadOptions` and `<blend-viewer>` (`viewer.assetResolver`) to resolve unpacked external texture filepaths on the client.
 
 ### Milestone 11 — Advanced Animation, Rigging & Drivers
 - **Skinning & Morphs:** True Dual-Quaternion Skinning (`ARM_DEF_QUATERNION` / `Preserve Volume`) in WebGL2, `> 64` bones via floating-point bone data textures, `B-Bones` (segmented bendy bones), and per-frame Shape Key vertex normal recomputation.

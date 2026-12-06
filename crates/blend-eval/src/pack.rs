@@ -15,7 +15,7 @@ use serde::Serialize;
 use crate::curve_eval::{evaluate_curve, evaluate_font};
 use crate::extra_geo_eval::{
     evaluate_gpencil, evaluate_hair_curves, evaluate_metaball, evaluate_pointcloud,
-    evaluate_surface,
+    evaluate_surface, evaluate_volume,
 };
 use crate::math::{
     add3, camera_matrix_zup_to_yup, len3, mat4_det3, mat4_mul, mat4_transform_point,
@@ -299,6 +299,10 @@ impl<'a> PackState<'a> {
             let gp = self.scene.gpencils.get(gpi)?;
             return Some((evaluate_gpencil(gp), true));
         }
+        if let Some(vi) = obj.volume_index {
+            let vol = self.scene.volumes.get(vi)?;
+            return Some((evaluate_volume(vol), true));
+        }
         None
     }
 
@@ -362,7 +366,7 @@ impl<'a> PackState<'a> {
                 }
                 return Some((self.cached_font_prims[&fi].clone(), mats, None));
             }
-            // Extra geometry types (MetaBall, Surface, PointCloud, HairCurves, GreasePencil)
+            // Extra geometry types (MetaBall, Surface, PointCloud, HairCurves, GreasePencil, Volume)
             if let Some((extra_mesh, _)) = self.get_base_datablock_mesh(obj) {
                 let mats = extra_mesh.materials.clone();
                 let prims = evaluate_mesh_to_arena(
@@ -384,6 +388,7 @@ impl<'a> PackState<'a> {
             &obj.name,
             &base_mesh,
             &obj.modifiers,
+            self.scene,
             self.options.max_triangles,
         );
         if !stack_res.skipped.is_empty() {

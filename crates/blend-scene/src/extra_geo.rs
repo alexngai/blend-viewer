@@ -5,8 +5,8 @@
 use blend_dna::{BlendFile, BlockId, StructView};
 
 use crate::ir::{
-    GreasePencilData, GreasePencilStroke, HairCurvesData, MetaBallData, MetaElemData,
-    NurbsSurfacePatch, PointCloudData, SurfaceData,
+    GreasePencilData, GreasePencilStroke, HairCurvesData, LatticeData, MetaBallData, MetaElemData,
+    NurbsSurfacePatch, PointCloudData, SurfaceData, VolumeData,
 };
 use crate::mesh::extract_material_slots;
 
@@ -259,6 +259,144 @@ pub fn extract_gpencil(
     Some(GreasePencilData {
         name,
         strokes,
+        materials,
+    })
+}
+
+/// Extracts a Blender 4.3+ Grease Pencil v3 (`OB_GREASE_PENCIL` / `GreasePencil`) datablock.
+pub fn extract_gpencil_v3(
+    blend: &BlendFile<'_>,
+    bid: BlockId,
+    mat_resolver: &mut dyn FnMut(BlockId) -> usize,
+) -> Option<GreasePencilData> {
+    let view = blend.block_view(bid)?;
+    let name = view.id_name().unwrap_or_else(|| "GreasePencil".to_string());
+    let materials = extract_material_slots(blend, &view, mat_resolver);
+    let mut strokes = Vec::new();
+
+    let drawing_num = view.get_int_any("drawing_array_num").unwrap_or(0).clamp(0, 64) as usize;
+    if let Some(arr_bid) = view.deref_block("drawing_array") {
+        let ptr_size = blend.header().pointer_size;
+        let raw = blend.block_data(arr_bid);
+        let h = blend.header();
+        for di in 0..drawing_num {
+            let off = di * ptr_size;
+            if off + ptr_size > raw.len() {
+                break;
+            }
+            let ptr = h.read_ptr(&raw[off..off + ptr_size]);
+            let Some(draw_bid) = blend.resolve_ptr(Some(bid), ptr) else {
+                continue;
+            };
+            let Some(dview) = blend
+                .block_view_as(draw_bid, "GreasePencilDrawing", 0)
+                .or_else(|| blend.block_view(draw_bid))
+            else {
+                continue;
+            };
+            let Some(geom) = dview.sub_struct("geometry") else {
+                continue;
+            };
+            let point_num = geom.get_int_any("point_size").unwrap_or(0).clamp(0, 200_000) as usize;
+            let curve_num = geom.get_int_any("curve_size").unwrap_or(0).clamp(0, 50_000) as usize;
+            let (positions, radii) = read_customdata_pos_radius(blend, &geom, "point_data", point_num);
+            if positions.len() < 2 {
+                continue;
+            }
+            let offsets = geom
+                .deref_block("curve_offsets")
+                .map(|cbid| {
+                    blend
+                        .block_i32s(cbid)
+                        .into_iter()
+                        .take(curve_num + 1)
+                        .map(|v| v.max(0) as usize)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if offsets.len() >= 2 {
+                for ci in 0..(offsets.len() - 1) {
+                    let s = offsets[ci].min(positions.len());
+                    let e = offsets[ci + 1].min(positions.len());
+                    if e > s + 1 {
+                        strokes.push(GreasePencilStroke {
+                            points: positions[s..e].to_vec(),
+                            radii: radii[s..e].to_vec(),
+                            cyclic: false,
+                            material_slot: 0,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Some(GreasePencilData {
+        name,
+        strokes,
+        materials,
+    })
+}
+
+/// Extracts an `OB_LATTICE` (`Lattice`) datablock's control point grid.
+pub fn extract_lattice(blend: &BlendFile<'_>, bid: BlockId) -> Option<LatticeData> {
+    let view = blend.block_view(bid)?;
+    let name = view.id_name().unwrap_or_else(|| "Lattice".to_string());
+    let pntsu = view.get_int_any("pntsu").unwrap_or(2).clamp(1, 64) as usize;
+    let pntsv = view.get_int_any("pntsv").unwrap_or(2).clamp(1, 64) as usize;
+    let pntsw = view.get_int_any("pntsw").unwrap_or(2).clamp(1, 64) as usize;
+    let total = pntsu * pntsv * pntsw;
+    let mut points = Vec::with_capacity(total);
+
+    if let Some(def_bid) = view.deref_block("def") {
+        for i in 0..total {
+            if let Some(bp) = blend
+                .block_view_at(def_bid, i)
+                .or_else(|| blend.block_view_as(def_bid, "BPoint", i))
+            {
+                let v = bp.get_f32_array::<3>("vec").unwrap_or([0.0, 0.0, 0.0]);
+                points.push([finite(v[0], 0.0), finite(v[1], 0.0), finite(v[2], 0.0)]);
+            }
+        }
+    }
+
+    // Fallback to uniform rest grid in [-0.5, 0.5]^3 if def block missing
+    if points.len() < total {
+        points.clear();
+        for w in 0..pntsw {
+            let fz = if pntsw > 1 { w as f32 / (pntsw - 1) as f32 - 0.5 } else { 0.0 };
+            for v in 0..pntsv {
+                let fy = if pntsv > 1 { v as f32 / (pntsv - 1) as f32 - 0.5 } else { 0.0 };
+                for u in 0..pntsu {
+                    let fx = if pntsu > 1 { u as f32 / (pntsu - 1) as f32 - 0.5 } else { 0.0 };
+                    points.push([fx, fy, fz]);
+                }
+            }
+        }
+    }
+
+    Some(LatticeData {
+        name,
+        pntsu,
+        pntsv,
+        pntsw,
+        points,
+    })
+}
+
+/// Extracts an `OB_VOLUME` (`Volume`) datablock.
+pub fn extract_volume(
+    blend: &BlendFile<'_>,
+    bid: BlockId,
+    mat_resolver: &mut dyn FnMut(BlockId) -> usize,
+) -> Option<VolumeData> {
+    let view = blend.block_view(bid)?;
+    let name = view.id_name().unwrap_or_else(|| "Volume".to_string());
+    let filepath = view.get_str("filepath").unwrap_or_default();
+    let materials = extract_material_slots(blend, &view, mat_resolver);
+    Some(VolumeData {
+        name,
+        filepath,
         materials,
     })
 }

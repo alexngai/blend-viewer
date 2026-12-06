@@ -7,6 +7,7 @@ pub mod extra_geo_eval;
 pub mod glb;
 pub mod math;
 pub mod modifiers;
+pub mod modifiers_m10;
 pub mod pack;
 pub mod triangulate;
 

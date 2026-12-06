@@ -52,6 +52,7 @@ export class BlendViewerElement extends BaseElement {
   private currentSession: LoadedBlendSession | null = null;
   private currentSource: ArrayBuffer | string | null = null;
   private _bakeProvider: BakeProvider = new NoopBakeProvider();
+  private _assetResolver: ((filepath: string) => Promise<Blob | ArrayBuffer | Uint8Array | string | null>) | null = null;
   private isBaked = false;
 
   // HUD elements
@@ -93,6 +94,17 @@ export class BlendViewerElement extends BaseElement {
     if (this.hasAttribute("auto-bake") && this.currentSession && !this.isBaked) {
       void this.maybeAutoBake();
     }
+  }
+
+  get assetResolver(): ((filepath: string) => Promise<Blob | ArrayBuffer | Uint8Array | string | null>) | null {
+    return this._assetResolver;
+  }
+
+  set assetResolver(
+    resolver: ((filepath: string) => Promise<Blob | ArrayBuffer | Uint8Array | string | null>) | null
+  ) {
+    this._assetResolver = resolver;
+    this.renderer?.setAssetResolver(resolver);
   }
 
   get manifest(): ViewerManifest | null {
@@ -184,6 +196,12 @@ export class BlendViewerElement extends BaseElement {
       this.isBaked = false;
       this.emptyHintEl.style.display = "none";
 
+      if (options?.assetResolver) {
+        this._assetResolver = options.assetResolver;
+        this.renderer?.setAssetResolver(options.assetResolver);
+      } else if (this._assetResolver) {
+        this.renderer?.setAssetResolver(this._assetResolver);
+      }
       const resolvedShading = this.resolveShading(session.manifest);
       this.renderer?.loadSession(session, resolvedShading);
       this.applyCameraAttribute(session.manifest);

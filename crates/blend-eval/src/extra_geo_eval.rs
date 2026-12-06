@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use blend_scene::{
     GreasePencilData, HairCurvesData, MeshData, MetaBallData, MetaElemData, PointCloudData,
-    SurfaceData,
+    SurfaceData, VolumeData,
 };
 
 use crate::math::{cross3, normalize3, sub3};
@@ -82,7 +82,36 @@ pub fn evaluate_metaball(mb: &MetaBallData) -> MeshData {
         }
     }
 
-    // 2. Surface Nets: one vertex per sign-changing voxel cell positioned at mean edge crossings
+    surface_nets_from_field(
+        &field,
+        nx,
+        ny,
+        nz,
+        [ox, oy, oz],
+        step,
+        &mb.name,
+        mb.materials.clone(),
+        false,
+    )
+}
+
+/// Clean-room Surface Nets isosurface polygonizer (`field > 0` = inside, `field <= 0` = outside).
+/// Shared by MetaBalls, Voxel Remesh, and SDF Boolean CSG modifiers.
+#[allow(clippy::too_many_arguments)]
+pub fn surface_nets_from_field(
+    field: &[f32],
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    origin: [f32; 3],
+    step: f32,
+    name: &str,
+    materials: Vec<Option<usize>>,
+    flat_shaded: bool,
+) -> MeshData {
+    let idx = |x: usize, y: usize, z: usize| (z * ny + y) * nx + x;
+    let [ox, oy, oz] = origin;
+
     const CUBE_EDGES: [(usize, usize); 12] = [
         (0, 1), (2, 3), (4, 5), (6, 7),
         (0, 2), (1, 3), (4, 6), (5, 7),
@@ -139,7 +168,6 @@ pub fn evaluate_metaball(mb: &MetaBallData) -> MeshData {
         }
     }
 
-    // 3. Emit one quad for every interior grid edge with a sign change
     let mut face_offsets = vec![0u32];
     let mut corner_verts = Vec::new();
     let mut face_sharp = Vec::new();
@@ -152,7 +180,7 @@ pub fn evaluate_metaball(mb: &MetaBallData) -> MeshData {
             corner_verts.extend_from_slice(&[a, b, c, d]);
         }
         face_offsets.push(corner_verts.len() as u32);
-        face_sharp.push(false);
+        face_sharp.push(flat_shaded);
         face_material_indices.push(0);
     };
 
@@ -160,7 +188,6 @@ pub fn evaluate_metaball(mb: &MetaBallData) -> MeshData {
         for y in 1..(ny - 1) {
             for x in 1..(nx - 1) {
                 let v0 = field[idx(x, y, z)];
-                // Edge along +X: shared by 4 cells in YZ plane
                 let vx = field[idx(x + 1, y, z)];
                 if (v0 > 0.0) != (vx > 0.0) {
                     if let (Some(&c0), Some(&c1), Some(&c2), Some(&c3)) = (
@@ -172,7 +199,6 @@ pub fn evaluate_metaball(mb: &MetaBallData) -> MeshData {
                         push_quad(c0, c1, c2, c3, v0 < 0.0);
                     }
                 }
-                // Edge along +Y: shared by 4 cells in XZ plane
                 let vy = field[idx(x, y + 1, z)];
                 if (v0 > 0.0) != (vy > 0.0) {
                     if let (Some(&c0), Some(&c1), Some(&c2), Some(&c3)) = (
@@ -184,7 +210,6 @@ pub fn evaluate_metaball(mb: &MetaBallData) -> MeshData {
                         push_quad(c0, c1, c2, c3, v0 < 0.0);
                     }
                 }
-                // Edge along +Z: shared by 4 cells in XY plane
                 let vz = field[idx(x, y, z + 1)];
                 if (v0 > 0.0) != (vz > 0.0) {
                     if let (Some(&c0), Some(&c1), Some(&c2), Some(&c3)) = (
@@ -201,7 +226,7 @@ pub fn evaluate_metaball(mb: &MetaBallData) -> MeshData {
     }
 
     MeshData {
-        name: mb.name.clone(),
+        name: name.to_string(),
         positions,
         face_offsets,
         corner_verts,
@@ -209,7 +234,53 @@ pub fn evaluate_metaball(mb: &MetaBallData) -> MeshData {
         corner_colors: None,
         face_sharp,
         face_material_indices,
-        materials: mb.materials.clone(),
+        materials,
+        mesh_era: 2,
+        vertex_group_names: Vec::new(),
+        deform_weights: Vec::new(),
+        edges: Vec::new(),
+        shape_keys: Vec::new(),
+    }
+}
+
+/// Evaluates an `OB_VOLUME` datablock into a volumetric bounding-box proxy mesh
+/// rendered with the Beer-Lambert / Henyey-Greenstein volume shader.
+pub fn evaluate_volume(vol: &VolumeData) -> MeshData {
+    let h = 0.75f32;
+    let positions = vec![
+        [-h, -h, -h],
+        [h, -h, -h],
+        [h, h, -h],
+        [-h, h, -h],
+        [-h, -h, h],
+        [h, -h, h],
+        [h, h, h],
+        [-h, h, h],
+    ];
+    let faces: [[u32; 4]; 6] = [
+        [0, 3, 2, 1],
+        [4, 5, 6, 7],
+        [0, 1, 5, 4],
+        [2, 3, 7, 6],
+        [1, 2, 6, 5],
+        [3, 0, 4, 7],
+    ];
+    let mut face_offsets = vec![0u32];
+    let mut corner_verts = Vec::with_capacity(24);
+    for f in &faces {
+        corner_verts.extend_from_slice(f);
+        face_offsets.push(corner_verts.len() as u32);
+    }
+    MeshData {
+        name: vol.name.clone(),
+        positions,
+        face_offsets,
+        corner_verts,
+        corner_uvs: None,
+        corner_colors: None,
+        face_sharp: vec![true; 6],
+        face_material_indices: vec![0; 6],
+        materials: vol.materials.clone(),
         mesh_era: 2,
         vertex_group_names: Vec::new(),
         deform_weights: Vec::new(),

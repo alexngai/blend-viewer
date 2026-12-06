@@ -83,6 +83,8 @@ pub enum ObjectKind {
     PointCloud,
     HairCurves,
     GreasePencil,
+    Lattice,
+    Volume,
     Armature,
     Camera,
     Light,
@@ -200,6 +202,94 @@ pub enum ModifierSpec {
         merge_dist: f32,
     },
     WeightedNormal,
+    Boolean {
+        /// `0` = Intersect, `1` = Union, `2` = Difference.
+        operation: u8,
+        target_name: Option<String>,
+        target_rel_matrix: Option<[f32; 16]>,
+    },
+    Decimate {
+        ratio: f32,
+        /// `0` = Collapse, `1` = Un-Subdivide, `2` = Planar.
+        mode: u8,
+        iterations: usize,
+        angle_limit_rad: f32,
+    },
+    Remesh {
+        /// `0` = Blocks, `1` = Smooth, `2` = Sharp, `3` = Voxel.
+        mode: u8,
+        voxel_size: f32,
+        octree_depth: u8,
+    },
+    Shrinkwrap {
+        target_name: Option<String>,
+        target_rel_matrix: Option<[f32; 16]>,
+        offset: f32,
+        shrink_type: u8,
+    },
+    Curve {
+        target_name: Option<String>,
+        target_rel_matrix: Option<[f32; 16]>,
+        /// `1`=+X, `2`=+Y, `3`=+Z, `4`=-X, `5`=-Y, `6`=-Z.
+        deform_axis: u8,
+    },
+    Lattice {
+        target_name: Option<String>,
+        target_rel_matrix: Option<[f32; 16]>,
+        strength: f32,
+    },
+    Skin {
+        branch_smoothing: f32,
+    },
+    Hook {
+        target_name: Option<String>,
+        target_rel_matrix: Option<[f32; 16]>,
+        center: [f32; 3],
+        falloff: f32,
+        force: f32,
+        vg_name: String,
+    },
+    Mask {
+        vg_name: String,
+        threshold: f32,
+        invert: bool,
+    },
+    Build {
+        start: f32,
+        length: f32,
+        reversed: bool,
+    },
+    Wave {
+        height: f32,
+        width: f32,
+        narrow: f32,
+        speed: f32,
+        time_offset: f32,
+        start_x: f32,
+        start_y: f32,
+        use_x: bool,
+        use_y: bool,
+        cyclic: bool,
+        use_normal: bool,
+    },
+    Multires {
+        levels: u8,
+    },
+    Ocean {
+        resolution: usize,
+        size: f32,
+        spatial_size: f32,
+        wave_scale: f32,
+        choppiness: f32,
+        time: f32,
+        generate_geometry: bool,
+    },
+    MeshDeform {
+        target_name: Option<String>,
+    },
+    SurfaceDeform {
+        target_name: Option<String>,
+    },
     Unsupported {
         modifier_type: String,
     },
@@ -456,6 +546,8 @@ pub struct SceneObject {
     pub pointcloud_index: Option<usize>,
     pub hair_curves_index: Option<usize>,
     pub gpencil_index: Option<usize>,
+    pub lattice_index: Option<usize>,
+    pub volume_index: Option<usize>,
     pub camera_index: Option<usize>,
     pub light_index: Option<usize>,
     /// Per-object material slot overrides (if present, overrides datablock materials).
@@ -856,6 +948,25 @@ pub struct GreasePencilData {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LatticeData {
+    pub name: String,
+    pub pntsu: usize,
+    pub pntsv: usize,
+    pub pntsw: usize,
+    /// Control point positions in `(w * pntsv + v) * pntsu + u` order (Blender lattice local space).
+    pub points: Vec<[f32; 3]>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VolumeData {
+    pub name: String,
+    pub filepath: String,
+    pub materials: Vec<Option<usize>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorldData {
     pub name: String,
     pub color: [f32; 3],
@@ -893,6 +1004,8 @@ pub struct SceneIR {
     pub pointclouds: Vec<PointCloudData>,
     pub hair_curves: Vec<HairCurvesData>,
     pub gpencils: Vec<GreasePencilData>,
+    pub lattices: Vec<LatticeData>,
+    pub volumes: Vec<VolumeData>,
     pub materials: Vec<MaterialData>,
     pub packed_images: Vec<PackedImageData>,
     pub cameras: Vec<CameraData>,

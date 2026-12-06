@@ -208,6 +208,7 @@ export class WebGL2Renderer {
 
   private session: LoadedBlendSession | null = null;
   private glbImageBlobs: Blob[] | null = null;
+  private assetResolver: ((filepath: string) => Promise<Blob | ArrayBuffer | Uint8Array | string | null>) | null = null;
   private textures = new Map<number, WebGLTexture>();
   private hdrTextureMaxMip = new Map<number, number>();
   private loadingTextures = new Set<number>();
@@ -1029,6 +1030,17 @@ export class WebGL2Renderer {
     this.texturesRequested = false;
   }
 
+  /** Sets an optional external asset resolver hook for unpacked texture paths. */
+  setAssetResolver(
+    resolver: ((filepath: string) => Promise<Blob | ArrayBuffer | Uint8Array | string | null>) | null
+  ): void {
+    this.assetResolver = resolver;
+    if (resolver && this.session && this.shading === "material") {
+      this.texturesRequested = false;
+      this.ensureTexturesLoaded();
+    }
+  }
+
   /** Lazily decodes packed image slices (LDR via `createImageBitmap`, `.hdr` RGBE via clean-room half-float mip pyramid). */
   private ensureTexturesLoaded(): void {
     if (this.texturesRequested) return;
@@ -1095,11 +1107,32 @@ export class WebGL2Renderer {
       const blob = this.session
         ? this.session.getPackedImageBlob(id)
         : this.glbImageBlobs?.[id] ?? null;
-      if (!blob || blob.size === 0) continue;
+
+      let blobPromise: Promise<Blob | null> | null = null;
+      if (blob && blob.size > 0) {
+        blobPromise = Promise.resolve(blob);
+      } else if (this.assetResolver && meta?.name) {
+        const resolver = this.assetResolver;
+        blobPromise = resolver(meta.name)
+          .then(async (res) => {
+            if (!res) return null;
+            if (res instanceof Blob) return res;
+            if (typeof res === "string") {
+              const r = await fetch(res);
+              return r.ok ? r.blob() : null;
+            }
+            const copy = new Uint8Array(res instanceof Uint8Array ? res : new Uint8Array(res));
+            return new Blob([copy]);
+          })
+          .catch(() => null);
+      }
+      if (!blobPromise) continue;
 
       this.loadingTextures.add(id);
-      createImageBitmap(blob)
+      blobPromise
+        .then((resolvedBlob) => (resolvedBlob ? createImageBitmap(resolvedBlob) : null))
         .then((bitmap) => {
+          if (!bitmap) return;
           if (this.disposed) {
             bitmap.close();
             return;

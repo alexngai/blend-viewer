@@ -8,14 +8,15 @@ use crate::anim::{
 };
 use crate::curve::{extract_curve, extract_font};
 use crate::extra_geo::{
-    extract_gpencil, extract_hair_curves, extract_metaball, extract_pointcloud, extract_surface,
+    extract_gpencil, extract_gpencil_v3, extract_hair_curves, extract_lattice, extract_metaball,
+    extract_pointcloud, extract_surface, extract_volume,
 };
 use crate::ir::{
     ActionData, ArmatureData, CameraData, CameraProjection, CollectionNode, CurveData, Fidelity,
-    FontData, GreasePencilData, HairCurvesData, InstancedCollectionData, LightData, LightKind,
-    MeshData, MetaBallData, ModifierSpec, ObjectKind, PointCloudData, SceneDiagnostics, SceneIR,
-    SceneObject, SceneStats, SurfaceData, ThumbnailData, UnsupportedAnimation,
-    UnsupportedModifier, UnsupportedObjectType,
+    FontData, GreasePencilData, HairCurvesData, InstancedCollectionData, LatticeData, LightData,
+    LightKind, MeshData, MetaBallData, ModifierSpec, ObjectKind, PointCloudData, SceneDiagnostics,
+    SceneIR, SceneObject, SceneStats, SurfaceData, ThumbnailData, UnsupportedAnimation,
+    UnsupportedModifier, UnsupportedObjectType, VolumeData,
 };
 use crate::material::MaterialContext;
 use crate::mesh::{extract_material_slots, extract_mesh};
@@ -92,6 +93,10 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         hair_curves_map: HashMap::new(),
         gpencils: Vec::new(),
         gpencil_map: HashMap::new(),
+        lattices: Vec::new(),
+        lattice_map: HashMap::new(),
+        volumes: Vec::new(),
+        volume_map: HashMap::new(),
         armatures: Vec::new(),
         armature_map: HashMap::new(),
         actions: Vec::new(),
@@ -245,6 +250,8 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         pointclouds: ctx.pointclouds,
         hair_curves: ctx.hair_curves,
         gpencils: ctx.gpencils,
+        lattices: ctx.lattices,
+        volumes: ctx.volumes,
         materials: ctx.mat_ctx.materials,
         packed_images: ctx.mat_ctx.packed_images,
         cameras: ctx.cameras,
@@ -280,6 +287,10 @@ struct ExtractContext<'a> {
     hair_curves_map: HashMap<BlockId, usize>,
     gpencils: Vec<GreasePencilData>,
     gpencil_map: HashMap<BlockId, usize>,
+    lattices: Vec<LatticeData>,
+    lattice_map: HashMap<BlockId, usize>,
+    volumes: Vec<VolumeData>,
+    volume_map: HashMap<BlockId, usize>,
     armatures: Vec<ArmatureData>,
     armature_map: HashMap<BlockId, usize>,
     actions: Vec<ActionData>,
@@ -449,6 +460,8 @@ impl<'a> ExtractContext<'a> {
         let mut pointcloud_index = None;
         let mut hair_curves_index = None;
         let mut gpencil_index = None;
+        let mut lattice_index = None;
+        let mut volume_index = None;
         let mut camera_index = None;
         let mut light_index = None;
         let mut armature_index = None;
@@ -516,6 +529,24 @@ impl<'a> ExtractContext<'a> {
                     gpencil_index = self.resolve_gpencil(data_bid);
                 }
                 ObjectKind::GreasePencil
+            }
+            OB_GREASE_PENCIL => {
+                if let Some(data_bid) = view.deref_block("data") {
+                    gpencil_index = self.resolve_gpencil_v3(data_bid);
+                }
+                ObjectKind::GreasePencil
+            }
+            OB_LATTICE => {
+                if let Some(data_bid) = view.deref_block("data") {
+                    lattice_index = self.resolve_lattice(data_bid);
+                }
+                ObjectKind::Lattice
+            }
+            OB_VOLUME => {
+                if let Some(data_bid) = view.deref_block("data") {
+                    volume_index = self.resolve_volume(data_bid);
+                }
+                ObjectKind::Volume
             }
             OB_ARMATURE => {
                 if let Some(data_bid) = view.deref_block("data") {
@@ -624,6 +655,8 @@ impl<'a> ExtractContext<'a> {
             pointcloud_index,
             hair_curves_index,
             gpencil_index,
+            lattice_index,
+            volume_index,
             camera_index,
             light_index,
             material_overrides,
@@ -717,6 +750,43 @@ impl<'a> ExtractContext<'a> {
         let idx = self.gpencils.len();
         self.gpencils.push(gp);
         self.gpencil_map.insert(bid, idx);
+        Some(idx)
+    }
+
+    fn resolve_gpencil_v3(&mut self, bid: BlockId) -> Option<usize> {
+        if let Some(&idx) = self.gpencil_map.get(&bid) {
+            return Some(idx);
+        }
+        let blend = self.blend;
+        let mat_ctx = &mut self.mat_ctx;
+        let gp = extract_gpencil_v3(blend, bid, &mut |mbid| mat_ctx.resolve_material(blend, mbid))?;
+        let idx = self.gpencils.len();
+        self.gpencils.push(gp);
+        self.gpencil_map.insert(bid, idx);
+        Some(idx)
+    }
+
+    fn resolve_lattice(&mut self, bid: BlockId) -> Option<usize> {
+        if let Some(&idx) = self.lattice_map.get(&bid) {
+            return Some(idx);
+        }
+        let lat = extract_lattice(self.blend, bid)?;
+        let idx = self.lattices.len();
+        self.lattices.push(lat);
+        self.lattice_map.insert(bid, idx);
+        Some(idx)
+    }
+
+    fn resolve_volume(&mut self, bid: BlockId) -> Option<usize> {
+        if let Some(&idx) = self.volume_map.get(&bid) {
+            return Some(idx);
+        }
+        let blend = self.blend;
+        let mat_ctx = &mut self.mat_ctx;
+        let vol = extract_volume(blend, bid, &mut |mbid| mat_ctx.resolve_material(blend, mbid))?;
+        let idx = self.volumes.len();
+        self.volumes.push(vol);
+        self.volume_map.insert(bid, idx);
         Some(idx)
     }
 

@@ -369,9 +369,33 @@ for (const [file, expectedTris] of [
   session.dispose();
 }
 
-// 15. Verify error handling on corrupted input
+// 15. Verify M10 Boolean CSG, Lattice FFD, Skin, Decimate, Ocean & Volume
+{
+  const data = fs.readFileSync(path.join(fixturesDir, "29_m10_boolean_lattice_curve_ocean.blend"));
+  const session = engine.load(data);
+  const d = session.manifest.diagnostics;
+  assert.equal(d.fidelity, "full");
+  assert.equal(d.unsupportedModifiers.length, 0);
+  assert.equal(d.unsupportedObjectTypes.length, 0);
+  const names = new Set(session.manifest.drawCalls.map((dc) => dc.objectName));
+  for (const req of [
+    "BoolCarvedCube",
+    "LatticeBentoCube",
+    "SkinBranch",
+    "DecimatedSphere",
+    "OceanPatch",
+    "VolumeCloud",
+  ]) {
+    assert.ok(names.has(req), `Expected draw call for ${req}`);
+  }
+  const decDc = session.manifest.drawCalls.find((dc) => dc.objectName === "DecimatedSphere");
+  assert.ok(decDc && decDc.primitive.idxCount / 3 < 400, "Expected DecimatedSphere to reduce triangles");
+  session.dispose();
+}
+
+// 16. Verify error handling on corrupted input
 {
   assert.throws(() => engine.load(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])));
 }
 
-console.log("All M0-M9 blend-viewer JS/WASM/GLB/ShaderGraph/Animation/Skinning/M5-M9 tests passed!");
+console.log("All M0-M10 blend-viewer JS/WASM/GLB/ShaderGraph/Animation/Skinning/M5-M10 tests passed!");
