@@ -4,7 +4,8 @@ use blend_dna::{BlendFile, BlockId, StructView};
 
 use crate::anim::{
     attach_pose_constraints, extract_armature, extract_constraints, extract_object_action,
-    extract_object_transform, extract_parent_inverse, extract_pose, extract_timeline,
+    extract_object_drivers, extract_object_nla_strips, extract_object_transform,
+    extract_parent_inverse, extract_pose, extract_timeline,
 };
 use crate::curve::{extract_curve, extract_font};
 use crate::extra_geo::{
@@ -147,6 +148,7 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
     for (ob_bid, idx) in ob_entries {
         if let Some(ob_view) = blend.block_view(ob_bid) {
             ctx.objects[idx].constraints = extract_constraints(blend, &ob_view, &ctx.object_map);
+            ctx.objects[idx].drivers = extract_object_drivers(blend, &ob_view, &ctx.object_map);
             if !ctx.objects[idx].pose.is_empty() {
                 attach_pose_constraints(blend, &ob_view, &mut ctx.objects[idx].pose, &ctx.object_map);
             }
@@ -637,6 +639,23 @@ impl<'a> ExtractContext<'a> {
             None
         };
 
+        let nla_strips = if register_scene_cam_lights {
+            let actions = &mut self.actions;
+            let action_map = &mut self.action_map;
+            extract_object_nla_strips(self.blend, &view, &mut |act_bid, slot, act| {
+                if let Some(&ai) = action_map.get(&(act_bid, slot)) {
+                    ai
+                } else {
+                    let ai = actions.len();
+                    actions.push(act);
+                    action_map.insert((act_bid, slot), ai);
+                    ai
+                }
+            })
+        } else {
+            Vec::new()
+        };
+
         let armature_preserve_volume = modifiers
             .iter()
             .any(|m| matches!(m.spec, ModifierSpec::Armature { preserve_volume: true, .. }));
@@ -673,6 +692,8 @@ impl<'a> ExtractContext<'a> {
             armature_index,
             pose,
             constraints: Vec::new(),
+            nla_strips,
+            drivers: Vec::new(),
             armature_preserve_volume,
         })
     }

@@ -1,3 +1,44 @@
+const DQS_GLSL_HELPERS = `
+vec4 bvMat3ToQuat(mat3 m) {
+  float tr = m[0][0] + m[1][1] + m[2][2];
+  vec4 q;
+  if (tr > 0.0) {
+    float s = sqrt(tr + 1.0) * 2.0;
+    q = vec4((m[1][2] - m[2][1]) / s, (m[2][0] - m[0][2]) / s, (m[0][1] - m[1][0]) / s, 0.25 * s);
+  } else if (m[0][0] > m[1][1] && m[0][0] > m[2][2]) {
+    float s = sqrt(max(1.0 + m[0][0] - m[1][1] - m[2][2], 1e-6)) * 2.0;
+    q = vec4(0.25 * s, (m[1][0] + m[0][1]) / s, (m[2][0] + m[0][2]) / s, (m[1][2] - m[2][1]) / s);
+  } else if (m[1][1] > m[2][2]) {
+    float s = sqrt(max(1.0 + m[1][1] - m[0][0] - m[2][2], 1e-6)) * 2.0;
+    q = vec4((m[1][0] + m[0][1]) / s, 0.25 * s, (m[2][1] + m[1][2]) / s, (m[2][0] - m[0][2]) / s);
+  } else {
+    float s = sqrt(max(1.0 + m[2][2] - m[0][0] - m[1][1], 1e-6)) * 2.0;
+    q = vec4((m[2][0] + m[0][2]) / s, (m[2][1] + m[1][2]) / s, 0.25 * s, (m[0][1] - m[1][0]) / s);
+  }
+  return normalize(q);
+}
+
+void bvMat4ToDualQuat(mat4 m, out vec4 qr, out vec4 qd) {
+  mat3 rm = mat3(
+    normalize(m[0].xyz + vec3(1e-8)),
+    normalize(m[1].xyz + vec3(1e-8)),
+    normalize(m[2].xyz + vec3(1e-8))
+  );
+  qr = bvMat3ToQuat(rm);
+  vec3 t = m[3].xyz;
+  qd = 0.5 * vec4(
+    t.x * qr.w + t.y * qr.z - t.z * qr.y,
+    -t.x * qr.z + t.y * qr.w + t.z * qr.x,
+    t.x * qr.y - t.y * qr.x + t.z * qr.w,
+    -t.x * qr.x - t.y * qr.y - t.z * qr.z
+  );
+}
+
+vec3 bvQuatRotate(vec4 q, vec3 v) {
+  return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+}
+`;
+
 export const MESH_VERT = `#version 300 es
 precision highp float;
 
@@ -29,12 +70,31 @@ out vec3 vLocalNormal;
 out vec4 vColor;
 out vec4 vLightSpacePos0;
 out vec4 vLightSpacePos1;
-
+${DQS_GLSL_HELPERS}
 void main() {
   vec4 localP = vec4(aPosition, 1.0);
   vec3 localN = aNormal;
 
-  if (uSkinned != 0) {
+  if (uSkinned == 2) {
+    // True Dual-Quaternion Skinning (ARM_DEF_QUATERNION / Preserve Volume)
+    ivec4 j = clamp(ivec4(aJoints + 0.5), ivec4(0), ivec4(63));
+    vec4 r0, d0, r1, d1, r2, d2, r3, d3;
+    bvMat4ToDualQuat(uBoneMatrices[j.x], r0, d0);
+    bvMat4ToDualQuat(uBoneMatrices[j.y], r1, d1);
+    bvMat4ToDualQuat(uBoneMatrices[j.z], r2, d2);
+    bvMat4ToDualQuat(uBoneMatrices[j.w], r3, d3);
+    float s1 = dot(r0, r1) < 0.0 ? -1.0 : 1.0;
+    float s2 = dot(r0, r2) < 0.0 ? -1.0 : 1.0;
+    float s3 = dot(r0, r3) < 0.0 ? -1.0 : 1.0;
+    vec4 br = aWeights.x * r0 + aWeights.y * s1 * r1 + aWeights.z * s2 * r2 + aWeights.w * s3 * r3;
+    vec4 bd = aWeights.x * d0 + aWeights.y * s1 * d1 + aWeights.z * s2 * d2 + aWeights.w * s3 * d3;
+    float lenR = max(length(br), 1e-6);
+    br /= lenR;
+    bd /= lenR;
+    vec3 trans = 2.0 * (br.w * bd.xyz - bd.w * br.xyz + cross(br.xyz, bd.xyz));
+    localP = vec4(bvQuatRotate(br, aPosition) + trans, 1.0);
+    localN = bvQuatRotate(br, aNormal);
+  } else if (uSkinned != 0) {
     ivec4 j = clamp(ivec4(aJoints + 0.5), ivec4(0), ivec4(63));
     mat4 skinMat =
       aWeights.x * uBoneMatrices[j.x] +
@@ -77,10 +137,27 @@ uniform mat4 uModel;
 uniform mat4 uLightSpaceMat;
 uniform int uSkinned;
 uniform mat4 uBoneMatrices[64];
-
+${DQS_GLSL_HELPERS}
 void main() {
   vec4 localP = vec4(aPosition, 1.0);
-  if (uSkinned != 0) {
+  if (uSkinned == 2) {
+    ivec4 j = clamp(ivec4(aJoints + 0.5), ivec4(0), ivec4(63));
+    vec4 r0, d0, r1, d1, r2, d2, r3, d3;
+    bvMat4ToDualQuat(uBoneMatrices[j.x], r0, d0);
+    bvMat4ToDualQuat(uBoneMatrices[j.y], r1, d1);
+    bvMat4ToDualQuat(uBoneMatrices[j.z], r2, d2);
+    bvMat4ToDualQuat(uBoneMatrices[j.w], r3, d3);
+    float s1 = dot(r0, r1) < 0.0 ? -1.0 : 1.0;
+    float s2 = dot(r0, r2) < 0.0 ? -1.0 : 1.0;
+    float s3 = dot(r0, r3) < 0.0 ? -1.0 : 1.0;
+    vec4 br = aWeights.x * r0 + aWeights.y * s1 * r1 + aWeights.z * s2 * r2 + aWeights.w * s3 * r3;
+    vec4 bd = aWeights.x * d0 + aWeights.y * s1 * d1 + aWeights.z * s2 * d2 + aWeights.w * s3 * d3;
+    float lenR = max(length(br), 1e-6);
+    br /= lenR;
+    bd /= lenR;
+    vec3 trans = 2.0 * (br.w * bd.xyz - bd.w * br.xyz + cross(br.xyz, bd.xyz));
+    localP = vec4(bvQuatRotate(br, aPosition) + trans, 1.0);
+  } else if (uSkinned != 0) {
     ivec4 j = clamp(ivec4(aJoints + 0.5), ivec4(0), ivec4(63));
     mat4 skinMat =
       aWeights.x * uBoneMatrices[j.x] +

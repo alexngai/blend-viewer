@@ -2,8 +2,8 @@
 
 Clean-room, pure-Rust → WebAssembly `.blend` reader/evaluator and embeddable `<blend-viewer>` Web Component.
 
-- **Zero-import WASM binary:** `243.1 KB` gzipped — zero WASI, zero `wasm-bindgen`, zero image codecs in WASM.
-- **Total embed payload (JS + WASM gzipped):** `278.9 KB` (`35.8 KB` custom WebGL2 + Shadow DOM Web Component + `243.1 KB` WASM).
+- **Zero-import WASM binary:** `246.1 KB` gzipped — zero WASI, zero `wasm-bindgen`, zero image codecs in WASM.
+- **Total embed payload (JS + WASM gzipped):** `285.6 KB` (`39.5 KB` custom WebGL2 + Shadow DOM Web Component + `246.1 KB` WASM).
 - **Multi-version `.blend` support:** Uncompressed, Gzip, and seekable/concatenated Zstd; Format **v0** (Blender ≤ 4.5, `BHead4` / `SmallBHead8`, LE/BE) and **v1** (Blender 5.0+, 17-byte header + `LargeBHead8`); per-ID scoped `DATA` pointer resolution; all **3 mesh storage eras** (5.0+ `AttributeStorage`, 3.6–4.x `CustomData`, pre-3.6 `MVert`/`MPoly`/`MLoop`).
 - **Progressive Fidelity Wave 1 (Milestone 3):**
   - **Collection Instances** (`OB_EMPTY` with `instance_collection` / `dup_group` + `instance_offset`) with zero-copy GPU buffer sharing.
@@ -27,8 +27,10 @@ Clean-room, pure-Rust → WebAssembly `.blend` reader/evaluator and embeddable `
 - **Remaining Geometry, Modifiers & Object Types (Milestone 10):**
   - **15 Additional Modifiers:** `Boolean` (SDF + Surface Nets CSG), `Decimate`, `Remesh`, `Shrinkwrap`, `Curve`, `Lattice` (FFD cage), `Skin`, `Hook`, `Mask`, `Build`, `Wave`, `Multires`, `Ocean` (Gerstner wave grid), `MeshDeform`, `SurfaceDeform`.
   - **Object Types & Asset Hook:** `OB_LATTICE`, `OB_VOLUME` (volumetric proxy), Blender 4.3+ `OB_GREASE_PENCIL` (GPv3), and optional client-side `assetResolver` hook for external textures.
+- **Advanced Animation, Rigging & Drivers (Milestone 11):**
+  - **Dual-Quaternion Skinning** (`ARM_DEF_QUATERNION` / `Preserve Volume` in `MESH_VERT` & `SHADOW_VERT`), per-frame **Shape Key vertex normal recomputation**, **IK Pole Targets**, `LimitRotation` / `ChildOf` / `StretchTo` / `Floor` constraints, **Multi-Track NLA Blending** (`Replace`/`Add`/`Subtract`/`Multiply`), and a **100% Sandboxed Arithmetic Driver Evaluator** (zero `eval`).
 - **Permissively licensed:** Clean-room implementation (`MIT OR Apache-2.0`).
-- **Roadmap:** See [ROADMAP.md](./ROADMAP.md) for completed milestones (M0–M10) and upcoming waves (M11–M12).
+- **Roadmap:** See [ROADMAP.md](./ROADMAP.md) for completed milestones (M0–M11) and upcoming wave (M12).
 
 ---
 

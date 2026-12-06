@@ -505,6 +505,43 @@ fn cmd_corpus_test(dir: &Path) -> Result<(), String> {
                     }
                 }
             }
+            "30_m11_dqs_pole_ik_nla_drivers" => {
+                if diag.fidelity != blend_scene::Fidelity::Full {
+                    errs.push(format!("expected Full fidelity, got {:?}", diag.fidelity));
+                }
+                if !eval
+                    .manifest
+                    .objects
+                    .iter()
+                    .any(|o| o.name == "DQSTwistColumn" && o.armature_preserve_volume)
+                {
+                    errs.push("expected DQSTwistColumn with armature_preserve_volume = true".into());
+                }
+                if !eval
+                    .manifest
+                    .objects
+                    .iter()
+                    .any(|o| o.name == "DriverOrb" && !o.drivers.is_empty())
+                {
+                    errs.push("expected DriverOrb with extracted scripted driver".into());
+                }
+                if !eval
+                    .manifest
+                    .objects
+                    .iter()
+                    .any(|o| o.name == "NlaWalker" && o.nla_strips.len() >= 2)
+                {
+                    errs.push("expected NlaWalker with >= 2 NLA strips".into());
+                }
+                if !eval
+                    .manifest
+                    .objects
+                    .iter()
+                    .any(|o| o.name == "FloorClampedBox" && !o.constraints.is_empty())
+                {
+                    errs.push("expected FloorClampedBox with Floor constraint".into());
+                }
+            }
             // All static M0/M1 mesh fixtures: strict < 1e-4 parity with Blender base geometry
             _ => {
                 if diag.stats.triangles != meta.total_base_triangles {

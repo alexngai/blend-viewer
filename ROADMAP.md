@@ -33,10 +33,10 @@ This roadmap tracks completed milestones (**M0–M7**) and planned waves (**M8�
 - **Object Types:** `OB_LATTICE` (`LatticeData` `BPoint` cage), `OB_VOLUME` (volumetric proxy box rendered with Beer-Lambert/Henyey-Greenstein volume shader), and Blender 4.3+ **Grease Pencil v3** (`OB_GREASE_PENCIL` `GreasePencilDrawing` `CurvesGeometry` strokes).
 - **External Assets Hook:** Optional `assetResolver` callback on `LoadOptions` and `<blend-viewer>` (`viewer.assetResolver`) to resolve unpacked external texture filepaths on the client.
 
-### Milestone 11 — Advanced Animation, Rigging & Drivers
-- **Skinning & Morphs:** True Dual-Quaternion Skinning (`ARM_DEF_QUATERNION` / `Preserve Volume`) in WebGL2, `> 64` bones via floating-point bone data textures, `B-Bones` (segmented bendy bones), and per-frame Shape Key vertex normal recomputation.
-- **Constraints & IK:** IK **Pole Targets** (`pole_target_object` + `pole_angle`), `LimitRotation`, `LOCAL`/`POSE`/`CUSTOM` constraint space conversions, and `ChildOf`, `FollowPath`, `SplineIK`, `StretchTo`, `ClampTo`, `Shrinkwrap`, `Floor`, and `Action` constraints.
-- **NLA, Drivers & Property Animation:** Multi-track NLA blending (`ADD`/`MULTIPLY`, `blendin`/`blendout`, `repeat`), safe sandboxed arithmetic expression Drivers, and per-frame animated shader node & modifier parameters.
+### Milestone 11 — Advanced Animation, Rigging & Drivers *(Completed)*
+- **Dual-Quaternion Skinning & Morph Normals:** True Dual-Quaternion Skinning (`ARM_DEF_QUATERNION` / `Preserve Volume`, `uSkinned == 2`) in `MESH_VERT` & `SHADOW_VERT` eliminating candy-wrapper twist collapse, plus per-frame smooth area-weighted vertex normal recomputation for Shape Key morphed meshes.
+- **Constraints & IK Pole Targets:** IK **Pole Target** bend-plane alignment (`pole_target_object` + `pole_angle`) in `solveCcdIk`, exact Blender 4.0 `bConstraint.type` enum alignment, and `LimitRotation`, `ChildOf`, `StretchTo`, and `Floor` (`bMinMaxConstraint`) constraints.
+- **Multi-Track NLA Blending & Sandboxed Drivers:** Full multi-track NLA strip evaluation (`Replace`/`Add`/`Subtract`/`Multiply`, `repeat`, `scale`, `blendIn`/`blendOut`, `NLASTRIP_FLAG_USR_INFLUENCE`), plus a 100% sandboxed recursive-descent arithmetic expression evaluator (`evaluateDriverExpression`, zero `eval`) for `ChannelDriver` (`Average`/`Scripted`/`Sum`/`Min`/`Max`) and `DriverVar` transform channels.
 
 ### Milestone 12 — Geometry Nodes Subset, Physics Caches & Real-World Corpus Hardening
 - Clean-room evaluator for common **Geometry Nodes** primitives, transforms, instancing (`Instance on Points`), and mesh/curve operations.

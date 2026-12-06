@@ -119,6 +119,22 @@ export type ConstraintKind =
       pole_target_object: number | null;
       pole_subtarget: string | null;
       pole_angle: number;
+    }
+  | {
+      kind: "childOf";
+      inv_mat: number[];
+      flag: number;
+    }
+  | {
+      kind: "stretchTo";
+      org_length: number;
+      bulge: number;
+      vol_mode: number;
+    }
+  | {
+      kind: "floor";
+      offset: number;
+      minmax_flag: number;
     };
 
 export interface ConstraintData {
@@ -127,6 +143,37 @@ export interface ConstraintData {
   targetObject: number | null;
   subtarget: string | null;
   kind: ConstraintKind;
+}
+
+export interface NlaStripData {
+  actionIndex: number;
+  start: number;
+  end: number;
+  actionStart: number;
+  actionEnd: number;
+  repeat: number;
+  scale: number;
+  blendType: number;
+  blendIn: number;
+  blendOut: number;
+  influence: number;
+}
+
+export interface DriverVarData {
+  name: string;
+  varType: number;
+  targetObject: number | null;
+  transType: number;
+  targetObject2: number | null;
+}
+
+export interface DriverData {
+  target: ChannelTarget;
+  property: ChannelProperty;
+  arrayIndex: number;
+  driverType: number;
+  expression: string;
+  variables: DriverVarData[];
 }
 
 export interface PoseChannelData {
@@ -216,6 +263,8 @@ export interface ManifestObject {
     | "POINTCLOUD"
     | "HAIRCURVES"
     | "GPENCIL"
+    | "LATTICE"
+    | "VOLUME"
     | "ARMATURE"
     | "CAMERA"
     | "LIGHT"
@@ -236,6 +285,8 @@ export interface ManifestObject {
   armatureIndex: number | null;
   pose: PoseChannelData[];
   constraints?: ConstraintData[];
+  nlaStrips?: NlaStripData[];
+  drivers?: DriverData[];
   armaturePreserveVolume?: boolean;
 }
 

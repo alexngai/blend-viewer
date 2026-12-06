@@ -1626,12 +1626,176 @@ def build_all_fixtures(out_dir):
     add_default_cam_and_light()
     save_fixture(out_dir, "29_m10_boolean_lattice_curve_ocean", compress_zstd=True)
 
+    # ------------------------------------------------------------------
+    # 30. M11 Advanced Animation, Rigging & Drivers
+    #     Dual-Quaternion Skinning, IK Pole Target, Multi-Track NLA,
+    #     Scripted Arithmetic Driver, Floor Constraint
+    # ------------------------------------------------------------------
+    clear_scene()
+    bpy.context.scene.frame_start = 1
+    bpy.context.scene.frame_end = 40
+    bpy.context.scene.frame_set(1)
+
+    # 1. Dual-Quaternion Skinning (Preserve Volume) twisted cylinder
+    arm_dqs = bpy.data.armatures.new("DQSRigData")
+    rig_dqs = bpy.data.objects.new("DQSRig", arm_dqs)
+    bpy.context.collection.objects.link(rig_dqs)
+    rig_dqs.location = (-2.2, 0.0, 0.0)
+    bpy.context.view_layer.objects.active = rig_dqs
+    bpy.ops.object.mode_set(mode="EDIT")
+    b0 = arm_dqs.edit_bones.new("Base")
+    b0.head = (0.0, 0.0, 0.0)
+    b0.tail = (0.0, 0.0, 1.0)
+    b1 = arm_dqs.edit_bones.new("TwistTop")
+    b1.head = (0.0, 0.0, 1.0)
+    b1.tail = (0.0, 0.0, 2.0)
+    b1.parent = b0
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    bpy.ops.mesh.primitive_cylinder_add(vertices=20, radius=0.32, depth=2.0, location=(-2.2, 0.0, 1.0))
+    dqs_cyl = bpy.context.active_object
+    dqs_cyl.name = "DQSTwistColumn"
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.subdivide(number_cuts=6)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    vg0 = dqs_cyl.vertex_groups.new(name="Base")
+    vg1 = dqs_cyl.vertex_groups.new(name="TwistTop")
+    for v in dqs_cyl.data.vertices:
+        t = max(0.0, min(1.0, (v.co.z + 1.0) * 0.5))
+        vg0.add([v.index], 1.0 - t, "REPLACE")
+        vg1.add([v.index], t, "REPLACE")
+    amod = dqs_cyl.modifiers.new("Armature", "ARMATURE")
+    amod.object = rig_dqs
+    amod.use_deform_preserve_volume = True
+    dqs_cyl.data.materials.append(make_pbr_mat("DQSCoral", (0.94, 0.36, 0.32, 1.0), 0.15, 0.28))
+
+    # Animate 140-degree twist on TwistTop
+    pb_top = rig_dqs.pose.bones["TwistTop"]
+    pb_top.rotation_mode = "XYZ"
+    pb_top.rotation_euler = (0.0, 0.0, 0.0)
+    pb_top.keyframe_insert(data_path="rotation_euler", frame=1)
+    pb_top.rotation_euler = (0.0, 2.45, 0.0)
+    pb_top.keyframe_insert(data_path="rotation_euler", frame=20)
+    pb_top.rotation_euler = (0.0, 0.0, 0.0)
+    pb_top.keyframe_insert(data_path="rotation_euler", frame=40)
+
+    # 2. 2-Bone IK with Pole Target
+    arm_ik = bpy.data.armatures.new("PoleIKRigData")
+    rig_ik = bpy.data.objects.new("PoleIKRig", arm_ik)
+    bpy.context.collection.objects.link(rig_ik)
+    rig_ik.location = (-0.5, 0.0, 0.0)
+    bpy.context.view_layer.objects.active = rig_ik
+    bpy.ops.object.mode_set(mode="EDIT")
+    ib0 = arm_ik.edit_bones.new("Lower")
+    ib0.head = (0.0, 0.0, 0.0)
+    ib0.tail = (0.0, 0.0, 1.0)
+    ib1 = arm_ik.edit_bones.new("Upper")
+    ib1.head = (0.0, 0.0, 1.0)
+    ib1.tail = (0.0, 0.0, 2.0)
+    ib1.parent = ib0
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    bpy.ops.object.empty_add(type="SPHERE", radius=0.18, location=(-0.1, 0.0, 1.4))
+    ik_tar = bpy.context.active_object
+    ik_tar.name = "PoleIKTarget"
+    bpy.ops.object.empty_add(type="PLAIN_AXES", radius=0.25, location=(-0.5, -1.8, 1.0))
+    ik_pole = bpy.context.active_object
+    ik_pole.name = "PoleEmpty"
+
+    pb_u = rig_ik.pose.bones["Upper"]
+    ikc = pb_u.constraints.new("IK")
+    ikc.target = ik_tar
+    ikc.pole_target = ik_pole
+    ikc.pole_angle = 0.0
+    ikc.chain_count = 2
+
+    # Bone-parented visual indicator on Upper
+    bpy.ops.mesh.primitive_cone_add(radius1=0.2, depth=0.5, location=(0.0, 0.0, 0.0))
+    ik_cap = bpy.context.active_object
+    ik_cap.name = "PoleIKTip"
+    ik_cap.parent = rig_ik
+    ik_cap.parent_type = "BONE"
+    ik_cap.parent_bone = "Upper"
+    ik_cap.data.materials.append(make_pbr_mat("TealTip", (0.12, 0.78, 0.72, 1.0), 0.2, 0.25))
+
+    # 3. Scripted Arithmetic Driver (DriverOrb follows sin(frame) + x * 0.5)
+    bpy.ops.mesh.primitive_cube_add(size=0.45, location=(1.0, 0.0, 0.35))
+    drv_master = bpy.context.active_object
+    drv_master.name = "DriverMaster"
+    drv_master.data.materials.append(make_pbr_mat("MasterAmber", (0.95, 0.72, 0.16, 1.0), 0.3, 0.3))
+    drv_master.location = (1.0, 0.0, 0.35)
+    drv_master.keyframe_insert(data_path="location", frame=1)
+    drv_master.location = (2.2, 0.0, 0.35)
+    drv_master.keyframe_insert(data_path="location", frame=20)
+    drv_master.location = (1.0, 0.0, 0.35)
+    drv_master.keyframe_insert(data_path="location", frame=40)
+
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=12, radius=0.42, location=(1.0, 0.0, 1.3))
+    drv_orb = bpy.context.active_object
+    drv_orb.name = "DriverOrb"
+    drv_orb.data.materials.append(make_pbr_mat("DriverViolet", (0.58, 0.26, 0.92, 1.0), 0.25, 0.22))
+    drv = drv_orb.driver_add("location", 2).driver
+    drv.type = "SCRIPTED"
+    drv.expression = "0.9 + x * 0.5"
+    dv = drv.variables.new()
+    dv.name = "x"
+    dv.type = "TRANSFORMS"
+    dv.targets[0].id = drv_master
+    dv.targets[0].transform_type = "LOC_X"
+
+    # 4. Multi-Track NLA Blending (Track 1 Replace X + Track 2 Add Z)
+    bpy.ops.mesh.primitive_cube_add(size=0.55, location=(2.6, 0.0, 0.4))
+    nla_box = bpy.context.active_object
+    nla_box.name = "NlaWalker"
+    nla_box.data.materials.append(make_pbr_mat("NlaLime", (0.42, 0.88, 0.22, 1.0), 0.1, 0.3))
+    act_x = bpy.data.actions.new("NlaMoveX")
+    fc_x = act_x.fcurves.new(data_path="location", index=0)
+    fc_x.keyframe_points.add(2)
+    fc_x.keyframe_points[0].co = (1.0, 2.6)
+    fc_x.keyframe_points[1].co = (20.0, 3.4)
+    act_z = bpy.data.actions.new("NlaBobZ")
+    fc_z = act_z.fcurves.new(data_path="location", index=2)
+    fc_z.keyframe_points.add(2)
+    fc_z.keyframe_points[0].co = (1.0, 0.0)
+    fc_z.keyframe_points[1].co = (20.0, 0.8)
+    nla_box.animation_data_create()
+    t1 = nla_box.animation_data.nla_tracks.new()
+    s1 = t1.strips.new("StripX", 1, act_x)
+    s1.blend_type = "REPLACE"
+    t2 = nla_box.animation_data.nla_tracks.new()
+    s2 = t2.strips.new("StripZ", 1, act_z)
+    s2.blend_type = "ADD"
+
+    # 5. Floor Constraint stopping a falling box above StudioFloor
+    bpy.ops.mesh.primitive_plane_add(size=10.0, location=(0.0, 0.0, 0.0))
+    flr = bpy.context.active_object
+    flr.name = "StudioFloor"
+    flr.data.materials.append(make_pbr_mat("SlateFloor", (0.26, 0.28, 0.32, 1.0), 0.05, 0.65))
+
+    bpy.ops.mesh.primitive_cube_add(size=0.6, location=(0.3, -1.6, 0.3))
+    flr_box = bpy.context.active_object
+    flr_box.name = "FloorClampedBox"
+    flr_box.data.materials.append(make_pbr_mat("SteelBlue", (0.20, 0.54, 0.90, 1.0), 0.35, 0.25))
+    flr_box.location = (0.3, -1.6, 1.2)
+    flr_box.keyframe_insert(data_path="location", frame=1)
+    flr_box.location = (0.3, -1.6, -1.5)
+    flr_box.keyframe_insert(data_path="location", frame=20)
+    fc_con = flr_box.constraints.new("FLOOR")
+    fc_con.target = flr
+    fc_con.offset = 0.35
+    fc_con.floor_location = "FLOOR_NEGATIVE_Y"
+    fc_con.floor_location = "FLOOR_Z"
+
+    bpy.context.scene.frame_set(15)
+    add_default_cam_and_light()
+    save_fixture(out_dir, "30_m11_dqs_pole_ik_nla_drivers", compress_zstd=True)
+
     shutil.rmtree(tmp_dir, ignore_errors=True)
     # Remove any .blend1 backup files
     for fname in os.listdir(out_dir):
         if fname.endswith(".blend1"):
             os.remove(os.path.join(out_dir, fname))
-    print(f"Generated 29 fixtures in {out_dir}")
+    print(f"Generated 30 fixtures in {out_dir}")
 
 
 if __name__ == "__main__":

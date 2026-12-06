@@ -5,10 +5,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use blend_scene::{
-    ActionData, ArmatureData, CameraProjection, CollectionNode, ConstraintData, Fidelity,
-    LightKind, MaterialData, MeshData, ModifierSpec, ObjectKind, PackedImageData, PoseChannelData,
-    SceneDiagnostics, SceneIR, SceneObject, Timeline, TransformChannels, UnsupportedModifier,
-    WorldData,
+    ActionData, ArmatureData, CameraProjection, CollectionNode, ConstraintData, DriverData,
+    Fidelity, LightKind, MaterialData, MeshData, ModifierSpec, NlaStripData, ObjectKind,
+    PackedImageData, PoseChannelData, SceneDiagnostics, SceneIR, SceneObject, Timeline,
+    TransformChannels, UnsupportedModifier, WorldData,
 };
 use serde::Serialize;
 
@@ -118,6 +118,10 @@ pub struct ManifestObject {
     pub pose: Vec<PoseChannelData>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub constraints: Vec<ConstraintData>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub nla_strips: Vec<NlaStripData>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub drivers: Vec<DriverData>,
     pub armature_preserve_volume: bool,
 }
 
@@ -560,6 +564,8 @@ pub fn evaluate_scene(mut scene: SceneIR, options: &EvalOptions) -> EvaluatedSce
             armature_index: obj.armature_index,
             pose: obj.pose.clone(),
             constraints: obj.constraints.clone(),
+            nla_strips: obj.nla_strips.clone(),
+            drivers: obj.drivers.clone(),
             armature_preserve_volume: obj.armature_preserve_volume,
         });
     }

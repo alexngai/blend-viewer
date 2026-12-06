@@ -393,9 +393,41 @@ for (const [file, expectedTris] of [
   session.dispose();
 }
 
-// 16. Verify error handling on corrupted input
+// 16. Verify M11 Dual-Quaternion Skinning, Pole IK, Multi-Track NLA, Scripted Drivers & Floor
+{
+  const data = fs.readFileSync(path.join(fixturesDir, "30_m11_dqs_pole_ik_nla_drivers.blend"));
+  const session = engine.load(data);
+  assert.equal(session.manifest.diagnostics.fidelity, "full");
+  const dqsObj = session.manifest.objects.find((o) => o.name === "DQSTwistColumn");
+  assert.ok(dqsObj && dqsObj.armaturePreserveVolume === true, "Expected DQSTwistColumn DQS flag");
+  const drvOrb = session.manifest.objects.find((o) => o.name === "DriverOrb");
+  assert.ok(drvOrb && drvOrb.drivers && drvOrb.drivers.length === 1, "Expected DriverOrb scripted driver");
+  const nlaBox = session.manifest.objects.find((o) => o.name === "NlaWalker");
+  assert.ok(nlaBox && nlaBox.nlaStrips && nlaBox.nlaStrips.length === 2, "Expected 2 NLA strips on NlaWalker");
+  const flrBox = session.manifest.objects.find((o) => o.name === "FloorClampedBox");
+  assert.ok(flrBox && flrBox.constraints && flrBox.constraints.some((c) => c.kind.kind === "floor"));
+
+  const anim = new SceneAnimator(session.manifest);
+  const ev20 = anim.evaluate(20);
+  // At frame 20, DriverMaster.x == 2.2 -> DriverOrb.z == 0.9 + 2.2 * 0.5 == 2.0 (Y-up Y == 2.0)
+  const orbZ20 = ev20.objectWorldZup[drvOrb.index][14];
+  assert.ok(Math.abs(orbZ20 - 2.0) < 0.05, `Expected DriverOrb Z=2.0 at frame 20, got ${orbZ20}`);
+  const ev1 = anim.evaluate(1);
+  // At frame 20, NlaWalker has Replace X=3.4 and Add Z delta=+0.8 over frame 1
+  const nlaX20 = ev20.objectWorldZup[nlaBox.index][12];
+  const nlaZ1 = ev1.objectWorldZup[nlaBox.index][14];
+  const nlaZ20 = ev20.objectWorldZup[nlaBox.index][14];
+  assert.ok(Math.abs(nlaX20 - 3.4) < 0.05, `Expected NlaWalker X=3.4 at frame 20, got ${nlaX20}`);
+  assert.ok(Math.abs((nlaZ20 - nlaZ1) - 0.8) < 0.05, `Expected NlaWalker Z delta=0.8, got ${nlaZ20 - nlaZ1}`);
+  // At frame 20, FloorClampedBox raw Z=-1.5 is clamped by Floor constraint to >= 0.35
+  const flrZ20 = ev20.objectWorldZup[flrBox.index][14];
+  assert.ok(flrZ20 >= 0.34, `Expected FloorClampedBox Z >= 0.35 at frame 20, got ${flrZ20}`);
+  session.dispose();
+}
+
+// 17. Verify error handling on corrupted input
 {
   assert.throws(() => engine.load(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])));
 }
 
-console.log("All M0-M10 blend-viewer JS/WASM/GLB/ShaderGraph/Animation/Skinning/M5-M10 tests passed!");
+console.log("All M0-M11 blend-viewer JS/WASM/GLB/ShaderGraph/Animation/Skinning/M5-M11 tests passed!");

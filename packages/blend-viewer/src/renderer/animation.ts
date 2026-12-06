@@ -2,12 +2,15 @@ import type {
   ActionData,
   ArmatureData,
   ConstraintData,
+  DriverData,
   FCurveData,
   Keyframe,
   ManifestObject,
+  NlaStripData,
   TransformChannels,
   ViewerManifest,
 } from "../types.js";
+import { evaluateDriverExpression } from "./driver-expr.js";
 import { mat3NormalFromMat4, mat4InvertRigidOrAffine } from "./math.js";
 
 export const MAX_SKIN_BONES = 64;
@@ -372,7 +375,10 @@ export class SceneAnimator {
     const hasConstraints = this.objects.some(
       (o) => (o.constraints?.length ?? 0) > 0 || o.pose.some((p) => (p.constraints?.length ?? 0) > 0)
     );
-    this.hasAnimation = this.actions.length > 0 || hasConstraints;
+    const hasNlaOrDrivers = this.objects.some(
+      (o) => (o.nlaStrips?.length ?? 0) > 0 || (o.drivers?.length ?? 0) > 0
+    );
+    this.hasAnimation = this.actions.length > 0 || hasConstraints || hasNlaOrDrivers;
     this.fps = manifest.timeline?.fps ?? 24;
     this.frameStart = manifest.timeline?.frameStart ?? 1;
     this.frameEnd = Math.max(this.frameStart + 1, manifest.timeline?.frameEnd ?? 60);
@@ -399,6 +405,7 @@ export class SceneAnimator {
 
   evaluate(frame: number): EvaluatedFrame {
     const n = this.objects.length;
+    const objChannels: TransformChannels[] = new Array(n);
     const localZup: Float32Array[] = new Array(n);
     const hasAnimatedTransform = new Uint8Array(n);
 
@@ -406,6 +413,14 @@ export class SceneAnimator {
       const obj = this.objects[i];
       const ch = cloneChannels(obj.transform);
       let animated = false;
+
+      // Multi-track NLA strip blending (evaluated in track order)
+      if (obj.nlaStrips && obj.nlaStrips.length > 0) {
+        if (applyNlaStripsToChannels(ch, obj.nlaStrips, this.actions, frame, "object")) {
+          animated = true;
+        }
+      }
+
       if (obj.actionIndex !== null && this.actions[obj.actionIndex]) {
         const act = this.actions[obj.actionIndex];
         for (const fc of act.fcurves) {
@@ -415,6 +430,7 @@ export class SceneAnimator {
           }
         }
       }
+      objChannels[i] = ch;
       hasAnimatedTransform[i] = animated ? 1 : 0;
       localZup[i] = composeBlenderMatrix(ch);
     }
@@ -438,7 +454,11 @@ export class SceneAnimator {
         const pw = resolveWorldPass1(obj.parentIndex);
         const pinv = new Float32Array(obj.parentInverse);
         w = mat4Mul(mat4Mul(pw, pinv), localZup[idx]);
-      } else if (hasAnimatedTransform[idx] || (obj.constraints && obj.constraints.length > 0)) {
+      } else if (
+        hasAnimatedTransform[idx] ||
+        (obj.constraints && obj.constraints.length > 0) ||
+        (obj.drivers && obj.drivers.length > 0)
+      ) {
         w = localZup[idx];
       } else {
         w = new Float32Array(obj.restMatrixZup);
@@ -451,6 +471,32 @@ export class SceneAnimator {
     const objectWorldZup: Float32Array[] = new Array(n);
     for (let i = 0; i < n; i++) {
       objectWorldZup[i] = resolveWorldPass1(i);
+    }
+
+    // Pass 1b: Evaluate sandboxed arithmetic expression drivers (reading Pass-1 transforms)
+    let anyDriverApplied = false;
+    for (let i = 0; i < n; i++) {
+      const obj = this.objects[i];
+      if (!obj.drivers || obj.drivers.length === 0) continue;
+      let touched = false;
+      for (const drv of obj.drivers) {
+        if (drv.target.kind === "object") {
+          const val = evalDriver(drv, frame, objectWorldZup);
+          applyDriverValue(objChannels[i], drv.property, drv.arrayIndex, val);
+          touched = true;
+        }
+      }
+      if (touched) {
+        localZup[i] = composeBlenderMatrix(objChannels[i]);
+        hasAnimatedTransform[i] = 1;
+        anyDriverApplied = true;
+      }
+    }
+    if (anyDriverApplied) {
+      worldZup.fill(null);
+      for (let i = 0; i < n; i++) {
+        objectWorldZup[i] = resolveWorldPass1(i);
+      }
     }
 
     // Pass 2: Evaluate Armature poses + Bone Constraints + CCD IK
@@ -524,7 +570,23 @@ export class SceneAnimator {
             if (c.targetObject === null || c.targetObject < 0 || c.targetObject >= n) continue;
             const tarWorld = objectWorldZup[c.targetObject];
             const tarArm = mat4TransformPoint(armWorldInv, [tarWorld[12], tarWorld[13], tarWorld[14]]);
-            solveCcdIk(arm, poseMats, bi, tarArm, c.kind.chain_len, c.kind.iterations, c.influence);
+            let poleArm: [number, number, number] | null = null;
+            const pIdx = c.kind.pole_target_object;
+            if (pIdx !== null && pIdx >= 0 && pIdx < n) {
+              const pWorld = objectWorldZup[pIdx];
+              poleArm = mat4TransformPoint(armWorldInv, [pWorld[12], pWorld[13], pWorld[14]]);
+            }
+            solveCcdIk(
+              arm,
+              poseMats,
+              bi,
+              tarArm,
+              c.kind.chain_len,
+              c.kind.iterations,
+              c.influence,
+              poleArm,
+              c.kind.pole_angle
+            );
           } else {
             const tarMat = resolveConstraintTarget(c, objectWorldZup, armaturePoseZup, this.objects, this.armatures);
             const tarArmMat = tarMat ? mat4Mul(armWorldInv, tarMat) : null;
@@ -716,7 +778,7 @@ function resolveConstraintTarget(
   return base;
 }
 
-/** Clean-room Cyclic Coordinate Descent (CCD) IK solver in armature Z-up space. */
+/** Clean-room Cyclic Coordinate Descent (CCD) IK solver with Pole Target alignment in armature Z-up space. */
 function solveCcdIk(
   arm: ArmatureData,
   poseMats: Float32Array[],
@@ -724,7 +786,9 @@ function solveCcdIk(
   targetArm: [number, number, number],
   chainLen: number,
   iterations: number,
-  influence: number
+  influence: number,
+  poleArm: [number, number, number] | null = null,
+  poleAngle = 0
 ): void {
   // Build chain from tip (ikBoneIdx) up toward root
   const chain: number[] = [];
@@ -792,6 +856,64 @@ function solveCcdIk(
         rotated[13] += head[1];
         rotated[14] += head[2];
         poseMats[dbi] = rotated;
+      }
+    }
+  }
+
+  // Pole Target alignment: rotate chain around root->tip axis so mid-joint faces poleArm (+ poleAngle)
+  if (poleArm && chain.length >= 2) {
+    const rootBi = chain[chain.length - 1];
+    const midBi = chain[chain.length - 2];
+    const rootP: [number, number, number] = [poseMats[rootBi][12], poseMats[rootBi][13], poseMats[rootBi][14]];
+    const midP: [number, number, number] = [poseMats[midBi][12], poseMats[midBi][13], poseMats[midBi][14]];
+    const tipP = mat4TransformPoint(poseMats[ikBoneIdx], [0, tipLen, 0]);
+
+    const chainVec: [number, number, number] = [tipP[0] - rootP[0], tipP[1] - rootP[1], tipP[2] - rootP[2]];
+    const chainDist = Math.hypot(chainVec[0], chainVec[1], chainVec[2]);
+    if (chainDist > 1e-4) {
+      const axis: [number, number, number] = [
+        chainVec[0] / chainDist,
+        chainVec[1] / chainDist,
+        chainVec[2] / chainDist,
+      ];
+      const toMid: [number, number, number] = [midP[0] - rootP[0], midP[1] - rootP[1], midP[2] - rootP[2]];
+      const toPole: [number, number, number] = [poleArm[0] - rootP[0], poleArm[1] - rootP[1], poleArm[2] - rootP[2]];
+      const mProj = dot3(toMid, axis);
+      const pProj = dot3(toPole, axis);
+      const curPerp: [number, number, number] = [
+        toMid[0] - axis[0] * mProj,
+        toMid[1] - axis[1] * mProj,
+        toMid[2] - axis[2] * mProj,
+      ];
+      const tarPerp: [number, number, number] = [
+        toPole[0] - axis[0] * pProj,
+        toPole[1] - axis[1] * pProj,
+        toPole[2] - axis[2] * pProj,
+      ];
+      const curL = Math.hypot(curPerp[0], curPerp[1], curPerp[2]);
+      const tarL = Math.hypot(tarPerp[0], tarPerp[1], tarPerp[2]);
+      if (curL > 1e-4 && tarL > 1e-4) {
+        const cn: [number, number, number] = [curPerp[0] / curL, curPerp[1] / curL, curPerp[2] / curL];
+        const tn: [number, number, number] = [tarPerp[0] / tarL, tarPerp[1] / tarL, tarPerp[2] / tarL];
+        const sinA = dot3(cross3(cn, tn), axis);
+        const cosA = dot3(cn, tn);
+        const twist = Math.atan2(sinA, cosA) + poleAngle;
+        if (Math.abs(twist) > 1e-5) {
+          const rot = axisAngleMat4(axis, twist);
+          for (let dj = 0; dj < chain.length; dj++) {
+            const dbi = chain[dj];
+            const m = poseMats[dbi];
+            const shifted = new Float32Array(m);
+            shifted[12] -= rootP[0];
+            shifted[13] -= rootP[1];
+            shifted[14] -= rootP[2];
+            const rotated = mat4Mul(rot, shifted);
+            rotated[12] += rootP[0];
+            rotated[13] += rootP[1];
+            rotated[14] += rootP[2];
+            poseMats[dbi] = rotated;
+          }
+        }
       }
     }
   }
@@ -945,7 +1067,222 @@ function applySingleConstraint(
       }
       return out;
     }
+    case "limitRotation": {
+      const cs = getMatrixScale(cur);
+      const r00 = cur[0] / cs[0];
+      const r10 = cur[1] / cs[0], r11 = cur[5] / cs[1], r12 = cur[9] / cs[2];
+      const r20 = cur[2] / cs[0], r21 = cur[6] / cs[1], r22 = cur[10] / cs[2];
+      // Extract XYZ Euler angles from normalized rotation matrix
+      const sy = Math.max(-1, Math.min(1, -r20));
+      let ey = Math.asin(sy);
+      let ex = Math.atan2(r21, r22);
+      let ez = Math.atan2(r10, r00);
+      if (Math.abs(r20) > 0.9999) {
+        ex = Math.atan2(-r12, r11);
+        ez = 0;
+      }
+      const clamped: [number, number, number] = [ex, ey, ez];
+      for (let a = 0; a < 3; a++) {
+        if (k.use_limit[a]) {
+          const cVal = Math.max(k.min[a], Math.min(k.max[a], clamped[a]));
+          clamped[a] = clamped[a] + (cVal - clamped[a]) * inf;
+        }
+      }
+      const rm = rotationMatrixFromEuler(clamped, 1);
+      for (let col = 0; col < 3; col++) {
+        out[col * 4] = rm[col * 4] * cs[col];
+        out[col * 4 + 1] = rm[col * 4 + 1] * cs[col];
+        out[col * 4 + 2] = rm[col * 4 + 2] * cs[col];
+      }
+      return out;
+    }
+    case "childOf": {
+      if (!tar) return out;
+      const invM = new Float32Array(k.inv_mat);
+      const childMat = mat4Mul(mat4Mul(tar, invM), cur);
+      for (let i = 0; i < 16; i++) {
+        out[i] = cur[i] + (childMat[i] - cur[i]) * inf;
+      }
+      return out;
+    }
+    case "stretchTo": {
+      if (!tar) return out;
+      const dir: [number, number, number] = [
+        tar[12] - cur[12],
+        tar[13] - cur[13],
+        tar[14] - cur[14],
+      ];
+      const dist = Math.hypot(dir[0], dir[1], dir[2]);
+      if (dist < 1e-5) return out;
+      const aim: [number, number, number] = [dir[0] / dist, dir[1] / dist, dir[2] / dist];
+      const curY = normalize3([cur[4], cur[5], cur[6]]);
+      const d = Math.max(-1, Math.min(1, dot3(curY, aim)));
+      const angle = Math.acos(d) * inf;
+      let res: Float32Array = new Float32Array(cur);
+      if (angle > 1e-5) {
+        let axis = cross3(curY, aim);
+        const al = Math.hypot(axis[0], axis[1], axis[2]);
+        axis = al > 1e-5 ? [axis[0] / al, axis[1] / al, axis[2] / al] : [0, 0, 1];
+        const rot = axisAngleMat4(axis, angle);
+        res = mat4Mul(rot, cur);
+        res[12] = cur[12];
+        res[13] = cur[13];
+        res[14] = cur[14];
+      }
+      const stretch = dist / Math.max(k.org_length, 1e-4);
+      const sY = 1 + (stretch - 1) * inf;
+      const bulge = k.vol_mode === 3 ? 1.0 : Math.pow(Math.max(sY, 0.05), -0.5 * k.bulge);
+      const sX = k.vol_mode === 2 ? 1.0 : bulge;
+      const sZ = k.vol_mode === 1 ? 1.0 : bulge;
+      for (let r = 0; r < 3; r++) {
+        res[r] *= sX;
+        res[4 + r] *= sY;
+        res[8 + r] *= sZ;
+      }
+      return res;
+    }
+    case "floor": {
+      if (!tar) return out;
+      // minmax_flag: 0=+X, 1=+Y, 2=+Z, 3=-X, 4=-Y, 5=-Z
+      const axis = k.minmax_flag % 3;
+      const isNeg = k.minmax_flag >= 3;
+      const floorVal = tar[12 + axis] + (isNeg ? -k.offset : k.offset);
+      const curVal = cur[12 + axis];
+      if (!isNeg && curVal < floorVal) {
+        out[12 + axis] = curVal + (floorVal - curVal) * inf;
+      } else if (isNeg && curVal > floorVal) {
+        out[12 + axis] = curVal + (floorVal - curVal) * inf;
+      }
+      return out;
+    }
     default:
       return out;
+  }
+}
+
+function getChannelScalar(ch: TransformChannels, prop: string, idx: number): number {
+  switch (prop) {
+    case "location": return ch.location[idx] ?? 0;
+    case "rotationEuler": return ch.rotationEuler[idx] ?? 0;
+    case "rotationQuaternion": return ch.rotationQuaternion[idx] ?? 0;
+    case "rotationAxisAngle": return ch.rotationAxisAngle[idx] ?? 0;
+    case "scale": return ch.scale[idx] ?? 1;
+    case "deltaLocation": return ch.deltaLocation[idx] ?? 0;
+    case "deltaRotationEuler": return ch.deltaRotationEuler[idx] ?? 0;
+    case "deltaScale": return ch.deltaScale[idx] ?? 1;
+    default: return 0;
+  }
+}
+
+function applyDriverValue(ch: TransformChannels, prop: string, idx: number, val: number): void {
+  if (!Number.isFinite(val)) return;
+  switch (prop) {
+    case "location": if (idx < 3) ch.location[idx] = val; break;
+    case "rotationEuler": if (idx < 3) ch.rotationEuler[idx] = val; break;
+    case "rotationQuaternion": if (idx < 4) ch.rotationQuaternion[idx] = val; break;
+    case "rotationAxisAngle": if (idx < 4) ch.rotationAxisAngle[idx] = val; break;
+    case "scale": if (idx < 3) ch.scale[idx] = val; break;
+    case "deltaLocation": if (idx < 3) ch.deltaLocation[idx] = val; break;
+    case "deltaRotationEuler": if (idx < 3) ch.deltaRotationEuler[idx] = val; break;
+    case "deltaScale": if (idx < 3) ch.deltaScale[idx] = val; break;
+  }
+}
+
+/** Evaluates multi-track NLA strips in order with repeat, scale, blend-in/out, and Replace/Add/Sub/Mul. */
+function applyNlaStripsToChannels(
+  ch: TransformChannels,
+  strips: NlaStripData[],
+  actions: ActionData[],
+  frame: number,
+  targetKind: "object" | "poseBone",
+  boneName?: string
+): boolean {
+  let anyApplied = false;
+  for (const st of strips) {
+    const act = actions[st.actionIndex];
+    if (!act) continue;
+    const stripLen = Math.max(st.end - st.start, 1e-4);
+    if (frame < st.start && st.blendType !== 0) continue;
+    const clampedFrame = Math.max(st.start, Math.min(st.end, frame));
+    let weight = st.influence;
+    if (st.blendIn > 1e-4 && clampedFrame < st.start + st.blendIn) {
+      weight *= Math.max(0, (clampedFrame - st.start) / st.blendIn);
+    }
+    if (st.blendOut > 1e-4 && clampedFrame > st.end - st.blendOut) {
+      weight *= Math.max(0, (st.end - clampedFrame) / st.blendOut);
+    }
+    if (weight <= 1e-5) continue;
+
+    const actLen = Math.max(st.actionEnd - st.actionStart, 1e-4);
+    const localT = (clampedFrame - st.start) / Math.max(st.scale, 1e-4);
+    const repeatedT = st.repeat > 1.001 ? ((localT % actLen) + actLen) % actLen : Math.min(localT, actLen);
+    const sampleFrame = st.actionStart + repeatedT;
+    const _unused = stripLen;
+    void _unused;
+
+    for (const fc of act.fcurves) {
+      if (targetKind === "object" && fc.target.kind !== "object") continue;
+      if (targetKind === "poseBone" && (fc.target.kind !== "poseBone" || fc.target.bone_name !== boneName)) {
+        continue;
+      }
+      const curVal = getChannelScalar(ch, fc.property, fc.arrayIndex);
+      const stripVal = evaluateFCurve(fc, sampleFrame);
+      let nextVal = stripVal;
+      if (st.blendType === 1) {
+        nextVal = curVal + stripVal * weight;
+      } else if (st.blendType === 2) {
+        nextVal = curVal - stripVal * weight;
+      } else if (st.blendType === 3) {
+        nextVal = curVal * (1 + (stripVal - 1) * weight);
+      } else {
+        nextVal = curVal + (stripVal - curVal) * weight;
+      }
+      applyDriverValue(ch, fc.property, fc.arrayIndex, nextVal);
+      anyApplied = true;
+    }
+  }
+  return anyApplied;
+}
+
+/** Evaluates a Blender ChannelDriver safely using `evaluateDriverExpression`. */
+function evalDriver(drv: DriverData, frame: number, objectWorldZup: Float32Array[]): number {
+  const vars: Record<string, number> = { frame };
+  const varValues: number[] = [];
+
+  for (const v of drv.variables) {
+    let val = 0;
+    if (v.targetObject !== null && v.targetObject >= 0 && v.targetObject < objectWorldZup.length) {
+      const m = objectWorldZup[v.targetObject];
+      if (v.transType <= 2) {
+        val = m[12 + v.transType];
+      } else if (v.transType <= 5) {
+        const sc = getMatrixScale(m);
+        const r00 = m[0] / sc[0], r10 = m[1] / sc[0], r20 = m[2] / sc[0];
+        const r21 = m[6] / sc[1], r22 = m[10] / sc[2];
+        if (v.transType === 3) val = Math.atan2(r21, r22);
+        else if (v.transType === 4) val = Math.asin(Math.max(-1, Math.min(1, -r20)));
+        else val = Math.atan2(r10, r00);
+      } else {
+        const sc = getMatrixScale(m);
+        val = sc[v.transType - 6] ?? 1;
+      }
+    }
+    vars[v.name] = val;
+    varValues.push(val);
+  }
+
+  switch (drv.driverType) {
+    case 0: // DRIVER_TYPE_AVERAGE
+      return varValues.length ? varValues.reduce((a, b) => a + b, 0) / varValues.length : 0;
+    case 1: // DRIVER_TYPE_PYTHON (Scripted)
+      return evaluateDriverExpression(drv.expression, vars);
+    case 2: // DRIVER_TYPE_SUM
+      return varValues.reduce((a, b) => a + b, 0);
+    case 3: // DRIVER_TYPE_MIN
+      return varValues.length ? Math.min(...varValues) : 0;
+    case 4: // DRIVER_TYPE_MAX
+      return varValues.length ? Math.max(...varValues) : 0;
+    default:
+      return evaluateDriverExpression(drv.expression, vars);
   }
 }

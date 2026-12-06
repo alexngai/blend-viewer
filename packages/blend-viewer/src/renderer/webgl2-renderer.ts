@@ -70,6 +70,9 @@ interface GpuDrawCall {
   worldRadius: number;
   basePos?: Float32Array;
   blendedPos?: Float32Array;
+  blendedNorm?: Float32Array;
+  triIndices?: Uint32Array;
+  preserveVolume?: boolean;
   morphTargets?: Array<{ name: string; defaultValue: number; delta: Float32Array }>;
 }
 
@@ -416,9 +419,12 @@ export class WebGL2Renderer {
         center.center,
         center.radius
       );
+      gpuDc.preserveVolume = Boolean(manifest.objects[dc.objectIndex]?.armaturePreserveVolume);
       if (p.morphTargets && p.morphTargets.length > 0) {
         gpuDc.basePos = new Float32Array(posView);
         gpuDc.blendedPos = new Float32Array(posView.length);
+        gpuDc.blendedNorm = new Float32Array(posView.length);
+        gpuDc.triIndices = new Uint32Array(idxView);
         gpuDc.morphTargets = p.morphTargets.map((mt) => ({
           name: mt.name,
           defaultValue: mt.defaultValue,
@@ -545,6 +551,37 @@ export class WebGL2Renderer {
         }
         gl.bindBuffer(gl.ARRAY_BUFFER, dc.vboPos);
         gl.bufferSubData(gl.ARRAY_BUFFER, 0, dc.blendedPos);
+
+        // Recompute smooth area-weighted vertex normals for accurate lighting on morphed meshes
+        if (dc.blendedNorm && dc.triIndices) {
+          const pos = dc.blendedPos;
+          const nrm = dc.blendedNorm;
+          const idx = dc.triIndices;
+          nrm.fill(0);
+          for (let t = 0; t + 2 < idx.length; t += 3) {
+            const i0 = idx[t] * 3;
+            const i1 = idx[t + 1] * 3;
+            const i2 = idx[t + 2] * 3;
+            const ax = pos[i1] - pos[i0], ay = pos[i1 + 1] - pos[i0 + 1], az = pos[i1 + 2] - pos[i0 + 2];
+            const bx = pos[i2] - pos[i0], by = pos[i2 + 1] - pos[i0 + 1], bz = pos[i2 + 2] - pos[i0 + 2];
+            const nx = ay * bz - az * by;
+            const ny = az * bx - ax * bz;
+            const nz = ax * by - ay * bx;
+            nrm[i0] += nx; nrm[i0 + 1] += ny; nrm[i0 + 2] += nz;
+            nrm[i1] += nx; nrm[i1 + 1] += ny; nrm[i1 + 2] += nz;
+            nrm[i2] += nx; nrm[i2 + 1] += ny; nrm[i2 + 2] += nz;
+          }
+          for (let v = 0; v < nrm.length; v += 3) {
+            const l = Math.hypot(nrm[v], nrm[v + 1], nrm[v + 2]);
+            if (l > 1e-6) {
+              nrm[v] /= l; nrm[v + 1] /= l; nrm[v + 2] /= l;
+            } else {
+              nrm[v] = 0; nrm[v + 1] = 1; nrm[v + 2] = 0;
+            }
+          }
+          gl.bindBuffer(gl.ARRAY_BUFFER, dc.vboNorm);
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, nrm);
+        }
       }
     }
 
@@ -1569,7 +1606,7 @@ export class WebGL2Renderer {
   private uploadSkinUniforms(prog: ProgramBundle, dc: GpuDrawCall): void {
     const gl = this.gl;
     if (dc.bonePalette && dc.vboJoints && dc.vboWeights) {
-      gl.uniform1i(prog.uniforms["uSkinned"], 1);
+      gl.uniform1i(prog.uniforms["uSkinned"], dc.preserveVolume ? 2 : 1);
       gl.uniformMatrix4fv(prog.uniforms["uBoneMatrices"], false, dc.bonePalette);
     } else {
       gl.uniform1i(prog.uniforms["uSkinned"], 0);

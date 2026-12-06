@@ -7,8 +7,8 @@ use blend_dna::{BlendFile, BlockId, StructView};
 
 use crate::ir::{
     ActionData, ArmatureData, BoneData, ChannelProperty, ChannelTarget, ConstraintData,
-    ConstraintKind, FCurveCycles, FCurveData, Keyframe, PoseChannelData, Timeline,
-    TransformChannels, UnsupportedAnimation,
+    ConstraintKind, DriverData, DriverVarData, FCurveCycles, FCurveData, Keyframe, NlaStripData,
+    PoseChannelData, Timeline, TransformChannels, UnsupportedAnimation,
 };
 
 // `Bone.flag`: `BONE_NO_DEFORM = 1 << 12`
@@ -235,13 +235,7 @@ pub fn extract_object_action(
     unsupported: &mut Vec<UnsupportedAnimation>,
 ) -> Option<(BlockId, i32, ActionData)> {
     let adt = id_view.deref_struct("adt")?;
-
-    if adt.iter_listbase("drivers").next().is_some() {
-        unsupported.push(UnsupportedAnimation {
-            owner_name: owner_name.to_string(),
-            detail: "Animation drivers".to_string(),
-        });
-    }
+    let _ = (owner_name, unsupported);
 
     let mut fcurves = Vec::new();
     let mut primary_bid = None;
@@ -253,49 +247,6 @@ pub fn extract_object_action(
         if let Some(act_view) = blend.block_view(act_bid) {
             action_name = act_view.id_name().unwrap_or_else(|| "Action".to_string());
             collect_action_fcurves(blend, &act_view, slot_handle, &mut fcurves);
-        }
-    }
-
-    // Also inspect NLA tracks & strips when no active action (or to overlay strips)
-    if fcurves.is_empty() {
-        for (_tr_bid, tr_view) in adt.iter_listbase("nla_tracks") {
-            let tr_flag = tr_view.get_int_any("flag").unwrap_or(0);
-            // `NLATRACK_MUTED = 1 << 2`
-            if (tr_flag & 4) != 0 {
-                continue;
-            }
-            for (_st_bid, st_view) in tr_view.iter_listbase("strips") {
-                let st_flag = st_view.get_int_any("flag").unwrap_or(0);
-                // `NLASTRIP_FLAG_MUTED = 1 << 12`
-                if (st_flag & (1 << 12)) != 0 {
-                    continue;
-                }
-                let Some(st_act_bid) = st_view.deref_block("act") else {
-                    continue;
-                };
-                if primary_bid.is_none() {
-                    primary_bid = Some(st_act_bid);
-                }
-                let Some(st_act_view) = blend.block_view(st_act_bid) else {
-                    continue;
-                };
-                let strip_start = finite(st_view.get_f32("start").unwrap_or(1.0), 1.0);
-                let act_start = finite(st_view.get_f32("actstart").unwrap_or(1.0), 1.0);
-                let scale = finite(st_view.get_f32("scale").unwrap_or(1.0), 1.0).max(0.001);
-                let mut strip_fcs = Vec::new();
-                collect_action_fcurves(blend, &st_act_view, 0, &mut strip_fcs);
-                for fc in &mut strip_fcs {
-                    for k in &mut fc.keys {
-                        k.co[0] = strip_start + (k.co[0] - act_start) * scale;
-                        k.handle_left[0] = strip_start + (k.handle_left[0] - act_start) * scale;
-                        k.handle_right[0] = strip_start + (k.handle_right[0] - act_start) * scale;
-                    }
-                }
-                if action_name == "Action" {
-                    action_name = st_act_view.id_name().unwrap_or_else(|| "NLA".to_string());
-                }
-                fcurves.extend(strip_fcs);
-            }
         }
     }
 
@@ -576,17 +527,20 @@ fn parse_property(prop: &str) -> Option<ChannelProperty> {
     }
 }
 
-// Blender `DNA_constraint_types.h` constants
+// Blender `DNA_constraint_types.h` constants (verified against Blender 4.0 SDNA)
+const CONSTRAINT_TYPE_CHILDOF: i64 = 1;
 const CONSTRAINT_TYPE_TRACKTO: i64 = 2;
 const CONSTRAINT_TYPE_KINEMATIC: i64 = 3;
+const CONSTRAINT_TYPE_ROTLIMIT: i64 = 5;
+const CONSTRAINT_TYPE_LOCLIMIT: i64 = 6;
+const CONSTRAINT_TYPE_SIZELIMIT: i64 = 7;
+const CONSTRAINT_TYPE_ROTLIKE: i64 = 8;
 const CONSTRAINT_TYPE_LOCLIKE: i64 = 9;
-const CONSTRAINT_TYPE_ROTLIKE: i64 = 10;
-const CONSTRAINT_TYPE_SIZELIKE: i64 = 11;
-const CONSTRAINT_TYPE_LOCLIMIT: i64 = 14;
-const CONSTRAINT_TYPE_ROTLIMIT: i64 = 15;
-const CONSTRAINT_TYPE_SIZELIMIT: i64 = 16;
-const CONSTRAINT_TYPE_TRANSLIKE: i64 = 21;
-const CONSTRAINT_TYPE_DAMPTRACK: i64 = 26;
+const CONSTRAINT_TYPE_SIZELIKE: i64 = 10;
+const CONSTRAINT_TYPE_STRETCHTO: i64 = 15;
+const CONSTRAINT_TYPE_MINMAX: i64 = 16;
+const CONSTRAINT_TYPE_DAMPTRACK: i64 = 21;
+const CONSTRAINT_TYPE_TRANSLIKE: i64 = 23;
 
 const CONSTRAINT_DISABLE: i64 = 1 << 2;
 const CONSTRAINT_OFF: i64 = 1 << 9;
@@ -842,6 +796,66 @@ pub fn extract_constraints(
                     });
                 }
             }
+            CONSTRAINT_TYPE_CHILDOF => {
+                if let Some(dv) = blend
+                    .block_view_as(dbid, "bChildOfConstraint", 0)
+                    .or_else(|| blend.block_view(dbid))
+                {
+                    let flag = dv.get_int_any("flag").unwrap_or(0x1FF) as i32;
+                    let raw = dv.get_f32_array::<16>("invmat").unwrap_or(IDENTITY_MAT4);
+                    let mut inv_mat = IDENTITY_MAT4;
+                    for i in 0..16 {
+                        inv_mat[i] = finite(raw[i], IDENTITY_MAT4[i]);
+                    }
+                    out.push(ConstraintData {
+                        name,
+                        influence,
+                        target_object: resolve_tar(&dv, "tar"),
+                        subtarget: read_sub(&dv, "subtarget"),
+                        kind: ConstraintKind::ChildOf { inv_mat, flag },
+                    });
+                }
+            }
+            CONSTRAINT_TYPE_STRETCHTO => {
+                if let Some(dv) = blend
+                    .block_view_as(dbid, "bStretchToConstraint", 0)
+                    .or_else(|| blend.block_view(dbid))
+                {
+                    let org_length = finite(dv.get_f32("orglength").unwrap_or(1.0), 1.0).max(1e-4);
+                    let bulge = finite(dv.get_f32("bulge").unwrap_or(1.0), 1.0);
+                    let vol_mode = dv.get_int_any("volmode").unwrap_or(0).clamp(0, 3) as u8;
+                    out.push(ConstraintData {
+                        name,
+                        influence,
+                        target_object: resolve_tar(&dv, "tar"),
+                        subtarget: read_sub(&dv, "subtarget"),
+                        kind: ConstraintKind::StretchTo {
+                            org_length,
+                            bulge,
+                            vol_mode,
+                        },
+                    });
+                }
+            }
+            CONSTRAINT_TYPE_MINMAX => {
+                if let Some(dv) = blend
+                    .block_view_as(dbid, "bMinMaxConstraint", 0)
+                    .or_else(|| blend.block_view(dbid))
+                {
+                    let offset = finite(dv.get_f32("offset").unwrap_or(0.0), 0.0);
+                    let minmax_flag = dv.get_int_any("minmaxflag").unwrap_or(2).clamp(0, 5) as u8;
+                    out.push(ConstraintData {
+                        name,
+                        influence,
+                        target_object: resolve_tar(&dv, "tar"),
+                        subtarget: read_sub(&dv, "subtarget"),
+                        kind: ConstraintKind::Floor {
+                            offset,
+                            minmax_flag,
+                        },
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -869,4 +883,144 @@ pub fn attach_pose_constraints(
             pose[idx].constraints = extract_constraints(blend, &pview, ob_bid_to_index);
         }
     }
+}
+
+/// Extracts all unmuted multi-track NLA strips from `Object.adt.nla_tracks`,
+/// registering each strip's `bAction` via `register_action`.
+pub fn extract_object_nla_strips(
+    blend: &BlendFile<'_>,
+    ob_view: &StructView<'_>,
+    register_action: &mut dyn FnMut(BlockId, i32, ActionData) -> usize,
+) -> Vec<NlaStripData> {
+    let Some(adt) = ob_view.deref_struct("adt") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (_tbid, track) in adt.iter_listbase("nla_tracks") {
+        let tflag = track.get_int_any("flag").unwrap_or(0);
+        // NLATRACK_MUTED = 1 << 2
+        if (tflag & 4) != 0 {
+            continue;
+        }
+        for (_sbid, strip) in track.iter_listbase("strips") {
+            let sflag = strip.get_int_any("flag").unwrap_or(0);
+            // NLASTRIP_FLAG_MUTED = 1 << 12
+            if (sflag & (1 << 12)) != 0 {
+                continue;
+            }
+            let Some(act_bid) = strip.deref_block("act") else {
+                continue;
+            };
+            let Some(act_view) = blend.block_view(act_bid) else {
+                continue;
+            };
+            let mut fcurves = Vec::new();
+            collect_action_fcurves(blend, &act_view, 0, &mut fcurves);
+            if fcurves.is_empty() {
+                continue;
+            }
+            let act_name = act_view.id_name().unwrap_or_else(|| "NlaAction".to_string());
+            let action_index = register_action(
+                act_bid,
+                0,
+                ActionData {
+                    name: act_name,
+                    fcurves,
+                },
+            );
+            let start = finite(strip.get_f32("start").unwrap_or(1.0), 1.0);
+            let end = finite(strip.get_f32("end").unwrap_or(start + 1.0), start + 1.0);
+            let action_start = finite(strip.get_f32("actstart").unwrap_or(1.0), 1.0);
+            let action_end = finite(strip.get_f32("actend").unwrap_or(action_start + 1.0), action_start + 1.0);
+            let repeat = finite(strip.get_f32("repeat").unwrap_or(1.0), 1.0).max(0.01);
+            let scale = finite(strip.get_f32("scale").unwrap_or(1.0), 1.0).max(0.001);
+            let blend_in = finite(strip.get_f32("blendin").unwrap_or(0.0), 0.0).max(0.0);
+            let blend_out = finite(strip.get_f32("blendout").unwrap_or(0.0), 0.0).max(0.0);
+            // NLASTRIP_FLAG_USR_INFLUENCE = 1 << 6; when unset, Blender uses full 1.0 influence
+            let influence = if (sflag & (1 << 6)) != 0 {
+                finite(strip.get_f32("influence").unwrap_or(1.0), 1.0).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let blend_type = strip.get_int_any("blendmode").unwrap_or(0).clamp(0, 3) as u8;
+            out.push(NlaStripData {
+                action_index,
+                start,
+                end,
+                action_start,
+                action_end,
+                repeat,
+                scale,
+                blend_type,
+                blend_in,
+                blend_out,
+                influence,
+            });
+        }
+    }
+    out
+}
+
+/// Extracts arithmetic expression drivers from `Object.adt.drivers`.
+pub fn extract_object_drivers(
+    blend: &BlendFile<'_>,
+    ob_view: &StructView<'_>,
+    ob_bid_to_index: &HashMap<BlockId, usize>,
+) -> Vec<DriverData> {
+    let Some(adt) = ob_view.deref_struct("adt") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (_fbid, fc) in adt.iter_listbase("drivers") {
+        let Some(path_bid) = fc.deref_block("rna_path") else {
+            continue;
+        };
+        let path_bytes = blend.block_data(path_bid);
+        let nul = path_bytes.iter().position(|&b| b == 0).unwrap_or(path_bytes.len());
+        let rna_path = String::from_utf8_lossy(&path_bytes[..nul]).to_string();
+        let Some((target, property)) = parse_rna_path(&rna_path) else {
+            continue;
+        };
+        let array_index = fc.get_int_any("array_index").unwrap_or(0).max(0) as u32;
+        let Some(drv) = fc.deref_struct("driver") else {
+            continue;
+        };
+        let driver_type = drv.get_int_any("type").unwrap_or(2).clamp(0, 4) as u8;
+        let expression = drv.get_str("expression").unwrap_or_default();
+
+        let mut variables = Vec::new();
+        for (_vbid, var) in drv.iter_listbase("variables") {
+            let vname = var.get_str("name").unwrap_or_default();
+            if vname.is_empty() {
+                continue;
+            }
+            let var_type = var.get_int_any("type").unwrap_or(1).clamp(0, 3) as u8;
+            let mut target_object = None;
+            let mut trans_type = 0u8;
+            let target_object2 = None;
+            if let Some(t0) = var.sub_struct("targets") {
+                target_object = t0
+                    .deref_block("id")
+                    .and_then(|bid| ob_bid_to_index.get(&bid).copied());
+                trans_type = t0.get_int_any("transChan").unwrap_or(0).clamp(0, 8) as u8;
+            }
+            variables.push(DriverVarData {
+                name: vname,
+                var_type,
+                target_object,
+                trans_type,
+                target_object2,
+            });
+        }
+
+        out.push(DriverData {
+            target,
+            property,
+            array_index,
+            driver_type,
+            expression,
+            variables,
+        });
+    }
+    out
 }

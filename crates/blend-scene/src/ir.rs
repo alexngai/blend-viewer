@@ -399,6 +399,19 @@ pub enum ConstraintKind {
         pole_subtarget: Option<String>,
         pole_angle: f32,
     },
+    ChildOf {
+        inv_mat: [f32; 16],
+        flag: i32,
+    },
+    StretchTo {
+        org_length: f32,
+        bulge: f32,
+        vol_mode: u8,
+    },
+    Floor {
+        offset: f32,
+        minmax_flag: u8,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -409,6 +422,50 @@ pub struct ConstraintData {
     pub target_object: Option<usize>,
     pub subtarget: Option<String>,
     pub kind: ConstraintKind,
+}
+
+/// One active NLA strip referencing an action in `SceneIR.actions`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NlaStripData {
+    pub action_index: usize,
+    pub start: f32,
+    pub end: f32,
+    pub action_start: f32,
+    pub action_end: f32,
+    pub repeat: f32,
+    pub scale: f32,
+    /// `0` = Replace, `1` = Add, `2` = Subtract, `3` = Multiply.
+    pub blend_type: u8,
+    pub blend_in: f32,
+    pub blend_out: f32,
+    pub influence: f32,
+}
+
+/// One variable in a Blender animation driver (`DriverVar`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriverVarData {
+    pub name: String,
+    /// `0` = SingleProp, `1` = TransChan, `2` = RotDiff, `3` = LocDiff.
+    pub var_type: u8,
+    pub target_object: Option<usize>,
+    /// `0..2` = Loc XYZ, `3..5` = Rot XYZ, `6..8` = Scale XYZ.
+    pub trans_type: u8,
+    pub target_object2: Option<usize>,
+}
+
+/// Extracted animation driver (`FCurve` + `ChannelDriver`) evaluated safely in `<blend-viewer>`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriverData {
+    pub target: ChannelTarget,
+    pub property: ChannelProperty,
+    pub array_index: u32,
+    /// `0` = Average, `1` = Sum, `2` = Scripted, `3` = Min, `4` = Max.
+    pub driver_type: u8,
+    pub expression: String,
+    pub variables: Vec<DriverVarData>,
 }
 
 /// Pose-channel (`bPoseChannel`) rest values for one bone of an armature object.
@@ -572,9 +629,15 @@ pub struct SceneObject {
     pub armature_index: Option<usize>,
     /// Pose-channel rest values (for `OB_ARMATURE` objects).
     pub pose: Vec<PoseChannelData>,
-    /// Object-level constraints (`CopyLocation`, `TrackTo`, `Limit*`, etc.).
+    /// Object-level constraints (`CopyLocation`, `TrackTo`, `Limit*`, `ChildOf`, `StretchTo`, `Floor`, etc.).
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub constraints: Vec<ConstraintData>,
+    /// Multi-track NLA strips evaluated in track order.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub nla_strips: Vec<NlaStripData>,
+    /// Arithmetic expression drivers targeting object/pose/data properties.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub drivers: Vec<DriverData>,
     /// True when the object's Armature modifier has `ARM_DEF_QUATERNION` (Preserve Volume).
     pub armature_preserve_volume: bool,
 }
