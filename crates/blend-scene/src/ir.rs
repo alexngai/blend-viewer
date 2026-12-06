@@ -864,6 +864,8 @@ pub struct WorldData {
     pub has_sky: bool,
     pub sun_elevation: f32,
     pub sun_rotation: f32,
+    pub view_transform: String,
+    pub exposure: f32,
 }
 
 #[derive(Debug, Clone)]

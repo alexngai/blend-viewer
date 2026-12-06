@@ -115,29 +115,165 @@ uniform mat4 uInvViewProj;
 uniform vec3 uCameraPos;
 uniform vec3 uSunDir;
 uniform float uStrength;
+uniform int uHasEnvMap;
+uniform int uEnvIsHdr;
+uniform sampler2D uEnvMap;
+uniform int uOutputLinear;
 out vec4 fragColor;
+
+const float PI = 3.14159265359;
+
+vec2 dirToEquirectUv(vec3 d) {
+  float phi = atan(d.z, d.x);
+  float theta = acos(clamp(d.y, -1.0, 1.0));
+  return vec2(phi / (2.0 * PI) + 0.5, theta / PI);
+}
 
 void main() {
   vec4 farW = uInvViewProj * vec4(vNdc, 1.0, 1.0);
   vec3 dir = normalize(farW.xyz / max(farW.w, 1e-5) - uCameraPos);
-  float h = clamp(dir.y, -1.0, 1.0);
-  vec3 ground = vec3(0.16, 0.17, 0.19);
-  vec3 horizon = vec3(0.72, 0.80, 0.88);
-  vec3 zenith = vec3(0.14, 0.34, 0.74);
-  vec3 sky = h >= 0.0
-    ? mix(horizon, zenith, pow(h, 0.58))
-    : mix(horizon * 0.65, ground, pow(-h, 0.45));
-
-  vec3 sunD = normalize(uSunDir);
-  float sunCos = max(dot(dir, sunD), 0.0);
-  // Mie horizon glow + crisp solar disc
-  sky += vec3(1.0, 0.82, 0.58) * pow(sunCos, 12.0) * 0.35;
-  sky += vec3(2.4, 2.2, 1.9) * smoothstep(0.9985, 0.9996, sunCos);
-  sky *= clamp(uStrength, 0.1, 4.0);
-  // ACES tone-map + gamma
-  sky = clamp((sky * (2.51 * sky + 0.03)) / (sky * (2.43 * sky + 0.59) + 0.14), 0.0, 1.0);
-  sky = pow(sky, vec3(1.0 / 2.2));
+  vec3 sky;
+  if (uHasEnvMap != 0) {
+    vec3 s = textureLod(uEnvMap, dirToEquirectUv(dir), 0.0).rgb;
+    if (uEnvIsHdr == 0) s = pow(max(s, vec3(0.0)), vec3(2.2));
+    sky = s * clamp(uStrength, 0.0, 10.0);
+  } else {
+    float h = clamp(dir.y, -1.0, 1.0);
+    vec3 ground = vec3(0.16, 0.17, 0.19);
+    vec3 horizon = vec3(0.72, 0.80, 0.88);
+    vec3 zenith = vec3(0.14, 0.34, 0.74);
+    sky = h >= 0.0
+      ? mix(horizon, zenith, pow(h, 0.58))
+      : mix(horizon * 0.65, ground, pow(-h, 0.45));
+    vec3 sunD = normalize(uSunDir);
+    float sunCos = max(dot(dir, sunD), 0.0);
+    sky += vec3(1.0, 0.82, 0.58) * pow(sunCos, 12.0) * 0.35;
+    sky += vec3(2.4, 2.2, 1.9) * smoothstep(0.9985, 0.9996, sunCos);
+    sky *= clamp(uStrength, 0.1, 4.0);
+  }
+  if (uOutputLinear == 0) {
+    sky = clamp((sky * (2.51 * sky + 0.03)) / (sky * (2.43 * sky + 0.59) + 0.14), 0.0, 1.0);
+    sky = pow(sky, vec3(1.0 / 2.2));
+  }
   fragColor = vec4(sky, 1.0);
+}
+`;
+
+export const POST_VERT = `#version 300 es
+precision highp float;
+out vec2 vUv;
+void main() {
+  vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+  vUv = pos * 0.5 + 0.5;
+  gl_Position = vec4(pos, 0.0, 1.0);
+}
+`;
+
+export const BLOOM_EXTRACT_FRAG = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uSceneTex;
+uniform float uThreshold;
+out vec4 fragColor;
+
+void main() {
+  vec3 c = texture(uSceneTex, vUv).rgb;
+  float lum = max(max(c.r, c.g), c.b);
+  float soft = clamp((lum - uThreshold + 0.35) / 0.7, 0.0, 1.0);
+  float contrib = max(lum - uThreshold, 0.0) + soft * soft * 0.18;
+  fragColor = vec4(c * (contrib / max(lum, 1e-4)), 1.0);
+}
+`;
+
+export const BLOOM_BLUR_FRAG = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uTex;
+uniform vec2 uDir;
+out vec4 fragColor;
+
+void main() {
+  vec2 texel = 1.0 / vec2(textureSize(uTex, 0));
+  vec3 acc = texture(uTex, vUv).rgb * 0.227027;
+  acc += (texture(uTex, vUv + uDir * texel * 1.384615).rgb + texture(uTex, vUv - uDir * texel * 1.384615).rgb) * 0.316216;
+  acc += (texture(uTex, vUv + uDir * texel * 3.230769).rgb + texture(uTex, vUv - uDir * texel * 3.230769).rgb) * 0.070270;
+  fragColor = vec4(acc, 1.0);
+}
+`;
+
+export const POST_FRAG = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uSceneTex;
+uniform sampler2D uBloomTex;
+uniform float uBloomIntensity;
+uniform float uExposure;
+uniform int uToneMap;
+out vec4 fragColor;
+
+// Clean-room AgX tone-mapping approximation (Blender 4.0+ style highlight desaturation)
+vec3 agxDefaultContrastApprox(vec3 x) {
+  vec3 x2 = x * x;
+  vec3 x4 = x2 * x2;
+  return + 15.5     * x4 * x2
+         - 40.14    * x4 * x
+         + 31.96    * x4
+         - 6.868    * x2 * x
+         + 0.4298   * x2
+         + 0.1191   * x
+         - 0.00232;
+}
+
+vec3 toneMapAgX(vec3 val) {
+  const mat3 agxInset = mat3(
+    0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+    0.0784335999999992, 0.878468636469772, 0.0784336,
+    0.0792237451477643, 0.0791661274605434, 0.879142973793104
+  );
+  const mat3 agxOutset = mat3(
+    1.19687900512017, -0.0528968517574562, -0.0529716355144438,
+    -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
+    -0.0990297440797205, -0.0989611768448433, 1.15107367264116
+  );
+  val = max(val, vec3(1e-6));
+  val = agxInset * val;
+  const float minEv = -12.47393;
+  const float maxEv = 4.026069;
+  val = clamp(log2(val), minEv, maxEv);
+  val = (val - minEv) / (maxEv - minEv);
+  val = agxDefaultContrastApprox(val);
+  val = agxOutset * val;
+  return clamp(val, 0.0, 1.0);
+}
+
+vec3 toneMapAces(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+vec3 toneMapFilmic(vec3 x) {
+  vec3 a = max(vec3(0.0), x - 0.004);
+  vec3 r = (a * (6.2 * a + 0.5)) / (a * (6.2 * a + 1.7) + 0.06);
+  return pow(clamp(r, 0.0, 1.0), vec3(2.2));
+}
+
+void main() {
+  vec3 col = texture(uSceneTex, vUv).rgb;
+  if (uBloomIntensity > 0.001) {
+    col += texture(uBloomTex, vUv).rgb * uBloomIntensity;
+  }
+  col *= pow(2.0, uExposure);
+
+  if (uToneMap == 0) {
+    // AgX polynomial already outputs display sRGB-encoded values
+    col = toneMapAgX(col);
+  } else if (uToneMap == 1) {
+    col = pow(toneMapAces(col), vec3(1.0 / 2.2));
+  } else if (uToneMap == 2) {
+    col = pow(toneMapFilmic(col), vec3(1.0 / 2.2));
+  } else {
+    col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
+  }
+  fragColor = vec4(col, 1.0);
 }
 `;
 
@@ -241,6 +377,15 @@ float sampleShadowPcf(sampler2D shadowMap, vec4 lightSpacePos, float ndl, int ha
 }
 
 vec3 sampleStudioEnv(vec3 dir, float roughness, vec3 worldTint) {
+  if (uHasEnvMap != 0) {
+    float phi = atan(dir.z, dir.x);
+    float theta = acos(clamp(dir.y, -1.0, 1.0));
+    vec2 uv = vec2(phi / (2.0 * PI) + 0.5, theta / PI);
+    float lod = clamp(roughness, 0.0, 1.0) * uEnvMaxMip;
+    vec3 s = textureLod(uEnvMap, uv, lod).rgb;
+    if (uEnvIsHdr == 0) s = pow(max(s, vec3(0.0)), vec3(2.2));
+    return s * clamp(uEnvStrength, 0.0, 10.0);
+  }
   float y = dir.y;
   vec3 ground = mix(vec3(0.09, 0.095, 0.11), worldTint * 0.35, 0.45);
   vec3 horizon = mix(vec3(0.32, 0.34, 0.38), worldTint * 0.95, 0.55);
@@ -352,8 +497,10 @@ vec4 shadePbrSurface(
       scatter += s.volumeColor * ce.rgb * atten * clamp(phase, 0.15, 2.5);
     }
     vec3 vcol = scatter * volAlpha + s.volumeEmission * (0.45 + 0.55 * volAlpha);
-    vcol = acesToneMap(vcol);
-    vcol = pow(vcol, vec3(1.0 / 2.2));
+    if (uOutputLinear == 0) {
+      vcol = acesToneMap(vcol);
+      vcol = pow(vcol, vec3(1.0 / 2.2));
+    }
     return vec4(vcol, max(volAlpha, length(s.volumeEmission) > 0.01 ? 0.25 : 0.0));
   }
 
@@ -510,8 +657,10 @@ vec4 shadePbrSurface(
   }
 
   vec3 color = ambient + Lo + s.emissive;
-  color = acesToneMap(color);
-  color = pow(color, vec3(1.0 / 2.2));
+  if (uOutputLinear == 0) {
+    color = acesToneMap(color);
+    color = pow(color, vec3(1.0 / 2.2));
+  }
   return vec4(color, outAlpha);
 }
 `;
@@ -550,6 +699,12 @@ uniform int uShadowLightIdx0;
 uniform int uShadowLightIdx1;
 uniform sampler2D uShadowMap0;
 uniform sampler2D uShadowMap1;
+uniform int uHasEnvMap;
+uniform int uEnvIsHdr;
+uniform float uEnvStrength;
+uniform float uEnvMaxMip;
+uniform sampler2D uEnvMap;
+uniform int uOutputLinear;
 
 uniform int uHasBaseColorTex;
 uniform sampler2D uBaseColorTex;
@@ -850,6 +1005,12 @@ uniform int uShadowLightIdx0;
 uniform int uShadowLightIdx1;
 uniform sampler2D uShadowMap0;
 uniform sampler2D uShadowMap1;
+uniform int uHasEnvMap;
+uniform int uEnvIsHdr;
+uniform float uEnvStrength;
+uniform float uEnvMaxMip;
+uniform sampler2D uEnvMap;
+uniform int uOutputLinear;
 
 uniform int uHasBaseColorTex;
 uniform sampler2D uBaseColorTex;

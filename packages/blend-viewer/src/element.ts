@@ -6,6 +6,7 @@ import type {
   ResolvedShadingMode,
   SceneDiagnostics,
   ShadingMode,
+  ToneMappingMode,
   ViewerManifest,
 } from "./types.js";
 import { VIEWER_STYLES } from "./ui/styles.js";
@@ -58,6 +59,8 @@ export class BlendViewerElement extends BaseElement {
   private outlinerTreeEl!: HTMLDivElement;
   private outlinerToggleBtn!: HTMLButtonElement;
   private cameraSelectEl!: HTMLSelectElement;
+  private toneSelectEl!: HTMLSelectElement;
+  private bloomToggleBtn!: HTMLButtonElement;
   private diagWrapEl!: HTMLDivElement;
   private diagBtnEl!: HTMLButtonElement;
   private diagDrawerEl!: HTMLDivElement;
@@ -190,6 +193,7 @@ export class BlendViewerElement extends BaseElement {
 
       this.populateOutliner(session.manifest);
       this.populateCameras(session.manifest);
+      this.syncPostUi();
       this.updateTimelineUi();
       this.renderDiagnostics();
       this.updateStatsPill(session.manifest);
@@ -281,6 +285,18 @@ export class BlendViewerElement extends BaseElement {
     this.renderer?.setFrame(frame);
   }
 
+  /** Sets the HDR post-processing tone mapping curve (`agx`, `aces`, `filmic`, or `standard`). */
+  setToneMapping(mode: ToneMappingMode): void {
+    this.renderer?.setToneMapping(mode);
+    this.syncPostUi();
+  }
+
+  /** Enables or disables the quarter-resolution HDR Bloom post-processing pass. */
+  setBloomEnabled(enabled: boolean): void {
+    this.renderer?.setBloomEnabled(enabled);
+    this.syncPostUi();
+  }
+
   private resolveShading(manifest: ViewerManifest): ResolvedShadingMode {
     if (this.shadingAttr !== "auto") return this.shadingAttr;
     const hasMaterials = manifest.materials.length > 0;
@@ -360,6 +376,13 @@ export class BlendViewerElement extends BaseElement {
         </div>
         <div class="bv-group">
           <div class="bv-segmented" data-role="shading-bar"></div>
+          <select class="bv-select" data-role="tone-select" title="Tone mapping curve">
+            <option value="agx">AgX</option>
+            <option value="aces">ACES</option>
+            <option value="filmic">Filmic</option>
+            <option value="standard">Std</option>
+          </select>
+          <button class="bv-btn active" data-role="bloom-toggle" title="Toggle HDR Bloom">Bloom</button>
           <select class="bv-select" data-role="camera-select" title="Camera view">
             <option value="preset:iso">Orbit (Iso)</option>
             <option value="preset:front">Front</option>
@@ -400,6 +423,8 @@ export class BlendViewerElement extends BaseElement {
     this.outlinerTreeEl = root.querySelector(".bv-tree")!;
     this.outlinerToggleBtn = root.querySelector('[data-role="outliner-toggle"]')!;
     this.cameraSelectEl = root.querySelector('[data-role="camera-select"]')!;
+    this.toneSelectEl = root.querySelector('[data-role="tone-select"]')!;
+    this.bloomToggleBtn = root.querySelector('[data-role="bloom-toggle"]')!;
     this.diagWrapEl = root.querySelector(".bv-diag-wrap")!;
     this.diagBtnEl = root.querySelector('[data-role="diag-btn"]')!;
     this.diagDrawerEl = root.querySelector(".bv-diag-drawer")!;
@@ -411,6 +436,15 @@ export class BlendViewerElement extends BaseElement {
     this.timelinePlayBtn = root.querySelector('[data-role="timeline-play"]')!;
     this.timelineSliderEl = root.querySelector('[data-role="timeline-slider"]')!;
     this.timelineLabelEl = root.querySelector('[data-role="timeline-label"]')!;
+
+    this.toneSelectEl.addEventListener("change", () => {
+      this.renderer?.setToneMapping(this.toneSelectEl.value as ToneMappingMode);
+    });
+    this.bloomToggleBtn.addEventListener("click", () => {
+      const cur = this.renderer?.getPostSettings().bloomEnabled ?? true;
+      this.renderer?.setBloomEnabled(!cur);
+      this.syncPostUi();
+    });
 
     this.timelinePlayBtn.addEventListener("click", () => {
       this.renderer?.togglePlay();
@@ -509,6 +543,13 @@ export class BlendViewerElement extends BaseElement {
     for (const [mode, btn] of this.shadingButtons) {
       btn.classList.toggle("active", mode === this.shadingAttr);
     }
+  }
+
+  private syncPostUi(): void {
+    const post = this.renderer?.getPostSettings();
+    if (!post) return;
+    this.toneSelectEl.value = post.toneMapping;
+    this.bloomToggleBtn.classList.toggle("active", post.bloomEnabled);
   }
 
   private updateTimelineUi(): void {

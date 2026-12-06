@@ -1402,12 +1402,128 @@ def build_all_fixtures(out_dir):
 
     save_fixture(out_dir, "27_m8_shadows_sss_volumes_cycles", compress_zstd=True)
 
+    # =========================================================================
+    # MILESTONE 9 FIXTURE — Packed Radiance .hdr IBL, Skybox, HDR Bloom & AgX
+    # =========================================================================
+    clear_scene()
+    scene = bpy.context.scene
+    try:
+        scene.view_settings.view_transform = "AgX"
+    except Exception:
+        scene.view_settings.view_transform = "Filmic"
+    scene.view_settings.exposure = 0.0
+
+    # Generate a clean synthetic 64x32 Radiance .hdr (RGBE) studio environment map
+    hdr_w, hdr_h = 64, 32
+    hdr_path = os.path.join(tmp_dir, "studio_env.hdr")
+    def float_to_rgbe(r, g, b):
+        v = max(r, g, b)
+        if v < 1e-32:
+            return bytes((0, 0, 0, 0))
+        m, e = math.frexp(v)
+        s = m * 256.0 / v
+        return bytes((
+            min(255, max(0, int(r * s))),
+            min(255, max(0, int(g * s))),
+            min(255, max(0, int(b * s))),
+            min(255, max(0, e + 128)),
+        ))
+
+    with open(hdr_path, "wb") as f:
+        f.write(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n")
+        f.write(f"-Y {hdr_h} +X {hdr_w}\n".encode("ascii"))
+        for y in range(hdr_h):
+            theta = (y + 0.5) / hdr_h * math.pi  # 0=zenith, pi=nadir
+            dy = math.cos(theta)
+            sin_t = math.sin(theta)
+            for x in range(hdr_w):
+                phi = (x + 0.5) / hdr_w * 2.0 * math.pi
+                dx = sin_t * math.cos(phi)
+                dz = sin_t * math.sin(phi)
+                # Studio gradient: deep indigo zenith, warm sunset horizon, dark floor
+                if dy >= 0.0:
+                    t = dy ** 0.65
+                    r = 0.95 * (1 - t) + 0.12 * t
+                    g = 0.62 * (1 - t) + 0.28 * t
+                    b = 0.45 * (1 - t) + 0.72 * t
+                else:
+                    t = (-dy) ** 0.5
+                    r = 0.30 * (1 - t) + 0.05 * t
+                    g = 0.25 * (1 - t) + 0.05 * t
+                    b = 0.28 * (1 - t) + 0.07 * t
+                # Bright HDR key softbox (RGB up to 16.0) + cool cyan rim softbox
+                d_key = max(0.0, dx * 0.6 + dy * 0.65 + dz * 0.46)
+                d_rim = max(0.0, dx * -0.75 + dy * 0.35 + dz * -0.56)
+                key_box = (d_key ** 18) * 14.0
+                rim_box = (d_rim ** 14) * 6.0
+                r += key_box * 1.0 + rim_box * 0.25
+                g += key_box * 0.85 + rim_box * 0.75
+                b += key_box * 0.65 + rim_box * 1.2
+                f.write(float_to_rgbe(r, g, b))
+
+    world = bpy.data.worlds.new("StudioHdriWorld")
+    scene.world = world
+    world.use_nodes = True
+    w_nt = world.node_tree
+    w_bg = w_nt.nodes.get("Background")
+    env_img = bpy.data.images.load(hdr_path)
+    env_img.pack()
+    env_node = w_nt.nodes.new("ShaderNodeTexEnvironment")
+    env_node.image = env_img
+    if w_bg:
+        w_nt.links.new(env_node.outputs["Color"], w_bg.inputs["Color"])
+        w_bg.inputs["Strength"].default_value = 1.0
+
+    # 1. Mirror Chrome Sphere (sharp HDRI reflection at mip 0)
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=40, ring_count=20, radius=0.9, location=(-2.0, 0.0, 0.95))
+    chrome = bpy.context.active_object
+    chrome.name = "ChromeMirror"
+    for p in chrome.data.polygons:
+        p.use_smooth = True
+    chrome.data.materials.append(make_pbr_mat("MirrorChrome", (0.96, 0.97, 0.98, 1.0), 1.0, 0.04))
+
+    # 2. High-energy Neon Emissive Torus (triggers HDR Bloom glow + AgX highlight rolloff)
+    bpy.ops.mesh.primitive_torus_add(
+        major_radius=0.75, minor_radius=0.22, major_segments=36, minor_segments=16, location=(0.0, 0.0, 1.0)
+    )
+    torus = bpy.context.active_object
+    torus.name = "NeonBloomTorus"
+    torus.rotation_euler = (math.radians(72), 0.0, math.radians(18))
+    for p in torus.data.polygons:
+        p.use_smooth = True
+    mat_neon = make_pbr_mat("NeonCyan", (0.05, 0.15, 0.25, 1.0), 0.2, 0.25)
+    n_bsdf = mat_neon.node_tree.nodes.get("Principled BSDF")
+    if "Emission Color" in n_bsdf.inputs:
+        n_bsdf.inputs["Emission Color"].default_value = (0.15, 0.85, 1.0, 1.0)
+    elif "Emission" in n_bsdf.inputs:
+        n_bsdf.inputs["Emission"].default_value = (0.15, 0.85, 1.0, 1.0)
+    if "Emission Strength" in n_bsdf.inputs:
+        n_bsdf.inputs["Emission Strength"].default_value = 6.5
+    torus.data.materials.append(mat_neon)
+
+    # 3. Brushed Rough Gold Sphere (blurred HDRI IBL reflection at higher mip)
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=40, ring_count=20, radius=0.9, location=(2.0, 0.0, 0.95))
+    gold = bpy.context.active_object
+    gold.name = "RoughGold"
+    for p in gold.data.polygons:
+        p.use_smooth = True
+    gold.data.materials.append(make_pbr_mat("BrushedGold", (0.98, 0.76, 0.30, 1.0), 1.0, 0.42))
+
+    # Glossy dark pedestal floor
+    bpy.ops.mesh.primitive_plane_add(size=10.0, location=(0.0, 0.0, 0.0))
+    ped = bpy.context.active_object
+    ped.name = "StudioFloor"
+    ped.data.materials.append(make_pbr_mat("DarkSlate", (0.14, 0.15, 0.18, 1.0), 0.15, 0.28))
+
+    add_default_cam_and_light()
+    save_fixture(out_dir, "28_m9_hdri_ibl_bloom_agx", compress_zstd=True)
+
     shutil.rmtree(tmp_dir, ignore_errors=True)
     # Remove any .blend1 backup files
     for fname in os.listdir(out_dir):
         if fname.endswith(".blend1"):
             os.remove(os.path.join(out_dir, fname))
-    print(f"Generated 27 fixtures in {out_dir}")
+    print(f"Generated 28 fixtures in {out_dir}")
 
 
 if __name__ == "__main__":

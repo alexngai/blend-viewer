@@ -23,10 +23,10 @@ This roadmap tracks completed milestones (**M0–M7**) and planned waves (**M8�
 - **Volume Shaders:** `Material Output.Volume` inspection for `ShaderNodeVolumePrincipled`, `ShaderNodeVolumeScatter`, and `ShaderNodeVolumeAbsorption` rendered with Beer-Lambert optical-depth attenuation + Henyey-Greenstein scattering phase + volumetric emission (and procedural 3D shader graph inputs).
 - **Cycles Shader Nodes:** `ShaderNodeTexSky` (Nishita/Preetham procedural sky dome backdrop + shader node), `ShaderNodeLightPath`, `ShaderNodeDisplacement` / `ShaderNodeVectorDisplacement` (converted to screen-space bump relief), `ShaderNodeTexMagic`, and `ShaderNodeBevel`.
 
-### Milestone 9 — HDRI / EXR Environment Maps, Real PMREM IBL & Post-Processing
-- Pure-JS/WASM Radiance `.hdr` (RGBE) and OpenEXR `.exr` decoders for packed `ShaderNodeTexEnvironment` textures.
-- GPU equirectangular-to-cubemap conversion, prefiltered GGX specular PMREM mip chain, and spherical-harmonics diffuse irradiance IBL.
-- Post-processing pipeline: HDR offscreen render target, Bloom/Glare pass, AgX / Filmic tone-mapping curve selector, and optional FXAA / Depth-of-Field.
+### Milestone 9 — HDRI Environment Maps, Mipmapped IBL & Post-Processing *(Completed)*
+- **Clean-Room Radiance `.hdr` (RGBE) Decoder:** Pure-TypeScript decoder (`decodeRadianceHdr`) supporting uncompressed and new-style adaptive RLE `.hdr` packed `ShaderNodeTexEnvironment` textures, with MIME sniffing (`image/vnd.radiance` / `image/x-exr`) in `blend-scene` and IEEE-754 half-float (`gl.RGBA16F` + `gl.HALF_FLOAT`) mipmap pyramid generation (works on 100% of WebGL2 devices without requiring `OES_texture_float_linear`).
+- **Equirectangular Skybox & Mipmapped IBL:** Real-time equirectangular HDR/LDR skybox backdrop and roughness-based `textureLod` IBL specular/diffuse sampling on `TEXTURE7`.
+- **HDR Offscreen Post-Processing:** `RGBA16F` HDR framebuffer (`EXT_color_buffer_float`, with graceful direct-canvas fallback), quarter-resolution separable Gaussian HDR Bloom pass, and selectable **AgX / ACES / Filmic / Standard** tone-mapping curves seeded from Blender's `Scene.view_settings.view_transform` & `exposure` (with HUD dropdown + Bloom toggle).
 
 ### Milestone 10 — Remaining Geometry, Modifiers & Object Types
 - **Modifiers:** `Boolean` (CSG union/difference/intersection), `Decimate`, `Remesh` (voxel Surface Nets), `Shrinkwrap`, `Curve` deform, `Lattice` deform (`OB_LATTICE`), `Skin`, `MeshDeform`, `SurfaceDeform`, `Hook`, `Mask`, `Build`, `Ocean`, `Wave`, `Multires`.

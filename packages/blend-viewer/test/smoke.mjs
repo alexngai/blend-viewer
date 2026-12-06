@@ -3,7 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { BlendWasmEngine, NoopBakeProvider, parseGlb, SceneAnimator } from "../dist/blend-viewer.js";
+import {
+  BlendWasmEngine,
+  decodeRadianceHdr,
+  NoopBakeProvider,
+  parseGlb,
+  SceneAnimator,
+} from "../dist/blend-viewer.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "../../..");
@@ -338,9 +344,34 @@ for (const [file, expectedTris] of [
   session.dispose();
 }
 
-// 14. Verify error handling on corrupted input
+// 14. Verify M9 HDRI Environment Map, Radiance .hdr RGBE decoder, AgX & Emission
+{
+  const data = fs.readFileSync(path.join(fixturesDir, "28_m9_hdri_ibl_bloom_agx.blend"));
+  const session = engine.load(data);
+  assert.equal(session.manifest.diagnostics.fidelity, "full");
+  const w = session.manifest.world;
+  assert.ok(w && w.envTexture !== null, "Expected world.envTexture to be set");
+  assert.equal(w.viewTransform, "AgX");
+  const envImg = session.manifest.packedImages.find((img) => img.id === w.envTexture);
+  assert.ok(envImg, "Expected packed HDRI image in manifest.packedImages");
+  assert.equal(envImg.mimeType, "image/vnd.radiance");
+  const hdrBytes = session.getPackedImageBytes(envImg.id);
+  const decoded = decodeRadianceHdr(hdrBytes);
+  assert.equal(decoded.width, 64);
+  assert.equal(decoded.height, 32);
+  let maxVal = 0;
+  for (let i = 0; i < decoded.data.length; i += 4) {
+    maxVal = Math.max(maxVal, decoded.data[i], decoded.data[i + 1], decoded.data[i + 2]);
+  }
+  assert.ok(maxVal > 5.0, `Expected HDR peak radiance > 5.0, got ${maxVal}`);
+  const neonMat = session.manifest.materials.find((m) => m.name === "NeonCyan");
+  assert.ok(neonMat && Math.max(...neonMat.emissive) > 4.0);
+  session.dispose();
+}
+
+// 15. Verify error handling on corrupted input
 {
   assert.throws(() => engine.load(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])));
 }
 
-console.log("All M0-M8 blend-viewer JS/WASM/GLB/ShaderGraph/Animation/Skinning/M5-M8 tests passed!");
+console.log("All M0-M9 blend-viewer JS/WASM/GLB/ShaderGraph/Animation/Skinning/M5-M9 tests passed!");

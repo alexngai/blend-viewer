@@ -191,10 +191,23 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         rgba: t.rgba,
     });
 
+    let (view_transform, exposure) = scene_view
+        .as_ref()
+        .and_then(|s| s.sub_struct("view_settings"))
+        .map(|vs| {
+            let vt = vs
+                .get_str("view_transform")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "AgX".to_string());
+            let ex = vs.get_f32("exposure").unwrap_or(0.0);
+            (vt, if ex.is_finite() { ex.clamp(-8.0, 8.0) } else { 0.0 })
+        })
+        .unwrap_or_else(|| ("AgX".to_string(), 0.0));
+
     let world = scene_view
         .as_ref()
         .and_then(|s| s.deref_block("world"))
-        .and_then(|wbid| ctx.mat_ctx.extract_world(blend, wbid));
+        .and_then(|wbid| ctx.mat_ctx.extract_world(blend, wbid, view_transform, exposure));
 
     let diagnostics = SceneDiagnostics {
         blender_version: blend.full_version_string(),

@@ -5,6 +5,8 @@ export { evaluateFCurve, SceneAnimator } from "./renderer/animation.js";
 export type { EvaluatedFrame } from "./renderer/animation.js";
 export { parseGlb } from "./renderer/glb-loader.js";
 export type { GlbPrimitive, ParsedGlbScene } from "./renderer/glb-loader.js";
+export { decodeRadianceHdr } from "./renderer/hdr-decoder.js";
+export type { DecodedHdrImage } from "./renderer/hdr-decoder.js";
 export { WebGL2Renderer } from "./renderer/webgl2-renderer.js";
 export type { CameraPreset } from "./renderer/webgl2-renderer.js";
 export { BlendWasmEngine } from "./wasm-bridge.js";

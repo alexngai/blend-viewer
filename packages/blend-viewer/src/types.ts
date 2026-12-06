@@ -310,6 +310,8 @@ export interface MaterialData {
   shaderGraph?: ShaderGraphData | null;
 }
 
+export type ToneMappingMode = "agx" | "aces" | "filmic" | "standard";
+
 export interface WorldData {
   name: string;
   color: [number, number, number];
@@ -318,6 +320,8 @@ export interface WorldData {
   hasSky?: boolean;
   sunElevation?: number;
   sunRotation?: number;
+  viewTransform?: string;
+  exposure?: number;
 }
 
 export interface ManifestImage {

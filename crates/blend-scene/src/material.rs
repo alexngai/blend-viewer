@@ -244,7 +244,13 @@ impl MaterialContext {
 
     /// Extracts `Scene.world` background color, strength, optional packed environment texture,
     /// and procedural Nishita/Preetham `ShaderNodeTexSky` parameters.
-    pub fn extract_world(&mut self, blend: &BlendFile<'_>, world_bid: BlockId) -> Option<WorldData> {
+    pub fn extract_world(
+        &mut self,
+        blend: &BlendFile<'_>,
+        world_bid: BlockId,
+        view_transform: String,
+        exposure: f32,
+    ) -> Option<WorldData> {
         let view = blend.block_view(world_bid)?;
         let name = view.id_name().unwrap_or_else(|| "World".to_string());
         let mut color = [
@@ -329,6 +335,8 @@ impl MaterialContext {
             has_sky,
             sun_elevation,
             sun_rotation,
+            view_transform,
+            exposure,
         })
     }
 
@@ -605,7 +613,11 @@ fn read_socket_float(node: &StructView<'_>, socket_name: &str) -> Option<f32> {
 }
 
 fn sniff_image_mime(bytes: &[u8], name: &str) -> String {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    if bytes.starts_with(b"#?RADIANCE") || bytes.starts_with(b"#?RGBE") {
+        "image/vnd.radiance".into()
+    } else if bytes.starts_with(&[0x76, 0x2F, 0x31, 0x01]) {
+        "image/x-exr".into()
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         "image/png".into()
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         "image/jpeg".into()
@@ -615,7 +627,11 @@ fn sniff_image_mime(bytes: &[u8], name: &str) -> String {
         "image/bmp".into()
     } else {
         let lower = name.to_lowercase();
-        if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        if lower.ends_with(".hdr") || lower.ends_with(".pic") {
+            "image/vnd.radiance".into()
+        } else if lower.ends_with(".exr") {
+            "image/x-exr".into()
+        } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
             "image/jpeg".into()
         } else if lower.ends_with(".webp") {
             "image/webp".into()

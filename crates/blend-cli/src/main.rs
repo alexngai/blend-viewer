@@ -445,6 +445,27 @@ fn cmd_corpus_test(dir: &Path) -> Result<(), String> {
                     errs.push("expected Volume material with is_volume = true".into());
                 }
             }
+            "28_m9_hdri_ibl_bloom_agx" => {
+                if diag.fidelity != blend_scene::Fidelity::Full {
+                    errs.push(format!("expected Full fidelity, got {:?}", diag.fidelity));
+                }
+                let has_hdr = eval
+                    .manifest
+                    .packed_images
+                    .iter()
+                    .any(|img| img.mime_type == "image/vnd.radiance");
+                if !has_hdr {
+                    errs.push("expected packed Radiance .hdr image/vnd.radiance".into());
+                }
+                if !eval
+                    .manifest
+                    .world
+                    .as_ref()
+                    .is_some_and(|w| w.env_texture.is_some())
+                {
+                    errs.push("expected World with env_texture".into());
+                }
+            }
             // All static M0/M1 mesh fixtures: strict < 1e-4 parity with Blender base geometry
             _ => {
                 if diag.stats.triangles != meta.total_base_triangles {

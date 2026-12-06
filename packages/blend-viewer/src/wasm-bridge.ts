@@ -28,6 +28,8 @@ export interface LoadedBlendSession {
   getGeometryArena(): Uint8Array;
   /** Copies a packed image slice into a Blob for lazy `createImageBitmap` decoding. */
   getPackedImageBlob(imageId: number): Blob | null;
+  /** Returns a standalone Uint8Array copy of a packed image (e.g. for `.hdr` RGBE decoding). */
+  getPackedImageBytes(imageId: number): Uint8Array | null;
   /** Returns decoded `TEST` RGBA thumbnail pixels if present in the file. */
   getThumbnailRgba(): { width: number; height: number; rgba: Uint8ClampedArray } | null;
   /** Releases the WASM session and its arena memory. */
@@ -145,6 +147,15 @@ export class BlendWasmEngine {
         const copy = new Uint8Array(len);
         copy.set(slice);
         return new Blob([copy], { type: desc?.mimeType ?? "image/png" });
+      },
+      getPackedImageBytes: (imageId: number) => {
+        if (disposed) return null;
+        const ptr = exports.bv_get_packed_image_ptr(handle, imageId);
+        const len = exports.bv_get_packed_image_len(handle, imageId);
+        if (!ptr || !len) return null;
+        const copy = new Uint8Array(len);
+        copy.set(new Uint8Array(exports.memory.buffer, ptr, len));
+        return copy;
       },
       getThumbnailRgba: () => {
         if (disposed || !manifest.thumbnail) return null;

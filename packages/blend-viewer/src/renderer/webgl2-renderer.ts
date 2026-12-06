@@ -4,12 +4,14 @@ import type {
   ManifestLight,
   MaterialData,
   ResolvedShadingMode,
+  ToneMappingMode,
   ViewerManifest,
   WorldData,
 } from "../types.js";
 import type { LoadedBlendSession } from "../wasm-bridge.js";
 import { type EvaluatedFrame, mat4Mul, SceneAnimator } from "./animation.js";
 import { parseGlb } from "./glb-loader.js";
+import { buildHdrHalfFloatMips, decodeRadianceHdr } from "./hdr-decoder.js";
 import {
   mat3NormalFromMat4,
   mat4InvertRigidOrAffine,
@@ -19,12 +21,16 @@ import {
   type Vec3,
 } from "./math.js";
 import {
+  BLOOM_BLUR_FRAG,
+  BLOOM_EXTRACT_FRAG,
   buildGraphPbrFragmentShader,
   CLAY_FRAG,
   GRID_FRAG,
   GRID_VERT,
   MESH_VERT,
   PBR_FRAG,
+  POST_FRAG,
+  POST_VERT,
   SHADOW_FRAG,
   SHADOW_VERT,
   SILHOUETTE_FRAG,
@@ -124,6 +130,12 @@ const PBR_UNIFORMS = [
   "uShadowLightIdx1",
   "uShadowMap0",
   "uShadowMap1",
+  "uHasEnvMap",
+  "uEnvIsHdr",
+  "uEnvStrength",
+  "uEnvMaxMip",
+  "uEnvMap",
+  "uOutputLinear",
   "uHasBaseColorTex",
   "uBaseColorTex",
   "uHasMetallicTex",
@@ -148,6 +160,9 @@ export class WebGL2Renderer {
   private readonly pbrProg: ProgramBundle;
   private readonly shadowProg: ProgramBundle;
   private readonly skyProg: ProgramBundle;
+  private readonly bloomExtractProg: ProgramBundle;
+  private readonly bloomBlurProg: ProgramBundle;
+  private readonly postProg: ProgramBundle;
   private readonly silhouetteProg: ProgramBundle;
   private readonly wireProg: ProgramBundle;
   private readonly gridProg: ProgramBundle;
@@ -160,6 +175,18 @@ export class WebGL2Renderer {
     new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
   ];
   private shadowLightIdxs: [number, number] = [-1, -1];
+
+  // Offscreen HDR + quarter-res Bloom FBO pipeline
+  private readonly hasHdrFboSupport: boolean;
+  private hdrFbo: WebGLFramebuffer | null = null;
+  private hdrColorTex: WebGLTexture | null = null;
+  private hdrDepthRbo: WebGLRenderbuffer | null = null;
+  private bloomFbos: [WebGLFramebuffer | null, WebGLFramebuffer | null] = [null, null];
+  private bloomTexs: [WebGLTexture | null, WebGLTexture | null] = [null, null];
+  private postW = 0;
+  private postH = 0;
+  private toneMapping: ToneMappingMode = "agx";
+  private bloomEnabled = true;
 
   private gridVao: WebGLVertexArrayObject | null = null;
   private gridVbo: WebGLBuffer | null = null;
@@ -182,6 +209,7 @@ export class WebGL2Renderer {
   private session: LoadedBlendSession | null = null;
   private glbImageBlobs: Blob[] | null = null;
   private textures = new Map<number, WebGLTexture>();
+  private hdrTextureMaxMip = new Map<number, number>();
   private loadingTextures = new Set<number>();
   private texturesRequested = false;
 
@@ -219,6 +247,7 @@ export class WebGL2Renderer {
       throw new Error("WebGL2 is not supported in this browser");
     }
     this.gl = gl;
+    this.hasHdrFboSupport = Boolean(gl.getExtension("EXT_color_buffer_float"));
 
     this.clayProg = compileProgram(gl, MESH_VERT, CLAY_FRAG, [
       "uModel",
@@ -244,6 +273,22 @@ export class WebGL2Renderer {
       "uCameraPos",
       "uSunDir",
       "uStrength",
+      "uHasEnvMap",
+      "uEnvIsHdr",
+      "uEnvMap",
+      "uOutputLinear",
+    ]);
+    this.bloomExtractProg = compileProgram(gl, POST_VERT, BLOOM_EXTRACT_FRAG, [
+      "uSceneTex",
+      "uThreshold",
+    ]);
+    this.bloomBlurProg = compileProgram(gl, POST_VERT, BLOOM_BLUR_FRAG, ["uTex", "uDir"]);
+    this.postProg = compileProgram(gl, POST_VERT, POST_FRAG, [
+      "uSceneTex",
+      "uBloomTex",
+      "uBloomIntensity",
+      "uExposure",
+      "uToneMap",
     ]);
     this.initShadowMap();
     this.silhouetteProg = compileProgram(gl, MESH_VERT, SILHOUETTE_FRAG, [
@@ -288,6 +333,14 @@ export class WebGL2Renderer {
     this.cameras = manifest.cameras;
     this.world = manifest.world ?? null;
     this.sceneBounds = manifest.worldAabb;
+    const vt = (this.world?.viewTransform ?? "AgX").toLowerCase();
+    this.toneMapping = vt.includes("filmic")
+      ? "filmic"
+      : vt.includes("standard")
+        ? "standard"
+        : vt.includes("aces")
+          ? "aces"
+          : "agx";
 
     const arena = session.getGeometryArena();
     const gl = this.gl;
@@ -657,10 +710,109 @@ export class WebGL2Renderer {
     }
   }
 
+  setToneMapping(mode: ToneMappingMode): void {
+    this.toneMapping = mode;
+    this.dirty = true;
+  }
+
+  setBloomEnabled(enabled: boolean): void {
+    this.bloomEnabled = enabled;
+    this.dirty = true;
+  }
+
+  getPostSettings(): { toneMapping: ToneMappingMode; bloomEnabled: boolean } {
+    return { toneMapping: this.toneMapping, bloomEnabled: this.bloomEnabled };
+  }
+
+  private disposePostFbos(): void {
+    const gl = this.gl;
+    if (this.hdrFbo) gl.deleteFramebuffer(this.hdrFbo);
+    if (this.hdrColorTex) gl.deleteTexture(this.hdrColorTex);
+    if (this.hdrDepthRbo) gl.deleteRenderbuffer(this.hdrDepthRbo);
+    this.hdrFbo = null;
+    this.hdrColorTex = null;
+    this.hdrDepthRbo = null;
+    for (let i = 0; i < 2; i++) {
+      if (this.bloomFbos[i]) gl.deleteFramebuffer(this.bloomFbos[i]);
+      if (this.bloomTexs[i]) gl.deleteTexture(this.bloomTexs[i]);
+      this.bloomFbos[i] = null;
+      this.bloomTexs[i] = null;
+    }
+    this.postW = 0;
+    this.postH = 0;
+  }
+
+  private ensurePostFbos(): boolean {
+    if (!this.hasHdrFboSupport) return false;
+    const w = this.canvas.width;
+    const h = this.canvas.height;
+    if (w <= 0 || h <= 0) return false;
+    if (this.hdrFbo && this.postW === w && this.postH === h) return true;
+
+    this.disposePostFbos();
+    const gl = this.gl;
+
+    const makeHdrTex = (tw: number, th: number): WebGLTexture | null => {
+      const t = gl.createTexture();
+      if (!t) return null;
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, tw, th, 0, gl.RGBA, gl.HALF_FLOAT, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      return t;
+    };
+
+    const hdrTex = makeHdrTex(w, h);
+    const hdrFbo = gl.createFramebuffer();
+    const depthRbo = gl.createRenderbuffer();
+    if (!hdrTex || !hdrFbo || !depthRbo) {
+      this.disposePostFbos();
+      return false;
+    }
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depthRbo);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, hdrFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, hdrTex, 0);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRbo);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      this.disposePostFbos();
+      return false;
+    }
+    this.hdrFbo = hdrFbo;
+    this.hdrColorTex = hdrTex;
+    this.hdrDepthRbo = depthRbo;
+
+    const bw = Math.max(1, w >> 2);
+    const bh = Math.max(1, h >> 2);
+    for (let i = 0; i < 2; i++) {
+      const bt = makeHdrTex(bw, bh);
+      const bf = gl.createFramebuffer();
+      if (!bt || !bf) continue;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, bf);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, bt, 0);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
+        this.bloomFbos[i] = bf;
+        this.bloomTexs[i] = bt;
+      } else {
+        gl.deleteFramebuffer(bf);
+        gl.deleteTexture(bt);
+      }
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    this.postW = w;
+    this.postH = h;
+    return true;
+  }
+
   dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
     this.clearGpuScene();
+    this.disposePostFbos();
     const gl = this.gl;
     if (this.gridVao) gl.deleteVertexArray(this.gridVao);
     if (this.gridVbo) gl.deleteBuffer(this.gridVbo);
@@ -672,6 +824,9 @@ export class WebGL2Renderer {
     gl.deleteProgram(this.pbrProg.program);
     gl.deleteProgram(this.shadowProg.program);
     gl.deleteProgram(this.skyProg.program);
+    gl.deleteProgram(this.bloomExtractProg.program);
+    gl.deleteProgram(this.bloomBlurProg.program);
+    gl.deleteProgram(this.postProg.program);
     gl.deleteProgram(this.silhouetteProg.program);
     gl.deleteProgram(this.wireProg.program);
     gl.deleteProgram(this.gridProg.program);
@@ -869,16 +1024,20 @@ export class WebGL2Renderer {
       gl.deleteTexture(tex);
     }
     this.textures.clear();
+    this.hdrTextureMaxMip.clear();
     this.loadingTextures.clear();
     this.texturesRequested = false;
   }
 
-  /** Lazily decodes packed image slices via hardware-accelerated `createImageBitmap`. */
+  /** Lazily decodes packed image slices (LDR via `createImageBitmap`, `.hdr` RGBE via clean-room half-float mip pyramid). */
   private ensureTexturesLoaded(): void {
     if (this.texturesRequested) return;
     this.texturesRequested = true;
 
     const needed = new Set<number>();
+    if (this.world && this.world.envTexture !== null) {
+      needed.add(this.world.envTexture);
+    }
     for (const m of this.materials) {
       if (m.baseColorTexture !== null) needed.add(m.baseColorTexture);
       if (m.metallicTexture !== null) needed.add(m.metallicTexture);
@@ -894,6 +1053,45 @@ export class WebGL2Renderer {
 
     for (const id of needed) {
       if (this.textures.has(id) || this.loadingTextures.has(id)) continue;
+
+      const meta = this.session?.manifest.packedImages[id];
+      if (meta && meta.mimeType === "image/vnd.radiance" && this.session) {
+        const raw = this.session.getPackedImageBytes(id);
+        if (raw && raw.length > 0) {
+          const decoded = decodeRadianceHdr(raw);
+          if (decoded) {
+            const mips = buildHdrHalfFloatMips(decoded);
+            const gl = this.gl;
+            const tex = gl.createTexture()!;
+            gl.bindTexture(gl.TEXTURE_2D, tex);
+            gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+            for (let lvl = 0; lvl < mips.length; lvl++) {
+              const m = mips[lvl];
+              gl.texImage2D(
+                gl.TEXTURE_2D,
+                lvl,
+                gl.RGBA16F,
+                m.width,
+                m.height,
+                0,
+                gl.RGBA,
+                gl.HALF_FLOAT,
+                m.data
+              );
+            }
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, mips.length - 1);
+            this.textures.set(id, tex);
+            this.hdrTextureMaxMip.set(id, Math.max(mips.length - 1, 1));
+            this.dirty = true;
+            continue;
+          }
+        }
+      }
+
       const blob = this.session
         ? this.session.getPackedImageBlob(id)
         : this.glbImageBlobs?.[id] ?? null;
@@ -920,7 +1118,7 @@ export class WebGL2Renderer {
           this.dirty = true;
         })
         .catch(() => {
-          // Gracefully ignore unsupported image formats (e.g. EXR/TGA in MVP)
+          // Gracefully ignore unsupported image formats
         })
         .finally(() => {
           this.loadingTextures.delete(id);
@@ -1135,19 +1333,36 @@ export class WebGL2Renderer {
     const gl = this.gl;
     this.resize();
 
+    const useHdrPost = this.shading === "material" && this.ensurePostFbos();
+
     if (this.shading === "material") {
       this.renderShadowMap();
     } else {
       this.shadowLightIdxs = [-1, -1];
     }
 
+    if (useHdrPost && this.hdrFbo) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.hdrFbo);
+    } else {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    }
+
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
     if (this.shading === "material" && this.world) {
       const st = Math.min(this.world.strength, 2.5);
-      const r = Math.min(1, Math.pow(Math.max(this.world.color[0] * st, 0.012), 1 / 2.2));
-      const g = Math.min(1, Math.pow(Math.max(this.world.color[1] * st, 0.013), 1 / 2.2));
-      const b = Math.min(1, Math.pow(Math.max(this.world.color[2] * st, 0.016), 1 / 2.2));
-      gl.clearColor(r * 0.55 + 0.06, g * 0.55 + 0.065, b * 0.55 + 0.075, 1.0);
+      if (useHdrPost) {
+        gl.clearColor(
+          this.world.color[0] * st * 0.45 + 0.015,
+          this.world.color[1] * st * 0.45 + 0.017,
+          this.world.color[2] * st * 0.45 + 0.022,
+          1.0
+        );
+      } else {
+        const r = Math.min(1, Math.pow(Math.max(this.world.color[0] * st, 0.012), 1 / 2.2));
+        const g = Math.min(1, Math.pow(Math.max(this.world.color[1] * st, 0.013), 1 / 2.2));
+        const b = Math.min(1, Math.pow(Math.max(this.world.color[2] * st, 0.016), 1 / 2.2));
+        gl.clearColor(r * 0.55 + 0.06, g * 0.55 + 0.065, b * 0.55 + 0.075, 1.0);
+      }
     } else {
       gl.clearColor(0.145, 0.153, 0.169, 1.0);
     }
@@ -1155,12 +1370,14 @@ export class WebGL2Renderer {
 
     const { view, proj, eye } = this.computeViewProj();
 
-    // 0. Render procedural Nishita/Preetham Sky Dome backdrop when World uses ShaderNodeTexSky
-    if (this.shading === "material" && this.world?.hasSky) {
+    // 0. Render Equirectangular HDRI Skybox or Procedural Nishita Sky Dome backdrop
+    const envId = this.world?.envTexture ?? null;
+    const envTex = envId !== null ? this.textures.get(envId) ?? null : null;
+    if (this.shading === "material" && (envTex || this.world?.hasSky)) {
       const vp = mat4Mul(proj, view);
       const invVp = mat4InvertRigidOrAffine(vp);
-      const el = this.world.sunElevation ?? 0.45;
-      const rot = this.world.sunRotation ?? 0.5;
+      const el = this.world?.sunElevation ?? 0.45;
+      const rot = this.world?.sunRotation ?? 0.5;
       const sunDir: [number, number, number] = [
         Math.cos(el) * Math.sin(rot),
         Math.sin(el),
@@ -1173,7 +1390,18 @@ export class WebGL2Renderer {
       gl.uniformMatrix4fv(this.skyProg.uniforms["uInvViewProj"], false, invVp);
       gl.uniform3fv(this.skyProg.uniforms["uCameraPos"], eye);
       gl.uniform3fv(this.skyProg.uniforms["uSunDir"], sunDir);
-      gl.uniform1f(this.skyProg.uniforms["uStrength"], this.world.strength);
+      gl.uniform1f(this.skyProg.uniforms["uStrength"], this.world?.strength ?? 1.0);
+      gl.uniform1i(this.skyProg.uniforms["uHasEnvMap"], envTex ? 1 : 0);
+      gl.uniform1i(
+        this.skyProg.uniforms["uEnvIsHdr"],
+        envId !== null && this.hdrTextureMaxMip.has(envId) ? 1 : 0
+      );
+      if (envTex) {
+        gl.activeTexture(gl.TEXTURE7);
+        gl.bindTexture(gl.TEXTURE_2D, envTex);
+        gl.uniform1i(this.skyProg.uniforms["uEnvMap"], 7);
+      }
+      gl.uniform1i(this.skyProg.uniforms["uOutputLinear"], useHdrPost ? 1 : 0);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       gl.depthMask(true);
     }
@@ -1187,7 +1415,7 @@ export class WebGL2Renderer {
     } else if (this.shading === "clay") {
       this.renderClay(view, proj, eye);
     } else {
-      this.renderPbr(view, proj, eye);
+      this.renderPbr(view, proj, eye, useHdrPost);
     }
 
     // 2. Render transparent ground grid
@@ -1205,6 +1433,80 @@ export class WebGL2Renderer {
       gl.bindVertexArray(null);
       gl.depthMask(true);
       gl.disable(gl.BLEND);
+    }
+
+    // 3. HDR Post-Processing: Quarter-res Separable Bloom + AgX/ACES/Filmic Tone Mapping
+    if (useHdrPost && this.hdrColorTex) {
+      const bw = Math.max(1, this.canvas.width >> 2);
+      const bh = Math.max(1, this.canvas.height >> 2);
+      const hasBloom = Boolean(
+        this.bloomEnabled && this.bloomFbos[0] && this.bloomFbos[1] && this.bloomTexs[0] && this.bloomTexs[1]
+      );
+
+      gl.disable(gl.DEPTH_TEST);
+      gl.depthMask(false);
+      gl.disable(gl.BLEND);
+
+      if (hasBloom) {
+        // Extract bright HDR pixels
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFbos[0]);
+        gl.viewport(0, 0, bw, bh);
+        gl.useProgram(this.bloomExtractProg.program);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.hdrColorTex);
+        gl.uniform1i(this.bloomExtractProg.uniforms["uSceneTex"], 0);
+        gl.uniform1f(this.bloomExtractProg.uniforms["uThreshold"], 1.05);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+        // Separable Gaussian blur (2 iterations: H -> V -> H -> V for smooth halo)
+        gl.useProgram(this.bloomBlurProg.program);
+        for (let pass = 0; pass < 2; pass++) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFbos[1]);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, this.bloomTexs[0]);
+          gl.uniform1i(this.bloomBlurProg.uniforms["uTex"], 0);
+          gl.uniform2f(this.bloomBlurProg.uniforms["uDir"], 1.0, 0.0);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFbos[0]);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, this.bloomTexs[1]);
+          gl.uniform1i(this.bloomBlurProg.uniforms["uTex"], 0);
+          gl.uniform2f(this.bloomBlurProg.uniforms["uDir"], 0.0, 1.0);
+          gl.drawArrays(gl.TRIANGLES, 0, 3);
+        }
+      }
+
+      // Composite HDR scene + bloom + tone mapping to default canvas framebuffer
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+      gl.useProgram(this.postProg.program);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.hdrColorTex);
+      gl.uniform1i(this.postProg.uniforms["uSceneTex"], 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, hasBloom ? this.bloomTexs[0] : this.hdrColorTex);
+      gl.uniform1i(this.postProg.uniforms["uBloomTex"], 1);
+      gl.uniform1f(this.postProg.uniforms["uBloomIntensity"], hasBloom ? 0.42 : 0.0);
+      gl.uniform1f(this.postProg.uniforms["uExposure"], this.world?.exposure ?? 0.0);
+      const tmIdx =
+        this.toneMapping === "agx"
+          ? 0
+          : this.toneMapping === "aces"
+            ? 1
+            : this.toneMapping === "filmic"
+              ? 2
+              : 3;
+      gl.uniform1i(this.postProg.uniforms["uToneMap"], tmIdx);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      // Unbind FBO color textures from sampler units so the next frame's HDR FBO
+      // pass cannot hit a WebGL2 framebuffer-texture feedback loop on unit 0/1.
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.depthMask(true);
+      gl.enable(gl.DEPTH_TEST);
     }
   }
 
@@ -1264,7 +1566,12 @@ export class WebGL2Renderer {
     gl.frontFace(gl.CCW);
   }
 
-  private renderPbr(view: Float32Array, proj: Float32Array, eye: Vec3): void {
+  private renderPbr(
+    view: Float32Array,
+    proj: Float32Array,
+    eye: Vec3,
+    outputLinear: boolean
+  ): void {
     const gl = this.gl;
     gl.disable(gl.CULL_FACE);
 
@@ -1283,6 +1590,15 @@ export class WebGL2Renderer {
     if (this.shadowTexs[1]) {
       gl.activeTexture(gl.TEXTURE6);
       gl.bindTexture(gl.TEXTURE_2D, this.shadowTexs[1]);
+    }
+
+    const envId = this.world?.envTexture ?? null;
+    const envTex = envId !== null ? this.textures.get(envId) ?? null : null;
+    const envIsHdr = envId !== null && this.hdrTextureMaxMip.has(envId);
+    const envMaxMip = envId !== null ? this.hdrTextureMaxMip.get(envId) ?? 5.0 : 5.0;
+    if (envTex) {
+      gl.activeTexture(gl.TEXTURE7);
+      gl.bindTexture(gl.TEXTURE_2D, envTex);
     }
 
     // Prepare up to 4 scene lights once per frame (0=point, 1=sun, 2=spot, 3=area)
@@ -1334,6 +1650,9 @@ export class WebGL2Renderer {
         gl.uniform1i(prog.uniforms[samplerLoc], unit);
         gl.uniform1i(prog.uniforms[hasLoc], 1);
       } else {
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.uniform1i(prog.uniforms[samplerLoc], unit);
         gl.uniform1i(prog.uniforms[hasLoc], 0);
       }
     };
@@ -1380,6 +1699,12 @@ export class WebGL2Renderer {
         gl.uniform1i(prog.uniforms["uShadowLightIdx1"], this.shadowLightIdxs[1]);
         gl.uniform1i(prog.uniforms["uShadowMap0"], 5);
         gl.uniform1i(prog.uniforms["uShadowMap1"], 6);
+        gl.uniform1i(prog.uniforms["uHasEnvMap"], envTex ? 1 : 0);
+        gl.uniform1i(prog.uniforms["uEnvIsHdr"], envIsHdr ? 1 : 0);
+        gl.uniform1f(prog.uniforms["uEnvStrength"], this.world?.strength ?? 1.0);
+        gl.uniform1f(prog.uniforms["uEnvMaxMip"], envMaxMip);
+        gl.uniform1i(prog.uniforms["uEnvMap"], 7);
+        gl.uniform1i(prog.uniforms["uOutputLinear"], outputLinear ? 1 : 0);
         gl.uniform1i(prog.uniforms["uLightCount"], count);
         gl.uniform4fv(prog.uniforms["uLightPosDir"], posDir);
         gl.uniform4fv(prog.uniforms["uLightColorEnergy"], colEnergy);
@@ -1421,7 +1746,7 @@ export class WebGL2Renderer {
         for (let gi = 0; gi < mat.shaderGraph.textures.length; gi++) {
           const tid = mat.shaderGraph.textures[gi];
           const tex = this.textures.get(tid);
-          const unit = 7 + gi;
+          const unit = 8 + gi;
           gl.activeTexture(gl.TEXTURE0 + unit);
           gl.bindTexture(gl.TEXTURE_2D, tex ?? null);
           gl.uniform1i(prog.uniforms[`uGTex${gi}`], unit);
