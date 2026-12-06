@@ -50,12 +50,12 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/alexngai/blend-view.git",
+    "url": "git+https://github.com/alexngai/blend-viewer.git",
     "directory": "packages/blend-viewer"
   },
-  "homepage": "https://github.com/alexngai/blend-view#readme",
+  "homepage": "https://github.com/alexngai/blend-viewer#readme",
   "bugs": {
-    "url": "https://github.com/alexngai/blend-view/issues"
+    "url": "https://github.com/alexngai/blend-viewer/issues"
   },
   "engines": {
     "node": ">=18.0.0"
@@ -73,6 +73,7 @@
     "build": "npm run build:js && npm run build:types && npm run copy:licenses",
     "verify:pkg": "node test/pkg-verify.mjs",
     "test": "node test/smoke.mjs",
+    "test:unit": "node test/unit.mjs",
     "pack:check": "npm run ensure:wasm && npm run build && npm run verify:pkg && npm pack --dry-run",
     "prepublishOnly": "npm run ensure:wasm && npm run typecheck && npm run build && npm run verify:pkg"
   },

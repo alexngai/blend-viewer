@@ -378,7 +378,10 @@ export interface WorldData {
 export interface ManifestImage {
   id: number;
   name: string;
+  /** Path stored in the `.blend` (e.g. `//textures/albedo.png`); passed to `assetResolver`. */
+  filepath: string;
   mimeType: string;
+  /** `0` for unpacked (external) images: their pixels come only from `assetResolver`. */
   byteLen: number;
 }
 

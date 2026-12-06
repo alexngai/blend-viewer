@@ -67,6 +67,14 @@ export class BlendViewerElement extends BaseElement {
   private _bakeProvider: BakeProvider = new NoopBakeProvider();
   private _assetResolver: AssetResolver | null = null;
   private isBaked = false;
+  private bakedGlb: ArrayBuffer | null = null;
+  /** Drag-dropped files are never uploaded by `auto-bake`; only an explicit Upgrade click sends them. */
+  private autoBakeAllowed = true;
+  /** Aborted when a newer load starts or the element is removed: stale results are dropped. */
+  private loadAbort: AbortController | null = null;
+  private bakeAbort: AbortController | null = null;
+  private live = false;
+  private canvasUsed = false;
 
   // HUD elements
   private outlinerEl!: HTMLDivElement;
@@ -200,29 +208,36 @@ export class BlendViewerElement extends BaseElement {
   }
 
   connectedCallback(): void {
-    if (!this.renderer) {
-      this.renderer = new WebGL2Renderer(this.canvas);
-      this.renderer.onFrameChange = (frame) => {
-        this.syncTimelineFrame(frame);
-      };
-    }
+    // Not in the constructor: adding attributes there breaks `document.createElement`.
+    if (!this.hasAttribute("tabindex")) this.tabIndex = 0;
+    // Moved within the document (disconnect + reconnect in one task): keep everything.
+    if (this.live) return;
+    this.live = true;
+    this.mountRenderer();
     this.resizeObserver = new ResizeObserver(() => this.renderer?.resize());
     this.resizeObserver.observe(this);
     this.syncAttributes();
 
     const src = this.getAttribute("src");
     if (src) {
-      void this.loadUrl(src);
+      this.loadUrl(src).catch(() => {}); // reported via status + `blend-error`
     }
   }
 
   disconnectedCallback(): void {
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
-    this.currentSession?.dispose();
-    this.currentSession = null;
-    this.renderer?.dispose();
-    this.renderer = null;
+    // Defer so a DOM move (reconnected before microtasks run) doesn't destroy the scene.
+    queueMicrotask(() => {
+      if (this.isConnected || !this.live) return;
+      this.live = false;
+      this.loadAbort?.abort();
+      this.bakeAbort?.abort();
+      this.resizeObserver?.disconnect();
+      this.resizeObserver = null;
+      this.currentSession?.dispose();
+      this.currentSession = null;
+      this.renderer?.dispose();
+      this.renderer = null;
+    });
   }
 
   attributeChangedCallback(name: string, oldVal: string | null, newVal: string | null): void {
@@ -230,65 +245,79 @@ export class BlendViewerElement extends BaseElement {
     if (name === "wasm-src") {
       this.enginePromise = null;
     }
-    if (!this.isConnected) return;
+    // Before connectedCallback (incl. upgrade of parsed markup) it reads all attributes itself.
+    if (!this.live) return;
     if (name === "src" && newVal) {
-      void this.loadUrl(newVal);
+      this.loadUrl(newVal).catch(() => {}); // reported via status + `blend-error`
     } else {
       this.syncAttributes();
     }
   }
 
   /** Loads a `.blend` file from a URL. */
-  async loadUrl(url: string, options?: LoadOptions): Promise<ViewerManifest> {
-    this.setStatus("Fetching .blend…");
-    const resp = await fetch(url);
-    if (!resp.ok) {
-      const err = new Error(`Failed to fetch ${url} (${resp.status})`);
-      this.setStatus(err.message);
-      this.dispatchEvent(new CustomEvent("blend-error", { detail: err }));
-      throw err;
-    }
-    const buf = await resp.arrayBuffer();
-    this.currentSource = url;
-    return this.loadBuffer(buf, options);
+  loadUrl(url: string, options?: LoadOptions): Promise<ViewerManifest> {
+    return this.load(async (signal) => {
+      this.setStatus("Fetching .blend…");
+      const resp = await fetch(url, { signal });
+      if (!resp.ok) throw new Error(`Failed to fetch ${url} (${resp.status})`);
+      return { bytes: new Uint8Array(await resp.arrayBuffer()), source: url };
+    }, options);
   }
 
   /** Loads a `.blend` file directly from an `ArrayBuffer` or `Uint8Array`. */
-  async loadBuffer(
-    data: ArrayBuffer | Uint8Array,
-    options?: LoadOptions
+  loadBuffer(data: ArrayBuffer | Uint8Array, options?: LoadOptions): Promise<ViewerManifest> {
+    // Own copy: the caller may reuse its buffer, and a later bake re-sends it.
+    const bytes = (data instanceof Uint8Array ? data : new Uint8Array(data)).slice();
+    return this.load(async () => ({ bytes, source: bytes.buffer }), options);
+  }
+
+  /** Loads a `.blend` file from a browser `File` or `Blob` (e.g. from `<input type="file">`). */
+  loadFile(file: File | Blob, options?: LoadOptions): Promise<ViewerManifest> {
+    return this.load(async () => {
+      const buf = await file.arrayBuffer();
+      return { bytes: new Uint8Array(buf), source: buf };
+    }, options);
+  }
+
+  /**
+   * Shared load path. A newer load (or removing the element) aborts this one: it then
+   * rejects with an `AbortError` without touching the scene or firing `blend-error`.
+   */
+  private async load(
+    read: (signal: AbortSignal) => Promise<{ bytes: Uint8Array; source: ArrayBuffer | string }>,
+    options?: LoadOptions,
+    autoBakeAllowed = true
   ): Promise<ViewerManifest> {
+    this.loadAbort?.abort();
+    const ctl = (this.loadAbort = new AbortController());
     try {
-      this.setStatus("Initializing WASM…");
-      const engine = await this.getEngine();
-      const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-      if (this.currentSource === null || this.currentSource instanceof ArrayBuffer) {
-        this.currentSource = bytes.buffer.slice(
-          bytes.byteOffset,
-          bytes.byteOffset + bytes.byteLength
-        ) as ArrayBuffer;
-      }
+      const [{ bytes, source }, engine] = await Promise.all([read(ctl.signal), this.getEngine()]);
+      ctl.signal.throwIfAborted();
 
       this.setStatus("Parsing .blend…");
-      const session = engine.load(bytes, options);
+      let session: LoadedBlendSession;
+      try {
+        session = engine.load(bytes, options);
+      } catch (err) {
+        // A Rust panic traps the instance and leaks its memory: start a fresh one next time.
+        if (err instanceof WebAssembly.RuntimeError) this.enginePromise = null;
+        throw err;
+      }
 
       // Immediately surface embedded TEST thumbnail poster if present
       this.showThumbnailPoster(session);
 
+      this.bakeAbort?.abort();
       this.currentSession?.dispose();
       this.currentSession = session;
+      this.currentSource = source;
+      this.autoBakeAllowed = autoBakeAllowed;
       this.isBaked = false;
+      this.bakedGlb = null;
       this.emptyHintEl.style.display = "none";
 
-      if (options?.assetResolver) {
-        this._assetResolver = options.assetResolver;
-        this.renderer?.setAssetResolver(options.assetResolver);
-      } else if (this._assetResolver) {
-        this.renderer?.setAssetResolver(this._assetResolver);
-      }
-      const resolvedShading = this.resolveShading(session.manifest);
-      this.renderer?.loadSession(session, resolvedShading);
-      this.applyCameraAttribute(session.manifest);
+      if (options?.assetResolver) this._assetResolver = options.assetResolver;
+      const resolvedShading = this.showInRenderer(session);
 
       // Hide poster once WebGL2 geometry is uploaded
       requestAnimationFrame(() => this.posterCanvas.classList.remove("visible"));
@@ -312,33 +341,47 @@ export class BlendViewerElement extends BaseElement {
       }
       return session.manifest;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.setStatus(`Error: ${msg}`);
-      this.dispatchEvent(new CustomEvent("blend-error", { detail: err }));
+      if (!ctl.signal.aborted) this.reportError(err);
       throw err;
     }
   }
 
   /** Invokes the configured `BakeProvider` and hot-swaps the returned `.glb` while preserving camera. */
   async triggerBake(): Promise<void> {
-    if (!this.currentSession || !this.currentSource) return;
-    const diag = this.currentSession.manifest.diagnostics;
+    const session = this.currentSession;
+    const source = this.currentSource;
+    if (!session || !source) return;
+    const diag = session.manifest.diagnostics;
     if (!this._bakeProvider.shouldBake(diag)) return;
 
+    this.bakeAbort?.abort();
+    const ctl = (this.bakeAbort = new AbortController());
+    const isCurrent = () => !ctl.signal.aborted && session === this.currentSession;
     this.setStatus(`Baking via ${this._bakeProvider.name}…`);
-    const result = await this._bakeProvider.bake({
-      source: this.currentSource,
-      diagnostics: diag,
-      onProgress: (stage, pct) => {
-        const suffix = pct !== undefined ? ` (${Math.round(pct * 100)}%)` : "";
-        this.setStatus(`${stage}${suffix}`);
-      },
-    });
+    let result: BakeResult;
+    try {
+      result = await this._bakeProvider.bake({
+        source,
+        diagnostics: diag,
+        signal: ctl.signal,
+        onProgress: (stage, pct) => {
+          if (!isCurrent()) return;
+          const suffix = pct !== undefined ? ` (${Math.round(pct * 100)}%)` : "";
+          this.setStatus(`${stage}${suffix}`);
+        },
+      });
+    } catch (err) {
+      if (!isCurrent()) return;
+      throw err;
+    }
+    // A newer file (or bake) replaced this one while the server worked: drop the result.
+    if (!isCurrent()) return;
     if (result.format !== "glb") {
       throw new Error(`Unsupported BakeResult format: ${result.format}`);
     }
     const swapped = this.renderer?.hotSwapGlb(result.data);
     this.isBaked = true;
+    this.bakedGlb = result.data;
     if (swapped) {
       this.statsPillEl.textContent = `${swapped.triangles.toLocaleString()} tris · baked GLB`;
     }
@@ -348,7 +391,7 @@ export class BlendViewerElement extends BaseElement {
   }
 
   private async maybeAutoBake(): Promise<void> {
-    if (!this.currentSession) return;
+    if (!this.currentSession || !this.autoBakeAllowed) return;
     if (
       this.currentSession.manifest.diagnostics.fidelity !== "full" &&
       this._bakeProvider.shouldBake(this.currentSession.manifest.diagnostics)
@@ -362,19 +405,71 @@ export class BlendViewerElement extends BaseElement {
     }
   }
 
-  /** Loads a `.blend` file from a browser `File` or `Blob` (e.g. from `<input type="file">`). */
-  async loadFile(file: File | Blob, options?: LoadOptions): Promise<ViewerManifest> {
-    const buf = await file.arrayBuffer();
-    this.currentSource = buf;
-    return this.loadBuffer(buf, options);
-  }
-
   private getEngine(): Promise<BlendWasmEngine> {
     if (!this.enginePromise) {
-      const url = this.getAttribute("wasm-src") || DEFAULT_WASM_URL;
-      this.enginePromise = BlendWasmEngine.instantiate(url);
+      const p = BlendWasmEngine.instantiate(this.getAttribute("wasm-src") || DEFAULT_WASM_URL);
+      // Don't cache a failure (e.g. a network blip): the next load retries.
+      p.catch(() => {
+        if (this.enginePromise === p) this.enginePromise = null;
+      });
+      this.enginePromise = p;
     }
     return this.enginePromise;
+  }
+
+  /** (Re)creates the renderer; a canvas whose context was released is swapped for a fresh one. */
+  private mountRenderer(): void {
+    this.renderer?.dispose();
+    this.renderer = null;
+    if (this.canvasUsed) {
+      const fresh = this.canvas.cloneNode() as HTMLCanvasElement;
+      this.canvas.replaceWith(fresh);
+      this.canvas = fresh;
+    }
+    this.canvasUsed = true;
+    try {
+      const r = new WebGL2Renderer(this.canvas);
+      r.onFrameChange = (frame) => this.syncTimelineFrame(frame);
+      r.onContextRestored = () => this.remountAfterContextLoss();
+      this.renderer = r;
+    } catch (err) {
+      this.reportError(err); // e.g. WebGL2 unavailable: parsing/manifest still work
+    }
+  }
+
+  /** The GPU dropped our context and gave it back: rebuild every GPU resource from the session. */
+  private remountAfterContextLoss(): void {
+    const post = this.renderer?.getPostSettings();
+    this.mountRenderer();
+    const r = this.renderer;
+    if (!r) return;
+    r.resize();
+    if (this.currentSession) this.showInRenderer(this.currentSession);
+    for (const [idx, visible] of this.objectVisibility) r.setObjectVisibility(idx, visible);
+    if (this.bakedGlb) r.hotSwapGlb(this.bakedGlb);
+    if (post) {
+      r.setToneMapping(post.toneMapping);
+      r.setBloomEnabled(post.bloomEnabled);
+    }
+    this.syncPostUi();
+    this.updateTimelineUi();
+  }
+
+  private showInRenderer(session: LoadedBlendSession): ResolvedShadingMode {
+    const shading = this.resolveShading(session.manifest);
+    if (this.renderer) {
+      // Set before loadSession so texture requests for the new file use the current resolver.
+      this.renderer.assetResolver = this._assetResolver;
+      this.renderer.loadSession(session, shading);
+      this.applyCameraAttribute(session.manifest);
+    }
+    return shading;
+  }
+
+  private reportError(err: unknown): void {
+    const error = err instanceof Error ? err : new Error(String(err));
+    this.setStatus(`Error: ${error.message}`);
+    this.dispatchEvent(new CustomEvent("blend-error", { detail: error }));
   }
 
   /** Starts animation playback if the loaded `.blend` file has Actions/FCurves. */
@@ -465,11 +560,12 @@ export class BlendViewerElement extends BaseElement {
     if (this.shadingAttr !== "auto") return this.shadingAttr;
     const hasMaterials = manifest.materials.length > 0;
     const hasShaderGraph = manifest.materials.some((m) => !!m.shaderGraph);
+    // Unpacked images are listed with `byteLen: 0`; they only load through an `assetResolver`.
     const allTexturesMissing =
       !hasShaderGraph &&
+      !this._assetResolver &&
       manifest.diagnostics.missingExternalFiles.length > 0 &&
-      manifest.packedImages.length === 0 &&
-      manifest.materials.every((m) => m.baseColorTexture === null);
+      !manifest.packedImages.some((im) => im.byteLen > 0);
     return hasMaterials && !allTexturesMissing ? "material" : "clay";
   }
 
@@ -689,7 +785,6 @@ export class BlendViewerElement extends BaseElement {
     });
 
     // Keyboard shortcuts: F to frame scene, Space to toggle animation playback
-    this.tabIndex = 0;
     this.addEventListener("keydown", (e) => {
       if (e.key === "f" || e.key === "F") {
         this.renderer?.frameBounds(false);
@@ -715,8 +810,12 @@ export class BlendViewerElement extends BaseElement {
       this.dropOverlayEl.classList.remove("active");
       const file = e.dataTransfer?.files?.[0];
       if (!file) return;
-      this.currentSource = null;
-      void file.arrayBuffer().then((buf) => this.loadBuffer(buf));
+      const read = async () => {
+        const buf = await file.arrayBuffer();
+        return { bytes: new Uint8Array(buf), source: buf };
+      };
+      // autoBakeAllowed=false: never upload a user's local file without an explicit click.
+      this.load(read, undefined, false).catch(() => {}); // reported via status + `blend-error`
     });
   }
 

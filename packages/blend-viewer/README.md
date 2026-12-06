@@ -90,7 +90,7 @@ const pngBlob = await viewer.screenshot("image/png");
 
 ### 3. React / Next.js / Vite
 
-In Vite, Webpack 5, and esbuild, `blend-viewer` automatically resolves `blend_wasm.wasm` via `import.meta.url`. In SSR frameworks (Next.js, Nuxt, SvelteKit), import `blend-viewer` inside a client effect or dynamic import:
+In Vite, Webpack 5, and esbuild, `blend-viewer` automatically resolves `blend_wasm.wasm` via `import.meta.url`. Vite's dev-server dependency pre-bundling moves the JS away from the `.wasm`; if it 404s under `vite dev`, add `optimizeDeps: { exclude: ["blend-viewer"] }` to your Vite config or point the `wasm-src` attribute at a copy you serve. In SSR frameworks (Next.js, Nuxt, SvelteKit), import `blend-viewer` inside a client effect or dynamic import:
 
 ```tsx
 import { useEffect, useRef } from "react";
@@ -122,9 +122,7 @@ Use the side-effect-free `blend-viewer/engine` subpath to inspect `.blend` files
 import { readFile } from "node:fs/promises";
 import { BlendWasmEngine } from "blend-viewer/engine";
 
-const wasmBytes = await readFile(
-  new URL("./node_modules/blend-viewer/wasm/blend_wasm.wasm", import.meta.url)
-);
+const wasmBytes = await readFile(new URL(import.meta.resolve("blend-viewer/wasm")));
 const engine = await BlendWasmEngine.instantiate(wasmBytes);
 
 const blendBytes = await readFile("./scene.blend");
@@ -140,13 +138,19 @@ session.dispose();
 ### 5. Resolving Unpacked External Textures (`assetResolver`)
 
 ```ts
+const assetBase = new URL("/assets/", location.href);
+
 viewer.assetResolver = async (filepath) => {
-  // e.g. filepath === "//textures/albedo.png"
-  const clean = filepath.replace(/^\/\//, "");
-  const res = await fetch(`/assets/${clean}`);
+  // e.g. filepath === "//textures/albedo.png". It comes from the .blend file, so treat it as
+  // untrusted: resolve it, then refuse anything that escapes assetBase ("..", "/etc", "https:").
+  const url = new URL(filepath.replace(/^\/\//, "").replaceAll("\\", "/"), assetBase);
+  if (!url.href.startsWith(assetBase.href)) return null;
+  const res = await fetch(url);
   return res.ok ? res.blob() : null;
 };
 ```
+
+Set the resolver before loading (or pass it in `loadUrl(url, { assetResolver })`); setting it later re-requests the missing textures.
 
 ### 6. Optional Server-Side Bake Fallback (`blend-viewer/bake-http`)
 
@@ -239,6 +243,6 @@ blend-viewer {
 
 ## Documentation & License
 
-- Full TypeScript API & architecture guide: [docs/API.md](https://github.com/alexngai/blend-view/blob/feat/mvp-blend-viewer/docs/API.md)
-- Implementation roadmap (M0–M12): [ROADMAP.md](https://github.com/alexngai/blend-view/blob/feat/mvp-blend-viewer/ROADMAP.md)
+- Full TypeScript API & architecture guide: [docs/API.md](https://github.com/alexngai/blend-viewer/blob/main/docs/API.md)
+- Implementation roadmap (M0–M12): [ROADMAP.md](https://github.com/alexngai/blend-viewer/blob/main/ROADMAP.md)
 - Dual-licensed under **`MIT OR Apache-2.0`** (100% clean-room implementation).

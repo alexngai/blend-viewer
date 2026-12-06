@@ -110,6 +110,16 @@ export function evaluateDriverExpression(
   expression: string,
   vars: Record<string, number>
 ): number {
+  // Blender stores driver expressions in char[256]; anything far longer is not a real driver.
+  if (expression.length > 1024) return 0;
+  try {
+    return evaluate(expression, vars);
+  } catch {
+    return 0; // e.g. "Maximum call stack size exceeded" from a pathological operator chain
+  }
+}
+
+function evaluate(expression: string, vars: Record<string, number>): number {
   const tokens = tokenize(expression);
   if (tokens.length === 0) return 0;
 
@@ -208,7 +218,8 @@ export function evaluateDriverExpression(
         if (peek()?.kind === "op" && peek()?.value === ")") {
           consume();
         }
-        const fn = BUILTIN_FUNCS[t.value];
+        // Own properties only: "valueOf(1)" must not reach Object.prototype.
+        const fn = Object.hasOwn(BUILTIN_FUNCS, t.value) ? BUILTIN_FUNCS[t.value] : undefined;
         val = fn ? fn(...args) : 0;
       } else if (Object.prototype.hasOwnProperty.call(vars, t.value)) {
         val = vars[t.value];
