@@ -48,5 +48,10 @@ jobs:
         run: |
           npm run typecheck
           npm run build
+          npm run test:unit
           npm run verify:pkg
           npm run pack:check
+
+      - name: Bake worker limits (fake Blender, no Blender install needed)
+        working-directory: packages/bake-http
+        run: npm run test:worker
