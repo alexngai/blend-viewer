@@ -1,6 +1,7 @@
 import type {
   ActionData,
   ArmatureData,
+  ConstraintData,
   FCurveData,
   Keyframe,
   ManifestObject,
@@ -46,13 +47,57 @@ export function meshMatrixZupToYup(m: ArrayLike<number>): Float32Array {
   return mat4Mul(mat4Mul(r, m), rt);
 }
 
-/** Evaluates a single F-Curve at `frame` with cubic Bezier / linear / constant interpolation. */
+/** Evaluates a single F-Curve at `frame` with FMod_Cycles + cubic Bezier / linear / constant interpolation. */
 export function evaluateFCurve(fc: FCurveData, frame: number): number {
   const keys = fc.keys;
   const n = keys.length;
   if (n === 0) return 0;
   if (n === 1) return keys[0].co[1];
 
+  let valueOffset = 0;
+  if (fc.cycles) {
+    const fStart = keys[0].co[0];
+    const fEnd = keys[n - 1].co[0];
+    const period = fEnd - fStart;
+    if (period > 1e-6) {
+      if (frame < fStart && fc.cycles.beforeMode > 0) {
+        const mode = fc.cycles.beforeMode;
+        const rawCycles = Math.ceil((fStart - frame) / period);
+        const maxC = fc.cycles.beforeCycles;
+        const k = maxC > 0 ? Math.min(rawCycles, maxC) : rawCycles;
+        const shifted = frame + k * period;
+        if (mode === 3 && (k & 1) === 1) {
+          frame = fEnd - (shifted - fStart);
+        } else {
+          frame = shifted;
+        }
+        if (mode === 2) {
+          valueOffset -= k * (keys[n - 1].co[1] - keys[0].co[1]);
+        }
+      } else if (frame > fEnd && fc.cycles.afterMode > 0) {
+        const mode = fc.cycles.afterMode;
+        const rawCycles = Math.floor((frame - fStart) / period);
+        const maxC = fc.cycles.afterCycles;
+        const k = maxC > 0 ? Math.min(rawCycles, maxC) : rawCycles;
+        const shifted = frame - k * period;
+        if (mode === 3 && (k & 1) === 1) {
+          frame = fEnd - (shifted - fStart);
+        } else {
+          frame = shifted;
+        }
+        if (mode === 2) {
+          valueOffset += k * (keys[n - 1].co[1] - keys[0].co[1]);
+        }
+      }
+    }
+  }
+
+  return evaluateFCurveRaw(fc, frame) + valueOffset;
+}
+
+function evaluateFCurveRaw(fc: FCurveData, frame: number): number {
+  const keys = fc.keys;
+  const n = keys.length;
   if (frame <= keys[0].co[0]) {
     if (fc.extend === 1) {
       const k0 = keys[0];
@@ -290,12 +335,23 @@ export interface EvaluatedFrame {
   objectNormalMat: Float32Array[];
   /** Per-armature-object bone skinning matrices in armature Z-up space (`M_pose * M_rest^-1`). */
   armatureDeformZup: Map<number, Float32Array[]>;
+  /** Per-armature-object animated bone pose matrices in armature Z-up space. */
+  armaturePoseZup: Map<number, Float32Array[]>;
   /** Per-object world matrix in Blender Z-up space (for mesh-to-armature conversion). */
   objectWorldZup: Float32Array[];
+  /** Per-object animated Shape Key weights (`objectIndex -> (keyName -> value)`). */
+  shapeKeyWeights: Map<number, Map<string, number>>;
+  /** Animated camera focal length in mm (`objectName -> lens_mm`). */
+  cameraLens: Map<string, number>;
+  /** Animated light energy (`objectName -> energy`). */
+  lightEnergy: Map<string, number>;
+  /** Animated light RGB color (`objectName -> [r, g, b]`). */
+  lightColor: Map<string, [number, number, number]>;
 }
 
 /**
- * Evaluates object transforms and armature skinning palettes for any frame of a `ViewerManifest`.
+ * Evaluates object transforms, constraints, CCD IK, bone parenting, shape keys,
+ * and armature skinning palettes for any frame of a `ViewerManifest`.
  */
 export class SceneAnimator {
   private readonly objects: ManifestObject[];
@@ -313,7 +369,10 @@ export class SceneAnimator {
     this.objects = manifest.objects;
     this.actions = manifest.actions ?? [];
     this.armatures = manifest.armatures ?? [];
-    this.hasAnimation = this.actions.length > 0;
+    const hasConstraints = this.objects.some(
+      (o) => (o.constraints?.length ?? 0) > 0 || o.pose.some((p) => (p.constraints?.length ?? 0) > 0)
+    );
+    this.hasAnimation = this.actions.length > 0 || hasConstraints;
     this.fps = manifest.timeline?.fps ?? 24;
     this.frameStart = manifest.timeline?.frameStart ?? 1;
     this.frameEnd = Math.max(this.frameStart + 1, manifest.timeline?.frameEnd ?? 60);
@@ -360,26 +419,28 @@ export class SceneAnimator {
       localZup[i] = composeBlenderMatrix(ch);
     }
 
-    // Resolve world matrices in Z-up space respecting parent hierarchy
+    // Pass 1: Resolve non-bone-parented world matrices in Z-up space
     const worldZup: Array<Float32Array | null> = new Array(n).fill(null);
     const visiting = new Uint8Array(n);
 
-    const resolveWorld = (idx: number): Float32Array => {
+    const resolveWorldPass1 = (idx: number): Float32Array => {
       if (worldZup[idx]) return worldZup[idx]!;
       const obj = this.objects[idx];
-      if (visiting[idx]) {
-        return new Float32Array(obj.restMatrixZup);
-      }
+      if (visiting[idx]) return new Float32Array(obj.restMatrixZup);
       visiting[idx] = 1;
       let w: Float32Array;
-      if (obj.parentIndex !== null && obj.parentIndex >= 0 && obj.parentIndex < n) {
-        const pw = resolveWorld(obj.parentIndex);
+      if (
+        obj.parentIndex !== null &&
+        obj.parentIndex >= 0 &&
+        obj.parentIndex < n &&
+        !(obj.parentType === 7 && obj.parentBone)
+      ) {
+        const pw = resolveWorldPass1(obj.parentIndex);
         const pinv = new Float32Array(obj.parentInverse);
         w = mat4Mul(mat4Mul(pw, pinv), localZup[idx]);
-      } else if (hasAnimatedTransform[idx]) {
+      } else if (hasAnimatedTransform[idx] || (obj.constraints && obj.constraints.length > 0)) {
         w = localZup[idx];
       } else {
-        // Use Blender's saved world matrix for un-animated root objects to preserve exact static parity
         w = new Float32Array(obj.restMatrixZup);
       }
       visiting[idx] = 0;
@@ -388,18 +449,14 @@ export class SceneAnimator {
     };
 
     const objectWorldZup: Float32Array[] = new Array(n);
-    const objectWorldYup: Float32Array[] = new Array(n);
-    const objectNormalMat: Float32Array[] = new Array(n);
     for (let i = 0; i < n; i++) {
-      const wz = resolveWorld(i);
-      const wy = meshMatrixZupToYup(wz);
-      objectWorldZup[i] = wz;
-      objectWorldYup[i] = wy;
-      objectNormalMat[i] = mat3NormalFromMat4(wy);
+      objectWorldZup[i] = resolveWorldPass1(i);
     }
 
-    // Evaluate armature bone deformation matrices in armature Z-up space
+    // Pass 2: Evaluate Armature poses + Bone Constraints + CCD IK
     const armatureDeformZup = new Map<number, Float32Array[]>();
+    const armaturePoseZup = new Map<number, Float32Array[]>();
+
     for (let i = 0; i < n; i++) {
       const obj = this.objects[i];
       if (obj.armatureIndex === null || !this.armatures[obj.armatureIndex]) continue;
@@ -407,13 +464,15 @@ export class SceneAnimator {
       const invs = this.restArmInv.get(obj.armatureIndex)!;
       const rels = this.relRest.get(obj.armatureIndex)!;
 
-      // Start from rest pose channels
       const boneChannels = new Map<string, TransformChannels>();
+      const boneConstraints = new Map<string, ConstraintData[]>();
       for (const pc of obj.pose) {
         boneChannels.set(pc.name, cloneChannels(pc.channels));
+        if (pc.constraints && pc.constraints.length > 0) {
+          boneConstraints.set(pc.name, pc.constraints);
+        }
       }
 
-      // Overlay Action F-Curves targeting pose bones
       if (obj.actionIndex !== null && this.actions[obj.actionIndex]) {
         const act = this.actions[obj.actionIndex];
         for (const fc of act.fcurves) {
@@ -440,8 +499,6 @@ export class SceneAnimator {
 
       const boneCount = Math.min(arm.bones.length, MAX_SKIN_BONES);
       const poseMats: Float32Array[] = new Array(boneCount);
-      const deformMats: Float32Array[] = new Array(boneCount);
-
       for (let bi = 0; bi < boneCount; bi++) {
         const b = arm.bones[bi];
         const ch = boneChannels.get(b.name);
@@ -454,17 +511,125 @@ export class SceneAnimator {
         } else {
           poseMats[bi] = localMat;
         }
+      }
+
+      // Apply pose-bone constraints (including CCD IK)
+      const armWorldInv = mat4InvertRigidOrAffine(objectWorldZup[i]);
+      for (let bi = 0; bi < boneCount; bi++) {
+        const b = arm.bones[bi];
+        const clist = boneConstraints.get(b.name);
+        if (!clist || clist.length === 0) continue;
+        for (const c of clist) {
+          if (c.kind.kind === "ik") {
+            if (c.targetObject === null || c.targetObject < 0 || c.targetObject >= n) continue;
+            const tarWorld = objectWorldZup[c.targetObject];
+            const tarArm = mat4TransformPoint(armWorldInv, [tarWorld[12], tarWorld[13], tarWorld[14]]);
+            solveCcdIk(arm, poseMats, bi, tarArm, c.kind.chain_len, c.kind.iterations, c.influence);
+          } else {
+            const tarMat = resolveConstraintTarget(c, objectWorldZup, armaturePoseZup, this.objects, this.armatures);
+            const tarArmMat = tarMat ? mat4Mul(armWorldInv, tarMat) : null;
+            poseMats[bi] = applySingleConstraint(poseMats[bi], tarArmMat, c);
+          }
+        }
+      }
+
+      const deformMats: Float32Array[] = new Array(boneCount);
+      for (let bi = 0; bi < boneCount; bi++) {
         deformMats[bi] = mat4Mul(poseMats[bi], invs[bi]);
       }
 
+      armaturePoseZup.set(i, poseMats);
       armatureDeformZup.set(i, deformMats);
+    }
+
+    // Pass 3: Resolve bone-parented objects (`parentType === 7 && parentBone`)
+    for (let i = 0; i < n; i++) {
+      const obj = this.objects[i];
+      if (obj.parentType === 7 && obj.parentBone && obj.parentIndex !== null) {
+        const pIdx = obj.parentIndex;
+        const pObj = this.objects[pIdx];
+        const poseMats = armaturePoseZup.get(pIdx);
+        if (pObj && pObj.armatureIndex !== null && poseMats && this.armatures[pObj.armatureIndex]) {
+          const arm = this.armatures[pObj.armatureIndex];
+          const bi = arm.bones.findIndex((b) => b.name === obj.parentBone);
+          if (bi >= 0 && bi < poseMats.length) {
+            const boneLen = arm.bones[bi].length;
+            const tailMat = new Float32Array([
+              1, 0, 0, 0,
+              0, 1, 0, 0,
+              0, 0, 1, 0,
+              0, boneLen, 0, 1,
+            ]);
+            const boneTailWorld = mat4Mul(mat4Mul(objectWorldZup[pIdx], poseMats[bi]), tailMat);
+            const pinv = new Float32Array(obj.parentInverse);
+            objectWorldZup[i] = mat4Mul(mat4Mul(boneTailWorld, pinv), localZup[i]);
+          }
+        }
+      }
+    }
+
+    // Pass 4: Apply Object-level constraints in Z-up world space
+    for (let i = 0; i < n; i++) {
+      const clist = this.objects[i].constraints;
+      if (!clist || clist.length === 0) continue;
+      let cur = objectWorldZup[i];
+      for (const c of clist) {
+        const tarMat = resolveConstraintTarget(c, objectWorldZup, armaturePoseZup, this.objects, this.armatures);
+        cur = applySingleConstraint(cur, tarMat, c);
+      }
+      objectWorldZup[i] = cur;
+    }
+
+    // Pass 5: Convert to Y-up + evaluate Shape Keys and Camera/Light data F-Curves
+    const objectWorldYup: Float32Array[] = new Array(n);
+    const objectNormalMat: Float32Array[] = new Array(n);
+    const shapeKeyWeights = new Map<number, Map<string, number>>();
+    const cameraLens = new Map<string, number>();
+    const lightEnergy = new Map<string, number>();
+    const lightColor = new Map<string, [number, number, number]>();
+
+    for (let i = 0; i < n; i++) {
+      const wy = meshMatrixZupToYup(objectWorldZup[i]);
+      objectWorldYup[i] = wy;
+      objectNormalMat[i] = mat3NormalFromMat4(wy);
+
+      const obj = this.objects[i];
+      if (obj.dataActionIndex !== null && this.actions[obj.dataActionIndex]) {
+        const act = this.actions[obj.dataActionIndex];
+        for (const fc of act.fcurves) {
+          const val = evaluateFCurve(fc, frame);
+          if (fc.target.kind === "shapeKey" && fc.property === "value") {
+            let map = shapeKeyWeights.get(i);
+            if (!map) {
+              map = new Map<string, number>();
+              shapeKeyWeights.set(i, map);
+            }
+            map.set(fc.target.key_name, val);
+          } else if (fc.target.kind === "data") {
+            if (fc.property === "lens") {
+              cameraLens.set(obj.name, Math.max(1.0, val));
+            } else if (fc.property === "energy") {
+              lightEnergy.set(obj.name, Math.max(0.0, val));
+            } else if (fc.property === "color" && fc.arrayIndex < 3) {
+              const cur: [number, number, number] = lightColor.get(obj.name) ?? [1, 1, 1];
+              cur[fc.arrayIndex] = Math.max(0, val);
+              lightColor.set(obj.name, cur);
+            }
+          }
+        }
+      }
     }
 
     return {
       objectWorldYup,
       objectNormalMat,
       armatureDeformZup,
+      armaturePoseZup,
       objectWorldZup,
+      shapeKeyWeights,
+      cameraLens,
+      lightEnergy,
+      lightColor,
     };
   }
 
@@ -493,5 +658,294 @@ export class SceneAnimator {
       out.set(mYup, i * 16);
     }
     return out;
+  }
+}
+
+function mat4TransformPoint(m: ArrayLike<number>, p: [number, number, number]): [number, number, number] {
+  return [
+    m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+    m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+    m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14],
+  ];
+}
+
+function normalize3(v: [number, number, number]): [number, number, number] {
+  const l = Math.hypot(v[0], v[1], v[2]);
+  return l > 1e-6 ? [v[0] / l, v[1] / l, v[2] / l] : [0, 0, 1];
+}
+
+function cross3(a: [number, number, number], b: [number, number, number]): [number, number, number] {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+
+function dot3(a: [number, number, number], b: [number, number, number]): number {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+function axisAngleMat4(axis: [number, number, number], angle: number): Float32Array {
+  const half = angle * 0.5;
+  const s = Math.sin(half);
+  return rotationMatrixFromQuat([Math.cos(half), axis[0] * s, axis[1] * s, axis[2] * s]);
+}
+
+function resolveConstraintTarget(
+  c: ConstraintData,
+  objectWorldZup: Float32Array[],
+  armaturePoseZup: Map<number, Float32Array[]>,
+  objects: ManifestObject[],
+  armatures: ArmatureData[]
+): Float32Array | null {
+  if (c.targetObject === null || c.targetObject < 0 || c.targetObject >= objectWorldZup.length) {
+    return null;
+  }
+  const base = objectWorldZup[c.targetObject];
+  if (c.subtarget) {
+    const tObj = objects[c.targetObject];
+    const poses = armaturePoseZup.get(c.targetObject);
+    if (tObj && tObj.armatureIndex !== null && poses && armatures[tObj.armatureIndex]) {
+      const bi = armatures[tObj.armatureIndex].bones.findIndex((b) => b.name === c.subtarget);
+      if (bi >= 0 && bi < poses.length) {
+        return mat4Mul(base, poses[bi]);
+      }
+    }
+  }
+  return base;
+}
+
+/** Clean-room Cyclic Coordinate Descent (CCD) IK solver in armature Z-up space. */
+function solveCcdIk(
+  arm: ArmatureData,
+  poseMats: Float32Array[],
+  ikBoneIdx: number,
+  targetArm: [number, number, number],
+  chainLen: number,
+  iterations: number,
+  influence: number
+): void {
+  // Build chain from tip (ikBoneIdx) up toward root
+  const chain: number[] = [];
+  let cur: number | null = ikBoneIdx;
+  const maxBones = chainLen > 0 ? chainLen : arm.bones.length;
+  while (cur !== null && cur >= 0 && cur < poseMats.length && chain.length < maxBones) {
+    chain.push(cur);
+    cur = arm.bones[cur].parent;
+  }
+  if (chain.length === 0) return;
+
+  const origMats = influence < 0.999 ? chain.map((bi) => new Float32Array(poseMats[bi])) : null;
+  const tipLen = arm.bones[ikBoneIdx].length;
+  const iters = Math.min(Math.max(iterations, 1), 64);
+
+  for (let it = 0; it < iters; it++) {
+    const tipNow = mat4TransformPoint(poseMats[ikBoneIdx], [0, tipLen, 0]);
+    const distSq =
+      (targetArm[0] - tipNow[0]) ** 2 +
+      (targetArm[1] - tipNow[1]) ** 2 +
+      (targetArm[2] - tipNow[2]) ** 2;
+    if (distSq < 1e-6) break;
+
+    for (let ci = 0; ci < chain.length; ci++) {
+      const bi = chain[ci];
+      const head: [number, number, number] = [poseMats[bi][12], poseMats[bi][13], poseMats[bi][14]];
+      const tip = mat4TransformPoint(poseMats[ikBoneIdx], [0, tipLen, 0]);
+      const toTip: [number, number, number] = [tip[0] - head[0], tip[1] - head[1], tip[2] - head[2]];
+      const toTar: [number, number, number] = [
+        targetArm[0] - head[0],
+        targetArm[1] - head[1],
+        targetArm[2] - head[2],
+      ];
+      const lenTip = Math.hypot(toTip[0], toTip[1], toTip[2]);
+      const lenTar = Math.hypot(toTar[0], toTar[1], toTar[2]);
+      if (lenTip < 1e-5 || lenTar < 1e-5) continue;
+
+      const u: [number, number, number] = [toTip[0] / lenTip, toTip[1] / lenTip, toTip[2] / lenTip];
+      const v: [number, number, number] = [toTar[0] / lenTar, toTar[1] / lenTar, toTar[2] / lenTar];
+      const d = Math.max(-1, Math.min(1, dot3(u, v)));
+      const angle = Math.acos(d);
+      if (angle < 1e-5) continue;
+
+      let axis = cross3(u, v);
+      const axisLen = Math.hypot(axis[0], axis[1], axis[2]);
+      if (axisLen < 1e-5) {
+        // 180-degree opposite: pick an orthogonal axis
+        axis = Math.abs(u[0]) < 0.9 ? cross3(u, [1, 0, 0]) : cross3(u, [0, 1, 0]);
+        axis = normalize3(axis);
+      } else {
+        axis = [axis[0] / axisLen, axis[1] / axisLen, axis[2] / axisLen];
+      }
+
+      const rot = axisAngleMat4(axis, angle);
+      // Apply rotation around `head` to `bi` and all descendants in chain (`0..=ci`)
+      for (let dj = 0; dj <= ci; dj++) {
+        const dbi = chain[dj];
+        const m = poseMats[dbi];
+        const shifted = new Float32Array(m);
+        shifted[12] -= head[0];
+        shifted[13] -= head[1];
+        shifted[14] -= head[2];
+        const rotated = mat4Mul(rot, shifted);
+        rotated[12] += head[0];
+        rotated[13] += head[1];
+        rotated[14] += head[2];
+        poseMats[dbi] = rotated;
+      }
+    }
+  }
+
+  if (origMats) {
+    for (let ci = 0; ci < chain.length; ci++) {
+      const bi = chain[ci];
+      const a = origMats[ci];
+      const b = poseMats[bi];
+      const out = new Float32Array(16);
+      for (let k = 0; k < 16; k++) out[k] = a[k] + (b[k] - a[k]) * influence;
+      poseMats[bi] = out;
+    }
+  }
+}
+
+function getMatrixScale(m: ArrayLike<number>): [number, number, number] {
+  return [
+    Math.hypot(m[0], m[1], m[2]) || 1,
+    Math.hypot(m[4], m[5], m[6]) || 1,
+    Math.hypot(m[8], m[9], m[10]) || 1,
+  ];
+}
+
+function axisVector(axisCode: number): [number, number, number] {
+  switch (axisCode) {
+    case 0: return [1, 0, 0];
+    case 1: return [0, 1, 0];
+    case 2: return [0, 0, 1];
+    case 3: return [-1, 0, 0];
+    case 4: return [0, -1, 0];
+    default: return [0, 0, -1];
+  }
+}
+
+function applySingleConstraint(
+  cur: Float32Array,
+  tar: Float32Array | null,
+  c: ConstraintData
+): Float32Array {
+  const inf = c.influence;
+  const k = c.kind;
+  const out = new Float32Array(cur);
+
+  switch (k.kind) {
+    case "copyLocation": {
+      if (!tar) return out;
+      const sx = k.invert_x ? -tar[12] : tar[12];
+      const sy = k.invert_y ? -tar[13] : tar[13];
+      const sz = k.invert_z ? -tar[14] : tar[14];
+      if (k.use_x) out[12] = k.use_offset ? cur[12] + sx * inf : cur[12] + (sx - cur[12]) * inf;
+      if (k.use_y) out[13] = k.use_offset ? cur[13] + sy * inf : cur[13] + (sy - cur[13]) * inf;
+      if (k.use_z) out[14] = k.use_offset ? cur[14] + sz * inf : cur[14] + (sz - cur[14]) * inf;
+      return out;
+    }
+    case "copyRotation": {
+      if (!tar) return out;
+      const cs = getMatrixScale(cur);
+      const ts = getMatrixScale(tar);
+      for (let col = 0; col < 3; col++) {
+        for (let row = 0; row < 3; row++) {
+          const cNorm = cur[col * 4 + row] / cs[col];
+          const tNorm = tar[col * 4 + row] / ts[col];
+          out[col * 4 + row] = (cNorm + (tNorm - cNorm) * inf) * cs[col];
+        }
+      }
+      return out;
+    }
+    case "copyScale": {
+      if (!tar) return out;
+      const cs = getMatrixScale(cur);
+      const ts = getMatrixScale(tar);
+      const uses = [k.use_x, k.use_y, k.use_z];
+      for (let col = 0; col < 3; col++) {
+        if (!uses[col]) continue;
+        const targetS = Math.pow(Math.max(ts[col], 1e-6), k.power);
+        const finalS = cs[col] + (targetS - cs[col]) * inf;
+        const ratio = finalS / cs[col];
+        out[col * 4] *= ratio;
+        out[col * 4 + 1] *= ratio;
+        out[col * 4 + 2] *= ratio;
+      }
+      return out;
+    }
+    case "copyTransforms": {
+      if (!tar) return out;
+      for (let i = 0; i < 16; i++) out[i] = cur[i] + (tar[i] - cur[i]) * inf;
+      return out;
+    }
+    case "trackTo":
+    case "dampedTrack": {
+      if (!tar) return out;
+      const dir: [number, number, number] = [
+        tar[12] - cur[12],
+        tar[13] - cur[13],
+        tar[14] - cur[14],
+      ];
+      const dLen = Math.hypot(dir[0], dir[1], dir[2]);
+      if (dLen < 1e-5) return out;
+      const aim: [number, number, number] = [dir[0] / dLen, dir[1] / dLen, dir[2] / dLen];
+      const sc = getMatrixScale(cur);
+      const localTrack = axisVector(k.track_axis);
+      const curTrack = normalize3([
+        (cur[0] * localTrack[0] + cur[4] * localTrack[1] + cur[8] * localTrack[2]),
+        (cur[1] * localTrack[0] + cur[5] * localTrack[1] + cur[9] * localTrack[2]),
+        (cur[2] * localTrack[0] + cur[6] * localTrack[1] + cur[10] * localTrack[2]),
+      ]);
+      const d = Math.max(-1, Math.min(1, dot3(curTrack, aim)));
+      const angle = Math.acos(d) * inf;
+      if (angle > 1e-5) {
+        let axis = cross3(curTrack, aim);
+        const al = Math.hypot(axis[0], axis[1], axis[2]);
+        axis = al > 1e-5 ? [axis[0] / al, axis[1] / al, axis[2] / al] : [0, 0, 1];
+        const rot = axisAngleMat4(axis, angle);
+        const rCur = mat4Mul(rot, cur);
+        rCur[12] = cur[12];
+        rCur[13] = cur[13];
+        rCur[14] = cur[14];
+        // Re-apply original scale
+        const ns = getMatrixScale(rCur);
+        for (let col = 0; col < 3; col++) {
+          const r = sc[col] / ns[col];
+          rCur[col * 4] *= r;
+          rCur[col * 4 + 1] *= r;
+          rCur[col * 4 + 2] *= r;
+        }
+        return rCur;
+      }
+      return out;
+    }
+    case "limitLocation": {
+      for (let a = 0; a < 3; a++) {
+        let v = cur[12 + a];
+        if (k.use_min[a] && v < k.min[a]) v = k.min[a];
+        if (k.use_max[a] && v > k.max[a]) v = k.max[a];
+        out[12 + a] = cur[12 + a] + (v - cur[12 + a]) * inf;
+      }
+      return out;
+    }
+    case "limitScale": {
+      const cs = getMatrixScale(cur);
+      for (let a = 0; a < 3; a++) {
+        let s = cs[a];
+        if (k.use_min[a] && s < k.min[a]) s = k.min[a];
+        if (k.use_max[a] && s > k.max[a]) s = k.max[a];
+        const finalS = cs[a] + (s - cs[a]) * inf;
+        const r = finalS / cs[a];
+        out[a * 4] *= r;
+        out[a * 4 + 1] *= r;
+        out[a * 4 + 2] *= r;
+      }
+      return out;
+    }
+    default:
+      return out;
   }
 }

@@ -277,8 +277,9 @@ fn extract_weld(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
     Some(ModifierSpec::Weld { merge_dist })
 }
 
-// `ArmatureModifierData.deformflag`: `ARM_DEF_VGROUP = 1`
+// `ArmatureModifierData.deformflag`: `ARM_DEF_VGROUP = 1`, `ARM_DEF_QUATERNION = 4`
 const ARM_DEF_VGROUP: i64 = 1;
+const ARM_DEF_QUATERNION: i64 = 4;
 
 fn extract_armature(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
     let view = blend
@@ -291,6 +292,7 @@ fn extract_armature(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec
     Some(ModifierSpec::Armature {
         object_name,
         use_vertex_groups: (deformflag & ARM_DEF_VGROUP) != 0,
+        preserve_volume: (deformflag & ARM_DEF_QUATERNION) != 0,
     })
 }
 

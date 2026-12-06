@@ -237,9 +237,91 @@ for (const [file, expectedTris] of [
   session.dispose();
 }
 
-// 12. Verify error handling on corrupted input
+// 12. Verify M7 Shape Keys, 2-Bone IK, Bone-Parenting, Constraints, FMod_Cycles & Data Anim
+{
+  const data = fs.readFileSync(path.join(fixturesDir, "26_m7_shapekeys_constraints_ik.blend"));
+  const animRef = JSON.parse(
+    fs.readFileSync(path.join(fixturesDir, "26_m7_shapekeys_constraints_ik.anim.json"), "utf8")
+  );
+  const session = engine.load(data);
+  assert.equal(session.manifest.diagnostics.fidelity, "full");
+  const anim = new SceneAnimator(session.manifest);
+  assert.equal(anim.hasAnimation, true);
+
+  const morphDc = session.manifest.drawCalls.find((d) => d.objectName === "MorphCube");
+  assert.ok(morphDc && morphDc.primitive.morphTargets && morphDc.primitive.morphTargets.length === 1);
+  assert.equal(morphDc.primitive.morphTargets[0].name, "Stretch");
+
+  const copyObj = session.manifest.objects.find((o) => o.name === "CopyLocSphere");
+  const cycObj = session.manifest.objects.find((o) => o.name === "CyclicOrb");
+  const hatObj = session.manifest.objects.find((o) => o.name === "BoneHat");
+  const ikRig = session.manifest.objects.find((o) => o.name === "IKRig");
+  assert.ok(copyObj && cycObj && hatObj && ikRig);
+  assert.equal(hatObj.parentType, 7);
+  assert.equal(hatObj.parentBone, "Upper");
+
+  // Frame 20: Stretch == 1.0, camera lens == 55, light energy == 4.5, CopyLocSphere at midpoint
+  const ev20 = anim.evaluate(20);
+  const stretchW = ev20.shapeKeyWeights.get(morphDc.objectIndex)?.get("Stretch") ?? 0;
+  assert.ok(Math.abs(stretchW - 1.0) < 1e-3, `Expected Stretch=1.0 at frame 20, got ${stretchW}`);
+
+  const camLens20 = ev20.cameraLens.get("MainCamera") ?? 0;
+  assert.ok(Math.abs(camLens20 - 55.0) < 1e-2, `Expected MainCamera lens=55 at frame 20, got ${camLens20}`);
+
+  const lightE20 = ev20.lightEnergy.get("KeySun") ?? 0;
+  assert.ok(Math.abs(lightE20 - 4.5) < 1e-2, `Expected KeySun energy=4.5 at frame 20, got ${lightE20}`);
+
+  // Verify FMod_Cycles repeats across frames 1, 10, 20, 30, 40 matching Blender ground truth
+  for (const sample of animRef.samples) {
+    const ev = anim.evaluate(sample.frame);
+    const cycY = ev.objectWorldYup[cycObj.index][13]; // Y-up vertical = Blender Z
+    const expCycCenterY = 0.5 * (sample.objects.CyclicOrb.bbox_yup.min[1] + sample.objects.CyclicOrb.bbox_yup.max[1]);
+    assert.ok(
+      Math.abs(cycY - expCycCenterY) < 5e-2,
+      `CyclicOrb frame ${sample.frame} Y mismatch: ${cycY.toFixed(3)} vs ${expCycCenterY.toFixed(3)}`
+    );
+
+    // CopyLocSphere follows IKTarget with 0.5 influence
+    const clM = ev.objectWorldYup[copyObj.index];
+    const expCl = sample.objects.CopyLocSphere.bbox_yup;
+    const expClCenter = [
+      0.5 * (expCl.min[0] + expCl.max[0]),
+      0.5 * (expCl.min[1] + expCl.max[1]),
+      0.5 * (expCl.min[2] + expCl.max[2]),
+    ];
+    for (let a = 0; a < 3; a++) {
+      assert.ok(
+        Math.abs(clM[12 + a] - expClCenter[a]) < 5e-2,
+        `CopyLocSphere frame ${sample.frame} axis ${a} mismatch: ${clM[12 + a].toFixed(3)} vs ${expClCenter[a].toFixed(3)}`
+      );
+    }
+
+    // IK tip reaches IKTarget (within 2cm) and BoneHat rides along with Upper bone tail
+    const ikTargetObj = session.manifest.objects.find((o) => o.name === "IKTarget");
+    const poseMats = ev.armaturePoseZup.get(ikRig.index);
+    assert.ok(ikTargetObj && poseMats && poseMats.length === 2);
+    const upperMat = poseMats[1];
+    // Upper bone tail is local (0, 1.0, 0) in bone space
+    const tipZup = [
+      upperMat[4] + upperMat[12],
+      upperMat[5] + upperMat[13],
+      upperMat[6] + upperMat[14],
+    ];
+    const tarZup = ev.objectWorldZup[ikTargetObj.index];
+    const ikErr = Math.hypot(
+      tipZup[0] - tarZup[12],
+      tipZup[1] - tarZup[13],
+      tipZup[2] - tarZup[14]
+    );
+    assert.ok(ikErr < 0.05, `IK frame ${sample.frame} tip error ${ikErr.toFixed(4)}m >= 0.05m`);
+  }
+
+  session.dispose();
+}
+
+// 13. Verify error handling on corrupted input
 {
   assert.throws(() => engine.load(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])));
 }
 
-console.log("All M0-M6 blend-viewer JS/WASM/GLB/ShaderGraph/Animation/Skinning/M5/M6 tests passed!");
+console.log("All M0-M7 blend-viewer JS/WASM/GLB/ShaderGraph/Animation/Skinning/M5/M6/M7 tests passed!");

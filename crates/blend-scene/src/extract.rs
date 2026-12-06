@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use blend_dna::{BlendFile, BlockId, StructView};
 
 use crate::anim::{
-    extract_armature, extract_object_action, extract_object_transform, extract_parent_inverse,
-    extract_pose, extract_timeline,
+    attach_pose_constraints, extract_armature, extract_constraints, extract_object_action,
+    extract_object_transform, extract_parent_inverse, extract_pose, extract_timeline,
 };
 use crate::curve::{extract_curve, extract_font};
 use crate::extra_geo::{
@@ -128,13 +128,22 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         }
     };
 
-    // 2b. Resolve top-level object parent indices
+    // 2b. Resolve top-level object parent indices and object/pose constraints
     for (idx, pbid) in ctx.object_parent_bids.iter().enumerate() {
         if let Some(pb) = pbid {
             if let Some(&parent_idx) = ctx.object_map.get(pb) {
                 if parent_idx != idx {
                     ctx.objects[idx].parent_index = Some(parent_idx);
                 }
+            }
+        }
+    }
+    let ob_entries: Vec<(BlockId, usize)> = ctx.object_map.iter().map(|(&k, &v)| (k, v)).collect();
+    for (ob_bid, idx) in ob_entries {
+        if let Some(ob_view) = blend.block_view(ob_bid) {
+            ctx.objects[idx].constraints = extract_constraints(blend, &ob_view, &ctx.object_map);
+            if !ctx.objects[idx].pose.is_empty() {
+                attach_pose_constraints(blend, &ob_view, &mut ctx.objects[idx].pose, &ctx.object_map);
             }
         }
     }
@@ -554,6 +563,40 @@ impl<'a> ExtractContext<'a> {
             }
         };
 
+        let data_action_index = if register_scene_cam_lights {
+            let data_view = view.deref_block("data").and_then(|bid| self.blend.block_view(bid));
+            let anim_view = match ob_type {
+                OB_MESH => data_view.and_then(|mv| mv.deref_struct("key")),
+                OB_CAMERA | OB_LAMP => data_view,
+                _ => None,
+            };
+            anim_view
+                .and_then(|av| {
+                    extract_object_action(
+                        self.blend,
+                        &av,
+                        &name,
+                        &mut self.unsupported_animation,
+                    )
+                })
+                .map(|(act_bid, slot_handle, action)| {
+                    if let Some(&ai) = self.action_map.get(&(act_bid, slot_handle)) {
+                        ai
+                    } else {
+                        let ai = self.actions.len();
+                        self.actions.push(action);
+                        self.action_map.insert((act_bid, slot_handle), ai);
+                        ai
+                    }
+                })
+        } else {
+            None
+        };
+
+        let armature_preserve_volume = modifiers
+            .iter()
+            .any(|m| matches!(m.spec, ModifierSpec::Armature { preserve_volume: true, .. }));
+
         Some(SceneObject {
             name,
             kind,
@@ -580,8 +623,11 @@ impl<'a> ExtractContext<'a> {
             parent_inverse,
             transform,
             action_index,
+            data_action_index,
             armature_index,
             pose,
+            constraints: Vec::new(),
+            armature_preserve_volume,
         })
     }
 

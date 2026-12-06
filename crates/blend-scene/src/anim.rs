@@ -6,8 +6,9 @@ use std::collections::{HashMap, HashSet};
 use blend_dna::{BlendFile, BlockId, StructView};
 
 use crate::ir::{
-    ActionData, ArmatureData, BoneData, ChannelProperty, ChannelTarget, FCurveData, Keyframe,
-    PoseChannelData, Timeline, TransformChannels, UnsupportedAnimation,
+    ActionData, ArmatureData, BoneData, ChannelProperty, ChannelTarget, ConstraintData,
+    ConstraintKind, FCurveCycles, FCurveData, Keyframe, PoseChannelData, Timeline,
+    TransformChannels, UnsupportedAnimation,
 };
 
 // `Bone.flag`: `BONE_NO_DEFORM = 1 << 12`
@@ -202,6 +203,7 @@ pub fn extract_pose(ob_view: &StructView<'_>, armature: Option<&ArmatureData>) -
                 delta_rotation_euler: [0.0; 3],
                 delta_scale: [1.0; 3],
             },
+            constraints: Vec::new(),
         });
     }
     out
@@ -224,23 +226,16 @@ pub fn extract_timeline(scene_view: &StructView<'_>) -> Option<Timeline> {
     })
 }
 
-/// Extracts an `Object`'s active `AnimData.action` (supporting classic `bAction.curves`
-/// as well as Blender 4.4+ layered Actions / ActionSlots).
+/// Extracts an ID datablock's active `AnimData.action` (or NLA strip actions), supporting
+/// classic `bAction.curves` as well as Blender 4.4+ layered Actions / ActionSlots.
 pub fn extract_object_action(
     blend: &BlendFile<'_>,
-    ob_view: &StructView<'_>,
+    id_view: &StructView<'_>,
     owner_name: &str,
     unsupported: &mut Vec<UnsupportedAnimation>,
 ) -> Option<(BlockId, i32, ActionData)> {
-    let adt = ob_view.deref_struct("adt")?;
+    let adt = id_view.deref_struct("adt")?;
 
-    // Check for unsupported NLA strips or drivers and surface diagnostics without failing
-    if adt.iter_listbase("nla_tracks").next().is_some() {
-        unsupported.push(UnsupportedAnimation {
-            owner_name: owner_name.to_string(),
-            detail: "NLA tracks (only active Action is evaluated)".to_string(),
-        });
-    }
     if adt.iter_listbase("drivers").next().is_some() {
         unsupported.push(UnsupportedAnimation {
             owner_name: owner_name.to_string(),
@@ -248,30 +243,84 @@ pub fn extract_object_action(
         });
     }
 
-    let act_bid = adt.deref_block("action")?;
-    let slot_handle = adt.get_int_any("slot_handle").unwrap_or(0) as i32;
-    let act_view = blend.block_view(act_bid)?;
-    let name = act_view.id_name().unwrap_or_else(|| "Action".to_string());
-
     let mut fcurves = Vec::new();
+    let mut primary_bid = None;
+    let slot_handle = adt.get_int_any("slot_handle").unwrap_or(0) as i32;
+    let mut action_name = "Action".to_string();
 
-    // 1. Classic Blender 2.8 - 4.3 `bAction.curves` ListBase
-    for (_fc_bid, fc_view) in act_view.iter_listbase("curves") {
-        if let Some(fc) = extract_fcurve(blend, &fc_view) {
-            fcurves.push(fc);
+    if let Some(act_bid) = adt.deref_block("action") {
+        primary_bid = Some(act_bid);
+        if let Some(act_view) = blend.block_view(act_bid) {
+            action_name = act_view.id_name().unwrap_or_else(|| "Action".to_string());
+            collect_action_fcurves(blend, &act_view, slot_handle, &mut fcurves);
         }
     }
 
-    // 2. Blender 4.4+ Layered Actions: `layer_array` -> `strip_array` -> `channelbag_array` -> `fcurve_array`
+    // Also inspect NLA tracks & strips when no active action (or to overlay strips)
     if fcurves.is_empty() {
-        extract_layered_action_fcurves(blend, &act_view, slot_handle, &mut fcurves);
+        for (_tr_bid, tr_view) in adt.iter_listbase("nla_tracks") {
+            let tr_flag = tr_view.get_int_any("flag").unwrap_or(0);
+            // `NLATRACK_MUTED = 1 << 2`
+            if (tr_flag & 4) != 0 {
+                continue;
+            }
+            for (_st_bid, st_view) in tr_view.iter_listbase("strips") {
+                let st_flag = st_view.get_int_any("flag").unwrap_or(0);
+                // `NLASTRIP_FLAG_MUTED = 1 << 12`
+                if (st_flag & (1 << 12)) != 0 {
+                    continue;
+                }
+                let Some(st_act_bid) = st_view.deref_block("act") else {
+                    continue;
+                };
+                if primary_bid.is_none() {
+                    primary_bid = Some(st_act_bid);
+                }
+                let Some(st_act_view) = blend.block_view(st_act_bid) else {
+                    continue;
+                };
+                let strip_start = finite(st_view.get_f32("start").unwrap_or(1.0), 1.0);
+                let act_start = finite(st_view.get_f32("actstart").unwrap_or(1.0), 1.0);
+                let scale = finite(st_view.get_f32("scale").unwrap_or(1.0), 1.0).max(0.001);
+                let mut strip_fcs = Vec::new();
+                collect_action_fcurves(blend, &st_act_view, 0, &mut strip_fcs);
+                for fc in &mut strip_fcs {
+                    for k in &mut fc.keys {
+                        k.co[0] = strip_start + (k.co[0] - act_start) * scale;
+                        k.handle_left[0] = strip_start + (k.handle_left[0] - act_start) * scale;
+                        k.handle_right[0] = strip_start + (k.handle_right[0] - act_start) * scale;
+                    }
+                }
+                if action_name == "Action" {
+                    action_name = st_act_view.id_name().unwrap_or_else(|| "NLA".to_string());
+                }
+                fcurves.extend(strip_fcs);
+            }
+        }
     }
 
     if fcurves.is_empty() {
         return None;
     }
 
-    Some((act_bid, slot_handle, ActionData { name, fcurves }))
+    Some((primary_bid?, slot_handle, ActionData { name: action_name, fcurves }))
+}
+
+fn collect_action_fcurves(
+    blend: &BlendFile<'_>,
+    act_view: &StructView<'_>,
+    slot_handle: i32,
+    fcurves: &mut Vec<FCurveData>,
+) {
+    let start_len = fcurves.len();
+    for (_fc_bid, fc_view) in act_view.iter_listbase("curves") {
+        if let Some(fc) = extract_fcurve(blend, &fc_view) {
+            fcurves.push(fc);
+        }
+    }
+    if fcurves.len() == start_len {
+        extract_layered_action_fcurves(blend, act_view, slot_handle, fcurves);
+    }
 }
 
 fn extract_layered_action_fcurves(
@@ -424,14 +473,50 @@ fn extract_fcurve(blend: &BlendFile<'_>, fc_view: &StructView<'_>) -> Option<FCu
     }
 
     keys.sort_by(|a, b| a.co[0].partial_cmp(&b.co[0]).unwrap_or(std::cmp::Ordering::Equal));
+    let cycles = extract_fcurve_cycles(blend, fc_view);
 
     Some(FCurveData {
         target,
         property,
         array_index,
         extend,
+        cycles,
         keys,
     })
+}
+
+fn extract_fcurve_cycles(blend: &BlendFile<'_>, fc_view: &StructView<'_>) -> Option<FCurveCycles> {
+    for (_mbid, mview) in fc_view.iter_listbase("modifiers") {
+        let mtype = mview.get_int_any("type").unwrap_or(0);
+        let flag = mview.get_int_any("flag").unwrap_or(0);
+        // `FMODIFIER_FLAG_DISABLED = 1 << 0`, `FMODIFIER_FLAG_MUTED = 1 << 3`
+        if (flag & (1 | 8)) != 0 {
+            continue;
+        }
+        // `FMODIFIER_TYPE_CYCLES = 4`
+        if mtype == 4 {
+            if let Some(dbid) = mview.deref_block("data") {
+                if let Some(cv) = blend
+                    .block_view_as(dbid, "FMod_Cycles", 0)
+                    .or_else(|| blend.block_view(dbid))
+                {
+                    let before_mode = cv.get_int_any("before_mode").unwrap_or(0).clamp(0, 3) as u8;
+                    let after_mode = cv.get_int_any("after_mode").unwrap_or(0).clamp(0, 3) as u8;
+                    let before_cycles = cv.get_int_any("before_cycles").unwrap_or(0).max(0) as u16;
+                    let after_cycles = cv.get_int_any("after_cycles").unwrap_or(0).max(0) as u16;
+                    if before_mode != 0 || after_mode != 0 {
+                        return Some(FCurveCycles {
+                            before_mode,
+                            after_mode,
+                            before_cycles,
+                            after_cycles,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parse_rna_path(path: &str) -> Option<(ChannelTarget, ChannelProperty)> {
@@ -447,8 +532,34 @@ fn parse_rna_path(path: &str) -> Option<(ChannelTarget, ChannelProperty)> {
         let prop = parse_property(prop_str)?;
         return Some((ChannelTarget::PoseBone { bone_name }, prop));
     }
+    if let Some(rest) = path.strip_prefix("key_blocks[") {
+        let close = rest.find("].")?;
+        let raw_name = &rest[..close];
+        let key_name = raw_name
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .replace("\\\"", "\"");
+        let prop_str = &rest[close + 2..];
+        if prop_str == "value" {
+            return Some((ChannelTarget::ShapeKey { key_name }, ChannelProperty::Value));
+        }
+        return None;
+    }
+    if let Some(prop) = parse_data_property(path) {
+        return Some((ChannelTarget::Data, prop));
+    }
     let prop = parse_property(path)?;
     Some((ChannelTarget::Object, prop))
+}
+
+fn parse_data_property(prop: &str) -> Option<ChannelProperty> {
+    match prop {
+        "lens" => Some(ChannelProperty::Lens),
+        "energy" => Some(ChannelProperty::Energy),
+        "color" => Some(ChannelProperty::Color),
+        _ => None,
+    }
 }
 
 fn parse_property(prop: &str) -> Option<ChannelProperty> {
@@ -462,5 +573,300 @@ fn parse_property(prop: &str) -> Option<ChannelProperty> {
         "delta_rotation_euler" => Some(ChannelProperty::DeltaRotationEuler),
         "delta_scale" => Some(ChannelProperty::DeltaScale),
         _ => None,
+    }
+}
+
+// Blender `DNA_constraint_types.h` constants
+const CONSTRAINT_TYPE_TRACKTO: i64 = 2;
+const CONSTRAINT_TYPE_KINEMATIC: i64 = 3;
+const CONSTRAINT_TYPE_LOCLIKE: i64 = 9;
+const CONSTRAINT_TYPE_ROTLIKE: i64 = 10;
+const CONSTRAINT_TYPE_SIZELIKE: i64 = 11;
+const CONSTRAINT_TYPE_LOCLIMIT: i64 = 14;
+const CONSTRAINT_TYPE_ROTLIMIT: i64 = 15;
+const CONSTRAINT_TYPE_SIZELIMIT: i64 = 16;
+const CONSTRAINT_TYPE_TRANSLIKE: i64 = 21;
+const CONSTRAINT_TYPE_DAMPTRACK: i64 = 26;
+
+const CONSTRAINT_DISABLE: i64 = 1 << 2;
+const CONSTRAINT_OFF: i64 = 1 << 9;
+
+/// Extracts supported constraints from `Object.constraints` or `bPoseChannel.constraints`.
+pub fn extract_constraints(
+    blend: &BlendFile<'_>,
+    owner_view: &StructView<'_>,
+    ob_bid_to_index: &HashMap<BlockId, usize>,
+) -> Vec<ConstraintData> {
+    let mut out = Vec::new();
+    for (_cbid, cview) in owner_view.iter_listbase("constraints") {
+        let flag = cview.get_int_any("flag").unwrap_or(0);
+        if (flag & (CONSTRAINT_DISABLE | CONSTRAINT_OFF)) != 0 {
+            continue;
+        }
+        let influence = finite(cview.get_f32("enforce").unwrap_or(1.0), 1.0).clamp(0.0, 1.0);
+        if influence <= 1e-6 {
+            continue;
+        }
+        let name = cview.get_str("name").unwrap_or_default();
+        let ctype = cview.get_int_any("type").unwrap_or(0);
+        let Some(dbid) = cview.deref_block("data") else {
+            continue;
+        };
+
+        let resolve_tar = |v: &StructView<'_>, field: &str| -> Option<usize> {
+            v.deref_block(field)
+                .and_then(|bid| ob_bid_to_index.get(&bid).copied())
+        };
+        let read_sub = |v: &StructView<'_>, field: &str| -> Option<String> {
+            v.get_str(field).filter(|s| !s.is_empty())
+        };
+
+        match ctype {
+            CONSTRAINT_TYPE_LOCLIKE => {
+                if let Some(dv) = blend
+                    .block_view_as(dbid, "bLocateLikeConstraint", 0)
+                    .or_else(|| blend.block_view(dbid))
+                {
+                    let f = dv.get_int_any("flag").unwrap_or(7);
+                    out.push(ConstraintData {
+                        name,
+                        influence,
+                        target_object: resolve_tar(&dv, "tar"),
+                        subtarget: read_sub(&dv, "subtarget"),
+                        kind: ConstraintKind::CopyLocation {
+                            use_x: (f & 1) != 0,
+                            use_y: (f & 2) != 0,
+                            use_z: (f & 4) != 0,
+                            invert_x: (f & 8) != 0,
+                            invert_y: (f & 16) != 0,
+                            invert_z: (f & 32) != 0,
+                            use_offset: (f & 64) != 0,
+                        },
+                    });
+                }
+            }
+            CONSTRAINT_TYPE_ROTLIKE => {
+                if let Some(dv) = blend
+                    .block_view_as(dbid, "bRotateLikeConstraint", 0)
+                    .or_else(|| blend.block_view(dbid))
+                {
+                    let f = dv.get_int_any("flag").unwrap_or(7);
+                    out.push(ConstraintData {
+                        name,
+                        influence,
+                        target_object: resolve_tar(&dv, "tar"),
+                        subtarget: read_sub(&dv, "subtarget"),
+                        kind: ConstraintKind::CopyRotation {
+                            use_x: (f & 1) != 0,
+                            use_y: (f & 2) != 0,
+                            use_z: (f & 4) != 0,
+                            invert_x: (f & 8) != 0,
+                            invert_y: (f & 16) != 0,
+                            invert_z: (f & 32) != 0,
+                        },
+                    });
+                }
+            }
+            CONSTRAINT_TYPE_SIZELIKE => {
+                if let Some(dv) = blend
+                    .block_view_as(dbid, "bSizeLikeConstraint", 0)
+                    .or_else(|| blend.block_view(dbid))
+                {
+                    let f = dv.get_int_any("flag").unwrap_or(7);
+                    let power = finite(dv.get_f32("power").unwrap_or(1.0), 1.0);
+                    out.push(ConstraintData {
+                        name,
+                        influence,
+                        target_object: resolve_tar(&dv, "tar"),
+                        subtarget: read_sub(&dv, "subtarget"),
+                        kind: ConstraintKind::CopyScale {
+                            use_x: (f & 1) != 0,
+                            use_y: (f & 2) != 0,
+                            use_z: (f & 4) != 0,
+                            power,
+                        },
+                    });
+                }
+            }
+            CONSTRAINT_TYPE_TRANSLIKE => {
+                if let Some(dv) = blend
+                    .block_view_as(dbid, "bTransLikeConstraint", 0)
+                    .or_else(|| blend.block_view(dbid))
+                {
+                    out.push(ConstraintData {
+                        name,
+                        influence,
+                        target_object: resolve_tar(&dv, "tar"),
+                        subtarget: read_sub(&dv, "subtarget"),
+                        kind: ConstraintKind::CopyTransforms,
+                    });
+                }
+            }
+            CONSTRAINT_TYPE_TRACKTO => {
+                if let Some(dv) = blend
+                    .block_view_as(dbid, "bTrackToConstraint", 0)
+                    .or_else(|| blend.block_view(dbid))
+                {
+                    let track_axis = dv.get_int_any("reserved1").unwrap_or(5).clamp(0, 5) as u8;
+                    let up_axis = dv.get_int_any("reserved2").unwrap_or(1).clamp(0, 2) as u8;
+                    out.push(ConstraintData {
+                        name,
+                        influence,
+                        target_object: resolve_tar(&dv, "tar"),
+                        subtarget: read_sub(&dv, "subtarget"),
+                        kind: ConstraintKind::TrackTo {
+                            track_axis,
+                            up_axis,
+                        },
+                    });
+                }
+            }
+            CONSTRAINT_TYPE_DAMPTRACK => {
+                if let Some(dv) = blend
+                    .block_view_as(dbid, "bDampTrackConstraint", 0)
+                    .or_else(|| blend.block_view(dbid))
+                {
+                    let track_axis = dv.get_int_any("trackflag").unwrap_or(1).clamp(0, 5) as u8;
+                    out.push(ConstraintData {
+                        name,
+                        influence,
+                        target_object: resolve_tar(&dv, "tar"),
+                        subtarget: read_sub(&dv, "subtarget"),
+                        kind: ConstraintKind::DampedTrack { track_axis },
+                    });
+                }
+            }
+            CONSTRAINT_TYPE_LOCLIMIT => {
+                if let Some(dv) = blend
+                    .block_view_as(dbid, "bLocLimitConstraint", 0)
+                    .or_else(|| blend.block_view(dbid))
+                {
+                    let f = dv.get_int_any("flag").unwrap_or(0);
+                    out.push(ConstraintData {
+                        name,
+                        influence,
+                        target_object: None,
+                        subtarget: None,
+                        kind: ConstraintKind::LimitLocation {
+                            min: [
+                                finite(dv.get_f32("xmin").unwrap_or(0.0), 0.0),
+                                finite(dv.get_f32("ymin").unwrap_or(0.0), 0.0),
+                                finite(dv.get_f32("zmin").unwrap_or(0.0), 0.0),
+                            ],
+                            max: [
+                                finite(dv.get_f32("xmax").unwrap_or(0.0), 0.0),
+                                finite(dv.get_f32("ymax").unwrap_or(0.0), 0.0),
+                                finite(dv.get_f32("zmax").unwrap_or(0.0), 0.0),
+                            ],
+                            use_min: [(f & 1) != 0, (f & 4) != 0, (f & 16) != 0],
+                            use_max: [(f & 2) != 0, (f & 8) != 0, (f & 32) != 0],
+                        },
+                    });
+                }
+            }
+            CONSTRAINT_TYPE_ROTLIMIT => {
+                if let Some(dv) = blend
+                    .block_view_as(dbid, "bRotLimitConstraint", 0)
+                    .or_else(|| blend.block_view(dbid))
+                {
+                    let f = dv.get_int_any("flag").unwrap_or(0);
+                    out.push(ConstraintData {
+                        name,
+                        influence,
+                        target_object: None,
+                        subtarget: None,
+                        kind: ConstraintKind::LimitRotation {
+                            min: [
+                                finite(dv.get_f32("xmin").unwrap_or(0.0), 0.0),
+                                finite(dv.get_f32("ymin").unwrap_or(0.0), 0.0),
+                                finite(dv.get_f32("zmin").unwrap_or(0.0), 0.0),
+                            ],
+                            max: [
+                                finite(dv.get_f32("xmax").unwrap_or(0.0), 0.0),
+                                finite(dv.get_f32("ymax").unwrap_or(0.0), 0.0),
+                                finite(dv.get_f32("zmax").unwrap_or(0.0), 0.0),
+                            ],
+                            use_limit: [(f & 1) != 0, (f & 2) != 0, (f & 4) != 0],
+                        },
+                    });
+                }
+            }
+            CONSTRAINT_TYPE_SIZELIMIT => {
+                if let Some(dv) = blend
+                    .block_view_as(dbid, "bSizeLimitConstraint", 0)
+                    .or_else(|| blend.block_view(dbid))
+                {
+                    let f = dv.get_int_any("flag").unwrap_or(0);
+                    out.push(ConstraintData {
+                        name,
+                        influence,
+                        target_object: None,
+                        subtarget: None,
+                        kind: ConstraintKind::LimitScale {
+                            min: [
+                                finite(dv.get_f32("xmin").unwrap_or(0.0), 0.0),
+                                finite(dv.get_f32("ymin").unwrap_or(0.0), 0.0),
+                                finite(dv.get_f32("zmin").unwrap_or(0.0), 0.0),
+                            ],
+                            max: [
+                                finite(dv.get_f32("xmax").unwrap_or(1.0), 1.0),
+                                finite(dv.get_f32("ymax").unwrap_or(1.0), 1.0),
+                                finite(dv.get_f32("zmax").unwrap_or(1.0), 1.0),
+                            ],
+                            use_min: [(f & 1) != 0, (f & 4) != 0, (f & 16) != 0],
+                            use_max: [(f & 2) != 0, (f & 8) != 0, (f & 32) != 0],
+                        },
+                    });
+                }
+            }
+            CONSTRAINT_TYPE_KINEMATIC => {
+                if let Some(dv) = blend
+                    .block_view_as(dbid, "bKinematicConstraint", 0)
+                    .or_else(|| blend.block_view(dbid))
+                {
+                    let chain_len = dv.get_int_any("rootbone").unwrap_or(0).clamp(0, 64) as u16;
+                    let iterations = dv.get_int_any("iterations").unwrap_or(32).clamp(1, 200) as u16;
+                    let pole_angle = finite(dv.get_f32("poleangle").unwrap_or(0.0), 0.0);
+                    out.push(ConstraintData {
+                        name,
+                        influence,
+                        target_object: resolve_tar(&dv, "tar"),
+                        subtarget: read_sub(&dv, "subtarget"),
+                        kind: ConstraintKind::Ik {
+                            chain_len,
+                            iterations,
+                            pole_target_object: resolve_tar(&dv, "poletar"),
+                            pole_subtarget: read_sub(&dv, "polesubtarget"),
+                            pole_angle,
+                        },
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Populates constraints on each `bPoseChannel` of an armature object once `ob_bid_to_index` is known.
+pub fn attach_pose_constraints(
+    blend: &BlendFile<'_>,
+    ob_view: &StructView<'_>,
+    pose: &mut [PoseChannelData],
+    ob_bid_to_index: &HashMap<BlockId, usize>,
+) {
+    let Some(pose_view) = ob_view.deref_struct("pose") else {
+        return;
+    };
+    let name_to_idx: HashMap<String, usize> = pose
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.name.clone(), i))
+        .collect();
+    for (_cbid, pview) in pose_view.iter_listbase("chanbase") {
+        let name = pview.get_str("name").unwrap_or_default();
+        if let Some(&idx) = name_to_idx.get(&name) {
+            pose[idx].constraints = extract_constraints(blend, &pview, ob_bid_to_index);
+        }
     }
 }

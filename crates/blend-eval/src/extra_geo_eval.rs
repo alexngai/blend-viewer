@@ -26,6 +26,7 @@ fn empty_mesh(name: &str, materials: Vec<Option<usize>>) -> MeshData {
         vertex_group_names: Vec::new(),
         deform_weights: Vec::new(),
         edges: Vec::new(),
+        shape_keys: Vec::new(),
     }
 }
 
@@ -213,6 +214,7 @@ pub fn evaluate_metaball(mb: &MetaBallData) -> MeshData {
         vertex_group_names: Vec::new(),
         deform_weights: Vec::new(),
         edges: Vec::new(),
+        shape_keys: Vec::new(),
     }
 }
 

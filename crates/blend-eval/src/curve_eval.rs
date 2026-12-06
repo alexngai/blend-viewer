@@ -107,6 +107,7 @@ pub fn evaluate_curve(curve: &CurveData) -> MeshData {
         vertex_group_names: Vec::new(),
         deform_weights: Vec::new(),
         edges: Vec::new(),
+        shape_keys: Vec::new(),
     }
 }
 
@@ -665,6 +666,7 @@ pub fn evaluate_font(font: &FontData) -> MeshData {
         vertex_group_names: Vec::new(),
         deform_weights: Vec::new(),
         edges: Vec::new(),
+        shape_keys: Vec::new(),
     }
 }
 

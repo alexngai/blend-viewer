@@ -2,19 +2,24 @@
 
 Clean-room, pure-Rust → WebAssembly `.blend` reader/evaluator and embeddable `<blend-viewer>` Web Component.
 
-- **Zero-import WASM binary:** `193.2 KB` gzipped (`462.3 KB` raw) — zero WASI, zero `wasm-bindgen`, zero image codecs in WASM.
-- **Total embed payload (JS + WASM gzipped):** `217.1 KB` (`23.9 KB` custom WebGL2 + Shadow DOM Web Component + `193.2 KB` WASM).
+- **Zero-import WASM binary:** `222.6 KB` gzipped (`539.4 KB` raw) — zero WASI, zero `wasm-bindgen`, zero image codecs in WASM.
+- **Total embed payload (JS + WASM gzipped):** `251.6 KB` (`29.0 KB` custom WebGL2 + Shadow DOM Web Component + `222.6 KB` WASM).
 - **Multi-version `.blend` support:** Uncompressed, Gzip, and seekable/concatenated Zstd; Format **v0** (Blender ≤ 4.5, `BHead4` / `SmallBHead8`, LE/BE) and **v1** (Blender 5.0+, 17-byte header + `LargeBHead8`); per-ID scoped `DATA` pointer resolution; all **3 mesh storage eras** (5.0+ `AttributeStorage`, 3.6–4.x `CustomData`, pre-3.6 `MVert`/`MPoly`/`MLoop`).
 - **Progressive Fidelity Wave 1 (Milestone 3):**
   - **Collection Instances** (`OB_EMPTY` with `instance_collection` / `dup_group` + `instance_offset`) with zero-copy GPU buffer sharing.
   - **Curves & 3D Text** (`OB_CURVES_LEGACY` Bezier / Poly / NURBS splines with Bishop-frame tube bevel sweep, extrusion, and 2D filled caps; `OB_FONT` clean-room extruded 3D vector typography).
-  - **Top 5 Clean-Room Modifiers:** `Mirror` (multi-axis bisect + weld + UV mirror), `Array` (constant/relative/object offset), `Solidify` (shell extrusion + boundary rim), `Subsurf` (Catmull-Clark with limit-surface projection + Simple), and `Bevel` (edge & vertex bevel with multi-segment superellipse profile).
-  - **Graceful Modifier Stack Stop:** Evaluates supported modifiers sequentially, stops cleanly at the first unsupported modifier (e.g. Geometry Nodes), and reports exact skipped `stackIndex` entries in `SceneDiagnostics`.
+  - **Top 5 Clean-Room Modifiers:** `Mirror`, `Array`, `Solidify`, `Subsurf` (Catmull-Clark & Simple), and `Bevel` with **Graceful Modifier Stack Stop** at the first unsupported modifier.
 - **Progressive Fidelity Wave 2 (Milestone 4):**
-  - **`bNodeTree` → GLSL ES 3.0 Subset Transpiler:** Compiles upstream shader graphs (`UVMap`, `TexCoord`, `Mapping`, `ImageTexture`, `Mix`/`MixRGB`, `ColorRamp`, `Math`, `VectorMath`, `Separate/CombineXYZ`, `Bump`, `NormalMap`, procedural 3D `Noise`, `Voronoi`, `Checker`, `Gradient`) into cached per-material WebGL2 fragment shaders with safe fallback to standard PBR.
-  - **Armature Skinning & Timeline Animation:** Parses `bArmature` bone hierarchies, `bPoseChannel` rest poses, `MDeformVert` vertex weights, and `Action`/`FCurve` keyframes (classic `bAction.curves` + Blender 4.4+ layered Actions/Slots fallback) with real-time GPU linear-blend skinning (`uBoneMatrices[64]`) and an interactive **Timeline Playback Bar** (Play/Pause, frame scrubber, FPS badge, Spacebar shortcut).
-  - **Optional HTTP Bake Provider (`@blend-viewer/bake-http`):** Concrete `HttpBakeProvider` + stateless headless-Blender Docker worker (`blender --background --python bake.py`) with SHA-256 content-hash `.glb` caching.
-- **Shading & Fallback:** Polygon-boundary Wireframe, Blender-style Studio MatCap Clay with screen-space curvature cavity, and Metallic-Roughness PBR with procedural studio IBL + lazy `createImageBitmap` packed textures — plus structured `SceneDiagnostics` and camera-preserving `.glb` hot-swap.
+  - **`bNodeTree` → GLSL ES 3.0 Subset Transpiler** (`UVMap`, `TexCoord`, `Mapping`, `ImageTexture`, `Mix`/`MixRGB`, `ColorRamp`, `Math`, `VectorMath`, `Separate/CombineXYZ`, `Bump`, `NormalMap`, procedural 3D `Noise`, `Voronoi`, `Checker`, `Gradient`).
+  - **Armature Skinning & Timeline Animation** (`bArmature`, `bPoseChannel`, `MDeformVert`, classic + Blender 4.4+ layered Actions, GPU LBS skinning, interactive Timeline Playback Bar).
+  - **Optional HTTP Bake Provider (`@blend-viewer/bake-http`)** with stateless headless-Blender worker + SHA-256 disk cache.
+- **Shading, Lighting & Rendering (Milestone 5):**
+  - **World Background & IBL Tinting** (`Scene.world` / `ShaderNodeBackground`), **1024×1024 PCF Directional Shadow Mapping** (including GPU-skinned shadow casters), **Clearcoat & Glass/Transmission** on `Principled BSDF`, **Multi-BSDF & Extra Nodes** (`MixShader`, `AddShader`, `Glass`, `Glossy`/`Anisotropic`, `Transparent`, `Translucent`, `LayerWeight`, `Fresnel`, `NewGeometry`, `Wave`, `Brick`, `WhiteNoise`, `AmbientOcclusion`, `VertexColor`, `Attribute`, `NodeGroup`), **Vertex Colors / Color Attributes**, and back-to-front transparent draw sorting.
+- **Geometry & Object Types (Milestone 6):**
+  - **5 New Object Types:** `MetaBall` (clean-room Surface Nets isosurface polygonizer), `NURBS Surface` (`OB_SURF`), `PointCloud`, `HairCurves` (`OB_CURVES`), and `GreasePencil` (`OB_GPENCIL_LEGACY`).
+  - **10 Additional Modifiers:** `SimpleDeform` (Twist/Bend/Taper/Stretch), `Screw` (lathe revolution from loose edges/profiles), `Wireframe`, `Smooth`, `Cast`, `Displace`, `EdgeSplit`, `Triangulate`, `Weld`, and `WeightedNormal`.
+- **Animation & Rigging (Milestone 7):**
+  - **Shape Keys (`Key`/`KeyBlock`)** morph targets packed zero-copy in `geometry_arena` and blended per frame, **Bone-Parented Objects** (`PARBONE`), **Object & Pose-Bone Constraints** (`CopyLocation`, `CopyRotation`, `CopyScale`, `CopyTransforms`, `TrackTo`, `DampedTrack`, `Limit*`) + **CCD IK Solver**, **NLA Strip Actions & `FMod_Cycles`** periodic repetition, and animated **Camera `lens` & Light `energy`/`color`**.
 - **Permissively licensed:** Clean-room implementation (`MIT OR Apache-2.0`).
 
 ---
@@ -94,12 +99,12 @@ npm --prefix packages/bake-http test
 
 ---
 
-## Measured Budgets (Through Milestone 4)
+## Measured Budgets (Through Milestone 7)
 
 | Metric | Budget | Measured |
 |---|---:|---:|
-| WASM payload (gzipped) | ≤ 600 KB | **193.2 KB** (462.3 KB raw) |
-| Total JS + WASM embed (gzipped) | ≤ 800 KB | **217.1 KB** (23.9 KB JS + 193.2 KB WASM) |
+| WASM payload (gzipped) | ≤ 600 KB | **222.6 KB** (539.4 KB raw) |
+| Total JS + WASM embed (gzipped) | ≤ 800 KB | **251.6 KB** (29.0 KB JS + 222.6 KB WASM) |
 | WASM imports | 0 | **0** |
-| Corpus parity tests | 100% | **24 / 24 passing** |
-| Animation & GPU skinning parity | 100% | **All sampled frames verified vs Blender depsgraph** |
+| Corpus parity tests | 100% | **27 / 27 passing** |
+| Animation, Skinning, IK & Constraints parity | 100% | **All sampled frames verified vs Blender depsgraph** |

@@ -60,6 +60,9 @@ interface GpuDrawCall {
   wireIdxCount: number;
   worldCenter: Vec3;
   worldRadius: number;
+  basePos?: Float32Array;
+  blendedPos?: Float32Array;
+  morphTargets?: Array<{ name: string; defaultValue: number; delta: Float32Array }>;
 }
 
 interface ProgramBundle {
@@ -312,30 +315,42 @@ export class WebGL2Renderer {
         Math.max(p.localAabb.max[2] - p.localAabb.min[2], 1e-4),
       ];
 
-      this.drawCalls.push(
-        this.uploadPrimitive(
-          gl,
-          dc.objectIndex,
-          dc.objectName,
-          dc.visible,
-          matWorld,
-          dc.negativeScale,
-          dc.materialIndex,
-          dc.skinArmatureObjectIndex ?? null,
-          localMin,
-          localSize,
-          posView,
-          normView,
-          uvView,
-          colorView,
-          jointsView,
-          weightsView,
-          idxView,
-          wireView,
-          center.center,
-          center.radius
-        )
+      const gpuDc = this.uploadPrimitive(
+        gl,
+        dc.objectIndex,
+        dc.objectName,
+        dc.visible,
+        matWorld,
+        dc.negativeScale,
+        dc.materialIndex,
+        dc.skinArmatureObjectIndex ?? null,
+        localMin,
+        localSize,
+        posView,
+        normView,
+        uvView,
+        colorView,
+        jointsView,
+        weightsView,
+        idxView,
+        wireView,
+        center.center,
+        center.radius
       );
+      if (p.morphTargets && p.morphTargets.length > 0) {
+        gpuDc.basePos = new Float32Array(posView);
+        gpuDc.blendedPos = new Float32Array(posView.length);
+        gpuDc.morphTargets = p.morphTargets.map((mt) => ({
+          name: mt.name,
+          defaultValue: mt.defaultValue,
+          delta: new Float32Array(
+            arena.buffer,
+            arena.byteOffset + mt.deltaPosOffset,
+            p.vertCount * 3
+          ).slice(),
+        }));
+      }
+      this.drawCalls.push(gpuDc);
     }
 
     this.animator = new SceneAnimator(manifest);
@@ -414,6 +429,7 @@ export class WebGL2Renderer {
     if (!this.animator) return;
     const evalFrame: EvaluatedFrame = this.animator.evaluate(frame);
     const paletteCache = new Map<string, Float32Array | null>();
+    const gl = this.gl;
 
     for (const dc of this.drawCalls) {
       const m = evalFrame.objectWorldYup[dc.objectIndex];
@@ -435,6 +451,33 @@ export class WebGL2Renderer {
         }
         dc.bonePalette = pal;
       }
+      if (dc.morphTargets && dc.basePos && dc.blendedPos) {
+        dc.blendedPos.set(dc.basePos);
+        const objWeights = evalFrame.shapeKeyWeights.get(dc.objectIndex);
+        for (const mt of dc.morphTargets) {
+          const w = objWeights?.get(mt.name) ?? mt.defaultValue;
+          if (Math.abs(w) > 1e-6) {
+            const d = mt.delta;
+            const out = dc.blendedPos;
+            for (let j = 0; j < out.length; j++) {
+              out[j] += w * d[j];
+            }
+          }
+        }
+        gl.bindBuffer(gl.ARRAY_BUFFER, dc.vboPos);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, dc.blendedPos);
+      }
+    }
+
+    for (const cam of this.cameras) {
+      const lens = evalFrame.cameraLens.get(cam.objectName);
+      if (lens !== undefined) cam.lensMm = lens;
+    }
+    for (const l of this.lights) {
+      const energy = evalFrame.lightEnergy.get(l.objectName);
+      if (energy !== undefined) l.energy = energy;
+      const col = evalFrame.lightColor.get(l.objectName);
+      if (col !== undefined) l.color = col;
     }
   }
 

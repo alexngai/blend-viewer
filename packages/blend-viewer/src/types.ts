@@ -62,10 +62,78 @@ export interface TransformChannels {
   deltaScale: [number, number, number];
 }
 
+export type ConstraintKind =
+  | {
+      kind: "copyLocation";
+      use_x: boolean;
+      use_y: boolean;
+      use_z: boolean;
+      invert_x: boolean;
+      invert_y: boolean;
+      invert_z: boolean;
+      use_offset: boolean;
+    }
+  | {
+      kind: "copyRotation";
+      use_x: boolean;
+      use_y: boolean;
+      use_z: boolean;
+      invert_x: boolean;
+      invert_y: boolean;
+      invert_z: boolean;
+    }
+  | {
+      kind: "copyScale";
+      use_x: boolean;
+      use_y: boolean;
+      use_z: boolean;
+      power: number;
+    }
+  | { kind: "copyTransforms" }
+  | { kind: "trackTo"; track_axis: number; up_axis: number }
+  | { kind: "dampedTrack"; track_axis: number }
+  | {
+      kind: "limitLocation";
+      min: [number, number, number];
+      max: [number, number, number];
+      use_min: [boolean, boolean, boolean];
+      use_max: [boolean, boolean, boolean];
+    }
+  | {
+      kind: "limitRotation";
+      min: [number, number, number];
+      max: [number, number, number];
+      use_limit: [boolean, boolean, boolean];
+    }
+  | {
+      kind: "limitScale";
+      min: [number, number, number];
+      max: [number, number, number];
+      use_min: [boolean, boolean, boolean];
+      use_max: [boolean, boolean, boolean];
+    }
+  | {
+      kind: "ik";
+      chain_len: number;
+      iterations: number;
+      pole_target_object: number | null;
+      pole_subtarget: string | null;
+      pole_angle: number;
+    };
+
+export interface ConstraintData {
+  name: string;
+  influence: number;
+  targetObject: number | null;
+  subtarget: string | null;
+  kind: ConstraintKind;
+}
+
 export interface PoseChannelData {
   name: string;
   boneIndex: number | null;
   channels: TransformChannels;
+  constraints?: ConstraintData[];
 }
 
 export interface BoneData {
@@ -90,7 +158,9 @@ export interface Keyframe {
 
 export type ChannelTarget =
   | { kind: "object" }
-  | { kind: "poseBone"; bone_name: string };
+  | { kind: "poseBone"; bone_name: string }
+  | { kind: "shapeKey"; key_name: string }
+  | { kind: "data" };
 
 export type ChannelProperty =
   | "location"
@@ -100,13 +170,25 @@ export type ChannelProperty =
   | "scale"
   | "deltaLocation"
   | "deltaRotationEuler"
-  | "deltaScale";
+  | "deltaScale"
+  | "value"
+  | "lens"
+  | "energy"
+  | "color";
+
+export interface FCurveCycles {
+  beforeMode: number;
+  afterMode: number;
+  beforeCycles: number;
+  afterCycles: number;
+}
 
 export interface FCurveData {
   target: ChannelTarget;
   property: ChannelProperty;
   arrayIndex: number;
   extend: number;
+  cycles?: FCurveCycles;
   keys: Keyframe[];
 }
 
@@ -150,8 +232,17 @@ export interface ManifestObject {
   restMatrixZup: number[];
   transform: TransformChannels;
   actionIndex: number | null;
+  dataActionIndex: number | null;
   armatureIndex: number | null;
   pose: PoseChannelData[];
+  constraints?: ConstraintData[];
+  armaturePreserveVolume?: boolean;
+}
+
+export interface MorphTargetDesc {
+  name: string;
+  defaultValue: number;
+  deltaPosOffset: number;
 }
 
 export interface PrimitiveBufferDesc {
@@ -168,6 +259,7 @@ export interface PrimitiveBufferDesc {
   idxCount: number;
   wireIdxCount: number;
   localAabb: Aabb;
+  morphTargets?: MorphTargetDesc[];
 }
 
 export interface DrawCallDesc {

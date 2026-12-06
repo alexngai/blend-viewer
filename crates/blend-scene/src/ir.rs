@@ -149,6 +149,7 @@ pub enum ModifierSpec {
         /// Name of the target armature object.
         object_name: Option<String>,
         use_vertex_groups: bool,
+        preserve_volume: bool,
     },
     SimpleDeform {
         /// `1` = Twist, `2` = Bend, `3` = Taper, `4` = Stretch.
@@ -247,6 +248,79 @@ impl Default for TransformChannels {
     }
 }
 
+/// Constraint parameters extracted from `Object.constraints` or `bPoseChannel.constraints`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ConstraintKind {
+    CopyLocation {
+        use_x: bool,
+        use_y: bool,
+        use_z: bool,
+        invert_x: bool,
+        invert_y: bool,
+        invert_z: bool,
+        use_offset: bool,
+    },
+    CopyRotation {
+        use_x: bool,
+        use_y: bool,
+        use_z: bool,
+        invert_x: bool,
+        invert_y: bool,
+        invert_z: bool,
+    },
+    CopyScale {
+        use_x: bool,
+        use_y: bool,
+        use_z: bool,
+        power: f32,
+    },
+    CopyTransforms,
+    TrackTo {
+        /// `0=+X, 1=+Y, 2=+Z, 3=-X, 4=-Y, 5=-Z`
+        track_axis: u8,
+        /// `0=+X, 1=+Y, 2=+Z`
+        up_axis: u8,
+    },
+    DampedTrack {
+        track_axis: u8,
+    },
+    LimitLocation {
+        min: [f32; 3],
+        max: [f32; 3],
+        use_min: [bool; 3],
+        use_max: [bool; 3],
+    },
+    LimitRotation {
+        min: [f32; 3],
+        max: [f32; 3],
+        use_limit: [bool; 3],
+    },
+    LimitScale {
+        min: [f32; 3],
+        max: [f32; 3],
+        use_min: [bool; 3],
+        use_max: [bool; 3],
+    },
+    Ik {
+        chain_len: u16,
+        iterations: u16,
+        pole_target_object: Option<usize>,
+        pole_subtarget: Option<String>,
+        pole_angle: f32,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConstraintData {
+    pub name: String,
+    pub influence: f32,
+    pub target_object: Option<usize>,
+    pub subtarget: Option<String>,
+    pub kind: ConstraintKind,
+}
+
 /// Pose-channel (`bPoseChannel`) rest values for one bone of an armature object.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -255,6 +329,8 @@ pub struct PoseChannelData {
     /// Index into the owning [`ArmatureData::bones`].
     pub bone_index: Option<usize>,
     pub channels: TransformChannels,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub constraints: Vec<ConstraintData>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -294,6 +370,8 @@ pub struct Keyframe {
 pub enum ChannelTarget {
     Object,
     PoseBone { bone_name: String },
+    ShapeKey { key_name: String },
+    Data,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -307,6 +385,21 @@ pub enum ChannelProperty {
     DeltaLocation,
     DeltaRotationEuler,
     DeltaScale,
+    Value,
+    Lens,
+    Energy,
+    Color,
+}
+
+/// Cyclic F-Curve modifier (`FMod_Cycles`).
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FCurveCycles {
+    /// `0` = None, `1` = Repeat, `2` = RepeatOffset, `3` = Mirror.
+    pub before_mode: u8,
+    pub after_mode: u8,
+    pub before_cycles: u16,
+    pub after_cycles: u16,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -317,6 +410,8 @@ pub struct FCurveData {
     pub array_index: usize,
     /// `0` = constant extrapolation, `1` = linear extrapolation.
     pub extend: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycles: Option<FCurveCycles>,
     pub keys: Vec<Keyframe>,
 }
 
@@ -379,10 +474,17 @@ pub struct SceneObject {
     pub transform: TransformChannels,
     /// Active action driving this object (index into `SceneIR.actions`).
     pub action_index: Option<usize>,
+    /// Active action driving this object's datablock (Shape Keys, Camera lens, Light energy/color).
+    pub data_action_index: Option<usize>,
     /// Armature datablock (for `OB_ARMATURE` objects).
     pub armature_index: Option<usize>,
     /// Pose-channel rest values (for `OB_ARMATURE` objects).
     pub pose: Vec<PoseChannelData>,
+    /// Object-level constraints (`CopyLocation`, `TrackTo`, `Limit*`, etc.).
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub constraints: Vec<ConstraintData>,
+    /// True when the object's Armature modifier has `ARM_DEF_QUATERNION` (Preserve Volume).
+    pub armature_preserve_volume: bool,
 }
 
 /// Extracted collection targeted by one or more `OB_EMPTY` collection instances.
@@ -393,6 +495,18 @@ pub struct InstancedCollectionData {
     /// `Collection.dupli_ofs` / `instance_offset` in Blender Z-up space.
     pub instance_offset: [f32; 3],
     pub objects: Vec<SceneObject>,
+}
+
+/// Relative Shape Key morph target (`KeyBlock` delta relative to Basis).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShapeKeyTarget {
+    pub name: String,
+    pub value: f32,
+    pub slider_min: f32,
+    pub slider_max: f32,
+    #[serde(skip_serializing)]
+    pub deltas: Vec<[f32; 3]>,
 }
 
 /// Raw extracted mesh polygon soup in Blender Z-up local coordinates.
@@ -423,6 +537,9 @@ pub struct MeshData {
     /// Loose/profile edges (populated for faceless meshes such as `Screw` modifier profiles).
     #[serde(skip_serializing)]
     pub edges: Vec<[u32; 2]>,
+    /// Relative Shape Key morph targets (excluding Basis).
+    #[serde(skip_serializing)]
+    pub shape_keys: Vec<ShapeKeyTarget>,
 }
 
 impl MeshData {

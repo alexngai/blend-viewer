@@ -404,6 +404,33 @@ fn cmd_corpus_test(dir: &Path) -> Result<(), String> {
                     errs.push(format!("expected Full fidelity, got {:?}", diag.fidelity));
                 }
             }
+            "26_m7_shapekeys_constraints_ik" => {
+                if diag.fidelity != blend_scene::Fidelity::Full {
+                    errs.push(format!("expected Full fidelity, got {:?}", diag.fidelity));
+                }
+                let has_morph = eval
+                    .manifest
+                    .draw_calls
+                    .iter()
+                    .any(|d| d.object_name == "MorphCube" && !d.primitive.morph_targets.is_empty());
+                if !has_morph {
+                    errs.push("expected MorphCube to have morph_targets".into());
+                }
+                let has_ik = eval.manifest.objects.iter().any(|o| {
+                    o.name == "IKRig" && o.pose.iter().any(|p| !p.constraints.is_empty())
+                });
+                if !has_ik {
+                    errs.push("expected IKRig pose bone to have IK constraint".into());
+                }
+                let has_obj_constraints = eval
+                    .manifest
+                    .objects
+                    .iter()
+                    .any(|o| o.name == "CopyLocSphere" && !o.constraints.is_empty());
+                if !has_obj_constraints {
+                    errs.push("expected CopyLocSphere to have constraints".into());
+                }
+            }
             // All static M0/M1 mesh fixtures: strict < 1e-4 parity with Blender base geometry
             _ => {
                 if diag.stats.triangles != meta.total_base_triangles {

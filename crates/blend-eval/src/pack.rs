@@ -5,9 +5,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use blend_scene::{
-    ActionData, ArmatureData, CameraProjection, CollectionNode, Fidelity, LightKind, MaterialData,
-    MeshData, ModifierSpec, ObjectKind, PackedImageData, PoseChannelData, SceneDiagnostics,
-    SceneIR, SceneObject, Timeline, TransformChannels, UnsupportedModifier, WorldData,
+    ActionData, ArmatureData, CameraProjection, CollectionNode, ConstraintData, Fidelity,
+    LightKind, MaterialData, MeshData, ModifierSpec, ObjectKind, PackedImageData, PoseChannelData,
+    SceneDiagnostics, SceneIR, SceneObject, Timeline, TransformChannels, UnsupportedModifier,
+    WorldData,
 };
 use serde::Serialize;
 
@@ -47,6 +48,15 @@ pub struct Aabb {
 /// Byte offsets and counts into the single contiguous `geometry_arena` buffer.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MorphTargetDesc {
+    pub name: String,
+    pub default_value: f32,
+    /// Byte offset into `geometry_arena` for `vert_count * 3` `f32` Y-up position deltas.
+    pub delta_pos_offset: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PrimitiveBufferDesc {
     pub material_slot: usize,
     pub pos_offset: usize,
@@ -64,6 +74,8 @@ pub struct PrimitiveBufferDesc {
     pub idx_count: usize,
     pub wire_idx_count: usize,
     pub local_aabb: Aabb,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub morph_targets: Vec<MorphTargetDesc>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -101,8 +113,12 @@ pub struct ManifestObject {
     pub rest_matrix_zup: [f32; 16],
     pub transform: TransformChannels,
     pub action_index: Option<usize>,
+    pub data_action_index: Option<usize>,
     pub armature_index: Option<usize>,
     pub pose: Vec<PoseChannelData>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub constraints: Vec<ConstraintData>,
+    pub armature_preserve_volume: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -207,6 +223,7 @@ impl<'a> PackState<'a> {
             if let ModifierSpec::Armature {
                 object_name: Some(ref aname),
                 use_vertex_groups,
+                ..
             } = m.spec
             {
                 if use_vertex_groups {
@@ -532,8 +549,11 @@ pub fn evaluate_scene(mut scene: SceneIR, options: &EvalOptions) -> EvaluatedSce
             rest_matrix_zup: obj.matrix_world,
             transform: obj.transform.clone(),
             action_index: obj.action_index,
+            data_action_index: obj.data_action_index,
             armature_index: obj.armature_index,
             pose: obj.pose.clone(),
+            constraints: obj.constraints.clone(),
+            armature_preserve_volume: obj.armature_preserve_volume,
         });
     }
 
@@ -757,6 +777,8 @@ fn evaluate_mesh_to_arena(
         let mut out_uv: Vec<[f32; 2]> = Vec::new();
         let mut out_color: Vec<[f32; 4]> = Vec::new();
         let has_colors = mesh.corner_colors.is_some();
+        let has_shape_keys = !mesh.shape_keys.is_empty();
+        let mut out_src_vert: Vec<u32> = Vec::new();
         let mut out_joints: Vec<[f32; 4]> = Vec::new();
         let mut out_weights: Vec<[f32; 4]> = Vec::new();
         let mut out_idx: Vec<u32> = Vec::new();
@@ -825,6 +847,9 @@ fn evaluate_mesh_to_arena(
                         out_pos.push(p);
                         out_norm.push(n);
                         out_uv.push(uv);
+                        if has_shape_keys {
+                            out_src_vert.push(vi);
+                        }
                         if let Some(vg) = vgroup_to_bone {
                             let (j, w) = compute_vertex_skin_pair(mesh, vi as usize, vg);
                             out_joints.push(j);
@@ -838,6 +863,9 @@ fn evaluate_mesh_to_arena(
                     out_pos.push(p);
                     out_norm.push(n);
                     out_uv.push(uv);
+                    if has_shape_keys {
+                        out_src_vert.push(vi);
+                    }
                     if has_colors {
                         out_color.push(col);
                     }
@@ -891,6 +919,24 @@ fn evaluate_mesh_to_arena(
         let idx_offset = append_u32_slice(arena, &out_idx);
         let wire_idx_offset = append_u32_slice(arena, &out_wire_idx);
 
+        let mut morph_targets = Vec::new();
+        if has_shape_keys && out_src_vert.len() == out_pos.len() {
+            let mut delta_buf: Vec<[f32; 3]> = Vec::with_capacity(out_pos.len());
+            for sk in &mesh.shape_keys {
+                delta_buf.clear();
+                for &vi in &out_src_vert {
+                    let d_zup = sk.deltas.get(vi as usize).copied().unwrap_or([0.0; 3]);
+                    delta_buf.push([d_zup[0], d_zup[2], -d_zup[1]]);
+                }
+                let delta_pos_offset = append_f32x3_slice(arena, &delta_buf);
+                morph_targets.push(MorphTargetDesc {
+                    name: sk.name.clone(),
+                    default_value: sk.value,
+                    delta_pos_offset,
+                });
+            }
+        }
+
         primitives.push(PrimitiveBufferDesc {
             material_slot: mat_slot,
             pos_offset,
@@ -908,6 +954,7 @@ fn evaluate_mesh_to_arena(
                 min: local_min,
                 max: local_max,
             },
+            morph_targets,
         });
     }
 

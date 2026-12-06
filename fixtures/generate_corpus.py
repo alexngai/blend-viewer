@@ -1089,12 +1089,190 @@ def build_all_fixtures(out_dir):
     add_default_cam_and_light()
     save_fixture(out_dir, "25_m6_geometry_and_modifiers", compress_zstd=True)
 
+    # =========================================================================
+    # MILESTONE 7 FIXTURE — Shape Keys, Bone Parenting, Constraints, 2-Bone IK, Cycles
+    # =========================================================================
+    clear_scene()
+    scene = bpy.context.scene
+    scene.frame_start = 1
+    scene.frame_end = 40
+    scene.render.fps = 24
+
+    # 1. MorphCube with Basis + "Stretch" Shape Key animated 0 -> 1 -> 0
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(-2.4, 0.0, 0.6))
+    morph_cube = bpy.context.active_object
+    morph_cube.name = "MorphCube"
+    sk_basis = morph_cube.shape_key_add(name="Basis", from_mix=False)
+    sk_stretch = morph_cube.shape_key_add(name="Stretch", from_mix=False)
+    for i, v in enumerate(morph_cube.data.vertices):
+        if v.co.z > 0.0:
+            sk_stretch.data[i].co = (v.co.x * 0.5, v.co.y * 0.5, v.co.z + 1.1)
+        else:
+            sk_stretch.data[i].co = (v.co.x * 1.35, v.co.y * 1.35, v.co.z)
+    sk_stretch.value = 0.0
+    sk_stretch.keyframe_insert("value", frame=1)
+    sk_stretch.value = 1.0
+    sk_stretch.keyframe_insert("value", frame=20)
+    sk_stretch.value = 0.0
+    sk_stretch.keyframe_insert("value", frame=40)
+    morph_cube.data.materials.append(make_pbr_mat("MorphTeal", (0.18, 0.78, 0.72, 1.0), 0.1, 0.35))
+
+    # 2. 2-Bone IK Armature + Skinned Arm + Bone-Parented Hat + Animated IKTarget Empty
+    bpy.ops.object.empty_add(type="PLAIN_AXES", location=(0.8, 0.0, 1.6))
+    ik_target = bpy.context.active_object
+    ik_target.name = "IKTarget"
+    ik_target.location = (0.8, 0.0, 1.6)
+    ik_target.keyframe_insert("location", frame=1)
+    ik_target.location = (1.1, 0.4, 1.0)
+    ik_target.keyframe_insert("location", frame=20)
+    ik_target.location = (0.8, 0.0, 1.6)
+    ik_target.keyframe_insert("location", frame=40)
+
+    bpy.ops.object.armature_add(enter_editmode=True, location=(0.0, 0.0, 0.0))
+    ik_arm = bpy.context.active_object
+    ik_arm.name = "IKRig"
+    eb = ik_arm.data.edit_bones
+    b1 = eb[0]
+    b1.name = "Lower"
+    b1.head = (0.0, 0.0, 0.0)
+    b1.tail = (0.0, 0.0, 1.0)
+    b2 = eb.new("Upper")
+    b2.head = (0.0, 0.0, 1.0)
+    b2.tail = (0.0, 0.0, 2.0)
+    b2.parent = b1
+    b2.use_connect = True
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    bpy.context.view_layer.objects.active = ik_arm
+    bpy.ops.object.mode_set(mode="POSE")
+    pb_upper = ik_arm.pose.bones["Upper"]
+    ik_c = pb_upper.constraints.new("IK")
+    ik_c.target = ik_target
+    ik_c.chain_count = 2
+    ik_c.iterations = 32
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    # Skinned cylinder driven by IKRig with Preserve Volume (Dual Quaternion flag)
+    arm_mesh = bpy.data.meshes.new("IKArmMeshData")
+    arm_obj = bpy.data.objects.new("IKArmMesh", arm_mesh)
+    scene.collection.objects.link(arm_obj)
+    bm = bmesh.new()
+    seg, rings = 10, 9
+    ring_verts = []
+    for r in range(rings):
+        z = 2.0 * r / (rings - 1)
+        ring_verts.append([
+            bm.verts.new((0.18 * math.cos(2 * math.pi * i / seg), 0.18 * math.sin(2 * math.pi * i / seg), z))
+            for i in range(seg)
+        ])
+    for r in range(rings - 1):
+        for i in range(seg):
+            j = (i + 1) % seg
+            bm.faces.new([ring_verts[r][i], ring_verts[r][j], ring_verts[r + 1][j], ring_verts[r + 1][i]])
+    bm.faces.new(list(reversed(ring_verts[0])))
+    bm.faces.new(ring_verts[-1])
+    bm.normal_update()
+    bm.to_mesh(arm_mesh)
+    bm.free()
+    for p in arm_obj.data.polygons:
+        p.use_smooth = True
+    arm_obj.data.materials.append(make_pbr_mat("ArmOrange", (0.92, 0.45, 0.15, 1.0), 0.15, 0.4))
+    vg_l = arm_obj.vertex_groups.new(name="Lower")
+    vg_u = arm_obj.vertex_groups.new(name="Upper")
+    for v in arm_obj.data.vertices:
+        w_u = min(1.0, max(0.0, (v.co.z - 0.7) / 0.6))
+        if w_u < 1.0:
+            vg_l.add([v.index], 1.0 - w_u, "REPLACE")
+        if w_u > 0.0:
+            vg_u.add([v.index], w_u, "REPLACE")
+    arm_obj.parent = ik_arm
+    am = arm_obj.modifiers.new("Armature", "ARMATURE")
+    am.object = ik_arm
+    am.use_deform_preserve_volume = True
+
+    # Bone-parented cone ("BoneHat") attached to IKRig / Upper
+    bpy.ops.mesh.primitive_cone_add(vertices=12, radius1=0.22, depth=0.4, location=(0.0, 0.0, 0.2))
+    hat = bpy.context.active_object
+    hat.name = "BoneHat"
+    hat.parent = ik_arm
+    hat.parent_type = "BONE"
+    hat.parent_bone = "Upper"
+    hat.data.materials.append(make_pbr_mat("HatGold", (0.95, 0.80, 0.20, 1.0), 0.85, 0.2))
+
+    # 3. Constrained objects: TrackerCone (TRACK_TO IKTarget) & CopyLocSphere (COPY_LOCATION IKTarget)
+    bpy.ops.mesh.primitive_cone_add(vertices=12, radius1=0.25, depth=0.6, location=(2.2, -1.0, 1.0))
+    tracker = bpy.context.active_object
+    tracker.name = "TrackerCone"
+    c_tt = tracker.constraints.new("TRACK_TO")
+    c_tt.target = ik_target
+    c_tt.track_axis = "TRACK_NEGATIVE_Z"
+    c_tt.up_axis = "UP_Y"
+    tracker.data.materials.append(make_pbr_mat("TrackerBlue", (0.20, 0.48, 0.92, 1.0), 0.3, 0.3))
+
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=10, radius=0.22, location=(2.2, 0.8, 1.0))
+    follower = bpy.context.active_object
+    follower.name = "CopyLocSphere"
+    c_cl = follower.constraints.new("COPY_LOCATION")
+    c_cl.target = ik_target
+    c_cl.use_x = True
+    c_cl.use_y = True
+    c_cl.use_z = True
+    c_cl.influence = 0.5
+    follower.data.materials.append(make_pbr_mat("FollowerPurple", (0.72, 0.28, 0.88, 1.0), 0.2, 0.3))
+
+    # 4. CyclicOrb with FMod_Cycles modifier (10-frame loop repeated across 40 frames)
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=10, radius=0.2, location=(-1.2, 1.2, 0.3))
+    cyc = bpy.context.active_object
+    cyc.name = "CyclicOrb"
+    cyc.location.z = 0.3
+    cyc.keyframe_insert("location", index=2, frame=1)
+    cyc.location.z = 1.3
+    cyc.keyframe_insert("location", index=2, frame=6)
+    cyc.location.z = 0.3
+    cyc.keyframe_insert("location", index=2, frame=11)
+    if cyc.animation_data and cyc.animation_data.action:
+        for fc in cyc.animation_data.action.fcurves:
+            mod = fc.modifiers.new("CYCLES")
+            mod.mode_after = "REPEAT"
+            mod.mode_before = "REPEAT"
+    cyc.data.materials.append(make_pbr_mat("CyclicLime", (0.55, 0.92, 0.22, 1.0), 0.1, 0.25))
+
+    # 5. Camera (with animated lens) + Light (with animated energy)
+    add_default_cam_and_light()
+    cam = scene.camera
+    if cam and cam.data:
+        cam.data.lens = 45.0
+        cam.data.keyframe_insert("lens", frame=1)
+        cam.data.lens = 55.0
+        cam.data.keyframe_insert("lens", frame=20)
+        cam.data.lens = 45.0
+        cam.data.keyframe_insert("lens", frame=40)
+    for ob in scene.objects:
+        if ob.type == "LIGHT" and ob.data:
+            ob.data.energy = 2.5
+            ob.data.keyframe_insert("energy", frame=1)
+            ob.data.energy = 4.5
+            ob.data.keyframe_insert("energy", frame=20)
+            ob.data.energy = 2.5
+            ob.data.keyframe_insert("energy", frame=40)
+            break
+
+    scene.frame_set(1)
+    save_fixture(out_dir, "26_m7_shapekeys_constraints_ik", compress_zstd=True)
+    write_anim_samples(
+        out_dir,
+        "26_m7_shapekeys_constraints_ik",
+        ["MorphCube", "IKArmMesh", "BoneHat", "CopyLocSphere", "CyclicOrb"],
+        [1, 10, 20, 30, 40],
+    )
+    scene.frame_set(1)
+
     shutil.rmtree(tmp_dir, ignore_errors=True)
     # Remove any .blend1 backup files
     for fname in os.listdir(out_dir):
         if fname.endswith(".blend1"):
             os.remove(os.path.join(out_dir, fname))
-    print(f"Generated 25 fixtures in {out_dir}")
+    print(f"Generated 26 fixtures in {out_dir}")
 
 
 if __name__ == "__main__":

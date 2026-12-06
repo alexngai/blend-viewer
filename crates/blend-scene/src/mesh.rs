@@ -5,7 +5,7 @@
 
 use blend_dna::{BlendFile, BlockId, StructView};
 
-use crate::ir::MeshData;
+use crate::ir::{MeshData, ShapeKeyTarget};
 
 // Blender CustomData / Attribute data type constants (`DNA_customdata_types.h`)
 const CD_MDEFORMVERT: i32 = 2;
@@ -76,6 +76,7 @@ pub fn extract_mesh(
         vertex_group_names: Vec::new(),
         deform_weights: Vec::new(),
         edges: Vec::new(),
+        shape_keys: Vec::new(),
     })
 }
 
@@ -124,6 +125,9 @@ fn attach_deform_data(blend: &BlendFile<'_>, view: &StructView<'_>, mesh: &mut M
         vg_names.push(dg.get_str("name").unwrap_or_default());
     }
     mesh.vertex_group_names = vg_names;
+
+    // Extract Shape Keys (`Mesh.key` -> `Key.block` ListBase of `KeyBlock`)
+    extract_shape_keys(blend, view, mesh);
 
     let vert_count = mesh.positions.len();
     if vert_count == 0 {
@@ -181,6 +185,78 @@ fn attach_deform_data(blend: &BlendFile<'_>, view: &StructView<'_>, mesh: &mut M
 
     if any_weight {
         mesh.deform_weights = weights_per_vert;
+    }
+}
+
+fn extract_shape_keys(blend: &BlendFile<'_>, mesh_view: &StructView<'_>, mesh: &mut MeshData) {
+    let vert_count = mesh.positions.len();
+    if vert_count == 0 {
+        return;
+    }
+    let Some(key_view) = mesh_view.deref_struct("key") else {
+        return;
+    };
+    let refkey_bid = key_view.deref_block("refkey");
+    let mut basis_coords: Option<Vec<[f32; 3]>> = None;
+    let mut blocks: Vec<(String, f32, f32, f32, Vec<[f32; 3]>, bool)> = Vec::new();
+
+    for (idx, (kb_bid, kb)) in key_view.iter_listbase("block").enumerate() {
+        let name = kb.get_str("name").unwrap_or_else(|| format!("Key_{idx}"));
+        let flag = kb.get_int_any("flag").unwrap_or(0);
+        // `KEYBLOCK_MUTE = 1`
+        let muted = (flag & 1) != 0;
+        let totelem = kb.get_int_any("totelem").unwrap_or(0).max(0) as usize;
+        if totelem < vert_count {
+            continue;
+        }
+        let Some(data_bid) = kb.deref_block("data") else {
+            continue;
+        };
+        let floats = blend.block_f32s(data_bid);
+        if floats.len() < vert_count * 3 {
+            continue;
+        }
+        let mut coords = Vec::with_capacity(vert_count);
+        for i in 0..vert_count {
+            coords.push([
+                sanitize(floats[i * 3]),
+                sanitize(floats[i * 3 + 1]),
+                sanitize(floats[i * 3 + 2]),
+            ]);
+        }
+        let is_basis = refkey_bid == Some(kb_bid) || (refkey_bid.is_none() && idx == 0);
+        if is_basis {
+            basis_coords = Some(coords);
+        } else if !muted {
+            let value = sanitize(kb.get_f32("curval").unwrap_or(0.0));
+            let slider_min = sanitize(kb.get_f32("slidermin").unwrap_or(0.0));
+            let slider_max = sanitize(kb.get_f32("slidermax").unwrap_or(1.0));
+            blocks.push((name, value, slider_min, slider_max, coords, false));
+        }
+    }
+
+    let basis = basis_coords.as_deref().unwrap_or(&mesh.positions);
+    for (name, value, slider_min, slider_max, coords, _) in blocks.into_iter().take(16) {
+        let mut deltas = Vec::with_capacity(vert_count);
+        let mut any_nonzero = false;
+        for i in 0..vert_count {
+            let dx = coords[i][0] - basis[i][0];
+            let dy = coords[i][1] - basis[i][1];
+            let dz = coords[i][2] - basis[i][2];
+            if dx.abs() > 1e-6 || dy.abs() > 1e-6 || dz.abs() > 1e-6 {
+                any_nonzero = true;
+            }
+            deltas.push([dx, dy, dz]);
+        }
+        if any_nonzero {
+            mesh.shape_keys.push(ShapeKeyTarget {
+                name,
+                value,
+                slider_min,
+                slider_max,
+                deltas,
+            });
+        }
     }
 }
 
@@ -491,6 +567,7 @@ fn try_extract_era3_attribute_storage(
         vertex_group_names: Vec::new(),
         deform_weights: Vec::new(),
         edges: Vec::new(),
+        shape_keys: Vec::new(),
     })
 }
 
@@ -650,6 +727,7 @@ fn try_extract_era2_customdata(
         vertex_group_names: Vec::new(),
         deform_weights: Vec::new(),
         edges: Vec::new(),
+        shape_keys: Vec::new(),
     })
 }
 
@@ -812,5 +890,6 @@ fn try_extract_era1_legacy(
         vertex_group_names: Vec::new(),
         deform_weights: Vec::new(),
         edges: Vec::new(),
+        shape_keys: Vec::new(),
     })
 }
