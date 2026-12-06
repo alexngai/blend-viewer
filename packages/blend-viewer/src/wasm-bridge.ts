@@ -36,6 +36,8 @@ export interface LoadedBlendSession {
   dispose(): void;
 }
 
+export const DEFAULT_WASM_URL: URL = new URL("../wasm/blend_wasm.wasm", import.meta.url);
+
 export class BlendWasmEngine {
   private readonly exports: BlendWasmExports;
 
@@ -43,8 +45,14 @@ export class BlendWasmEngine {
     this.exports = exports;
   }
 
+  /**
+   * Instantiates the zero-import `blend_wasm.wasm` engine.
+   *
+   * When `source` is omitted, defaults to the bundled `wasm/blend_wasm.wasm`
+   * resolved relative to this module via `import.meta.url`.
+   */
   static async instantiate(
-    source: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module
+    source: string | URL | ArrayBuffer | Uint8Array | WebAssembly.Module = DEFAULT_WASM_URL
   ): Promise<BlendWasmEngine> {
     let instance: WebAssembly.Instance;
     if (source instanceof WebAssembly.Module) {
@@ -91,8 +99,14 @@ export class BlendWasmEngine {
 
     let optsPtr = 0;
     let optsLen = 0;
-    if (options) {
-      const encoded = textEncoder.encode(JSON.stringify(options));
+    if (options && (options.maxDecompressedBytes !== undefined || options.maxTriangles !== undefined)) {
+      const wasmOpts = {
+        ...(options.maxDecompressedBytes !== undefined
+          ? { maxDecompressedBytes: options.maxDecompressedBytes }
+          : {}),
+        ...(options.maxTriangles !== undefined ? { maxTriangles: options.maxTriangles } : {}),
+      };
+      const encoded = textEncoder.encode(JSON.stringify(wasmOpts));
       optsLen = encoded.byteLength;
       optsPtr = exports.bv_alloc(optsLen);
       new Uint8Array(exports.memory.buffer, optsPtr, optsLen).set(encoded);

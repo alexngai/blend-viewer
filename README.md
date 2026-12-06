@@ -49,21 +49,59 @@ blend-view/
 │   ├── blend-cli/              # Native CLI: inspect, dump-ir [--raw-ir], export-glb, corpus-test
 │   └── blend-wasm/             # Zero-import wasm32-unknown-unknown C-ABI
 ├── packages/
-│   ├── blend-viewer/           # TypeScript library, custom WebGL2 renderer (graph shaders, GPU skinning, F-Curve playback), <blend-viewer> Web Component
-│   └── bake-http/              # @blend-viewer/bake-http: HttpBakeProvider + stateless headless-Blender HTTP worker + Dockerfile
+│   ├── blend-viewer/           # Publishable `blend-viewer` npm package (Web Component, WebGL2 renderer, `blend-viewer/engine`, `blend-viewer/bake-http`, WASM)
+│   └── bake-http/              # Reference stateless headless-Blender HTTP bake worker + Dockerfile (private)
+├── docs/
+│   └── API.md                  # Full TypeScript API, entry points, diagnostics & bundler guide
 ├── fixtures/
-│   └── generate_corpus.py      # Headless Blender 23-fixture golden corpus & depsgraph/animation reference generator
+│   └── generate_corpus.py      # Headless Blender 31-fixture golden corpus & depsgraph/animation reference generator
 └── scripts/
     └── build-wasm.sh           # Reproducible release WASM build + zero-import & size budget gate
 ```
 
 ---
 
-## Quick Start
+## Install & Embed (`blend-viewer`)
 
-### 1. Run Rust Unit Tests & 24-Test Corpus Parity Suite
 ```bash
-# Generate the 23-fixture Blender golden corpus (requires headless Blender)
+npm install blend-viewer
+```
+
+```html
+<script type="module">
+  import "blend-viewer";
+</script>
+
+<blend-viewer
+  id="viewer"
+  src="/models/flange.blend"
+  shading="auto"
+  tone-mapping="agx"
+  bloom="true"
+  outliner="collapsed"
+  diagnostics="badge"
+  camera="orbit"
+></blend-viewer>
+
+<script type="module">
+  // Optional: attach HttpBakeProvider for server-side headless-Blender fallback
+  // import { HttpBakeProvider } from "blend-viewer/bake-http";
+  // document.querySelector("#viewer").bakeProvider = new HttpBakeProvider({
+  //   endpoint: "https://bake.example.com/bake",
+  // });
+</script>
+```
+
+- **Package README:** [packages/blend-viewer/README.md](./packages/blend-viewer/README.md)
+- **Full API & Bundler Guide:** [docs/API.md](./docs/API.md)
+
+---
+
+## Development & Publishing Quick Start
+
+### 1. Run Rust Unit Tests & 32-Test Corpus Parity Suite
+```bash
+# Generate the 31-fixture Blender golden corpus (requires headless Blender)
 blender --background --python fixtures/generate_corpus.py -- fixtures/generated
 
 # Run Rust unit + Era 1/3 + truncation/corruption tests
@@ -73,41 +111,20 @@ cargo test --workspace
 cargo run -p blend-cli -- corpus-test fixtures/generated
 ```
 
-### 2. Build WASM, `<blend-viewer>`, and `@blend-viewer/bake-http`
+### 2. Build WASM, Package & Verify Tarball
 ```bash
 ./scripts/build-wasm.sh
 npm --prefix packages/blend-viewer install
 npm --prefix packages/blend-viewer run typecheck
 npm --prefix packages/blend-viewer run build
 npm --prefix packages/blend-viewer test
-
-# Optional: test @blend-viewer/bake-http against local headless Blender
-npm --prefix packages/bake-http run typecheck
-npm --prefix packages/bake-http run build
-npm --prefix packages/bake-http test
+npm --prefix packages/blend-viewer run pack:check
 ```
 
-### 3. Embed `<blend-viewer>` (Zero-Backend Default + Optional Bake Seam)
-```html
-<script type="module" src="./packages/blend-viewer/dist/blend-viewer.js"></script>
-
-<blend-viewer
-  id="viewer"
-  src="/models/flange.blend"
-  wasm-src="./packages/blend-viewer/wasm/blend_wasm.wasm"
-  shading="auto"
-  outliner="collapsed"
-  diagnostics="badge"
-  camera="orbit"
-></blend-viewer>
-
-<script type="module">
-  // Optional: attach @blend-viewer/bake-http for server-side headless-Blender fallback
-  // import { HttpBakeProvider } from "./packages/bake-http/dist/index.js";
-  // document.querySelector("#viewer").bakeProvider = new HttpBakeProvider({
-  //   endpoint: "https://bake.example.com/bake",
-  // });
-</script>
+### 3. Publish to npm
+```bash
+cd packages/blend-viewer
+npm publish --access public
 ```
 
 ---

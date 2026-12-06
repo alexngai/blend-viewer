@@ -1,0 +1,244 @@
+# blend-viewer
+
+Embeddable, clean-room **pure-Rust → WebAssembly** `.blend` parser/evaluator and **WebGL2 `<blend-viewer>` Web Component**.
+
+Drop any Blender `2.8 – 5.x` `.blend` file (uncompressed, Gzip, or Zstd) directly into the browser — **zero backend required**, **zero runtime npm dependencies**, **zero WASM imports**, and **< 300 KB gzipped** total (JS + WASM).
+
+---
+
+## Highlights
+
+- **Tiny, zero-dependency embed:** `259 KB` gzipped zero-import Rust WASM + `40 KB` gzipped custom WebGL2 renderer & Shadow DOM Web Component (`~299 KB` total).
+- **All `.blend` formats & eras:** Uncompressed, Gzip, and Zstd; Format v0 (Blender ≤ 4.5, LE/BE) and Format v1 (Blender 5.0+); all 3 mesh storage eras (`AttributeStorage`, `CustomData`, `MVert`/`MPoly`/`MLoop`).
+- **Rich Geometry & 30+ Modifiers:** Meshes (N-gon ear-clipping), Collection Instances, Bezier/Poly/NURBS Curves & 3D Text, MetaBalls, NURBS Surfaces, Point Clouds, Hair Curves, Grease Pencil (legacy & v3), Volumes, Lattices, 30 clean-room modifiers, a 17-op **Geometry Nodes** evaluator, and baked **Cloth / Soft Body** `PointCache` playback.
+- **PBR Shading, Lighting & Post-Processing:** `bNodeTree` → GLSL ES 3.0 transpiler (Principled BSDF, Clearcoat, Glass/Transmission, SSS, Sheen, Volumes, Nishita Sky, procedural Noise/Voronoi/Wave/Brick/Magic/Checker/Gradient, Bump/NormalMap), Dual `1024×1024` PCF Shadow Maps, clean-room Radiance `.hdr` (RGBE) mipmapped IBL & Skybox, quarter-res HDR Bloom, and **AgX / ACES / Filmic / Standard** tone mapping.
+- **Animation & Rigging:** Classic & Blender 4.4+ layered Actions, Bezier/Linear/Constant F-Curves, `FMod_Cycles`, multi-track NLA blending, GPU Linear Blend & **Dual-Quaternion Skinning** (`Preserve Volume`), Shape Keys with live normal recomputation, Constraints + 2-Bone/CCD IK with Pole Targets, and a 100% sandboxed arithmetic Driver evaluator (zero `eval`).
+- **Honest Diagnostics & Optional Bake Seam:** Surfaces exact fidelity status (`full` / `partial` / `base-only`) and supports an optional `BakeProvider` (including built-in `HttpBakeProvider`) to hot-swap a server-baked `.glb` while preserving camera state.
+
+---
+
+## Installation
+
+```bash
+npm install blend-viewer
+```
+
+Or load directly from an ESM CDN with zero build step:
+
+```html
+<script type="module" src="https://esm.sh/blend-viewer"></script>
+<blend-viewer src="/models/scene.blend" style="height: 520px;"></blend-viewer>
+```
+
+---
+
+## Quick Start
+
+### 1. Declarative HTML
+
+```html
+<script type="module">
+  import "blend-viewer";
+</script>
+
+<blend-viewer
+  id="viewer"
+  src="/models/flange.blend"
+  shading="auto"
+  tone-mapping="agx"
+  bloom="true"
+  outliner="collapsed"
+  diagnostics="badge"
+  camera="orbit"
+  style="width: 100%; height: 560px;"
+></blend-viewer>
+```
+
+### 2. Programmatic JavaScript / TypeScript
+
+```ts
+import "blend-viewer";
+import type { BlendViewerElement } from "blend-viewer";
+
+const viewer = document.querySelector<BlendViewerElement>("#viewer")!;
+
+viewer.addEventListener("blend-load", (e) => {
+  const { manifest } = e.detail;
+  console.log(
+    `Loaded ${manifest.sceneName} (${manifest.diagnostics.stats.triangles} tris, fidelity=${manifest.diagnostics.fidelity})`
+  );
+  if (viewer.frameRange) {
+    viewer.play();
+  }
+});
+
+viewer.addEventListener("blend-error", (e) => {
+  console.error("Failed to load .blend:", e.detail);
+});
+
+// Load from a File input, ArrayBuffer, or URL
+await viewer.loadUrl("/models/character.blend", {
+  maxTriangles: 500_000,
+});
+
+// Control camera, shading, playback, and capture a PNG screenshot
+viewer.setCamera("iso");
+viewer.setShading("material");
+viewer.setToneMapping("agx");
+const pngBlob = await viewer.screenshot("image/png");
+```
+
+### 3. React / Next.js / Vite
+
+In Vite, Webpack 5, and esbuild, `blend-viewer` automatically resolves `blend_wasm.wasm` via `import.meta.url`. In SSR frameworks (Next.js, Nuxt, SvelteKit), import `blend-viewer` inside a client effect or dynamic import:
+
+```tsx
+import { useEffect, useRef } from "react";
+import type { BlendViewerElement } from "blend-viewer";
+
+export function BlendPreview({ src }: { src: string }) {
+  const ref = useRef<BlendViewerElement>(null);
+
+  useEffect(() => {
+    void import("blend-viewer");
+  }, []);
+
+  return (
+    <blend-viewer
+      ref={ref}
+      src={src}
+      shading="auto"
+      style={{ width: "100%", height: 520 }}
+    />
+  );
+}
+```
+
+### 4. Headless Parsing (Node.js / Web Workers / SSR)
+
+Use the side-effect-free `blend-viewer/engine` subpath to inspect `.blend` files without registering any DOM custom elements:
+
+```ts
+import { readFile } from "node:fs/promises";
+import { BlendWasmEngine } from "blend-viewer/engine";
+
+const wasmBytes = await readFile(
+  new URL("./node_modules/blend-viewer/wasm/blend_wasm.wasm", import.meta.url)
+);
+const engine = await BlendWasmEngine.instantiate(wasmBytes);
+
+const blendBytes = await readFile("./scene.blend");
+const session = engine.load(new Uint8Array(blendBytes));
+
+console.log(session.manifest.diagnostics);
+console.log("Objects:", session.manifest.objects.map((o) => o.name));
+console.log("Geometry arena bytes:", session.getGeometryArena().byteLength);
+
+session.dispose();
+```
+
+### 5. Resolving Unpacked External Textures (`assetResolver`)
+
+```ts
+viewer.assetResolver = async (filepath) => {
+  // e.g. filepath === "//textures/albedo.png"
+  const clean = filepath.replace(/^\/\//, "");
+  const res = await fetch(`/assets/${clean}`);
+  return res.ok ? res.blob() : null;
+};
+```
+
+### 6. Optional Server-Side Bake Fallback (`blend-viewer/bake-http`)
+
+```ts
+import { HttpBakeProvider } from "blend-viewer/bake-http";
+
+viewer.bakeProvider = new HttpBakeProvider({
+  endpoint: "https://bake.example.com/bake",
+  policy: "partial", // "partial" | "base-only" | "always"
+});
+```
+
+---
+
+## `<blend-viewer>` API Reference
+
+### Attributes & Properties
+
+| HTML Attribute | JS Property | Type | Default | Description |
+|---|---|---|---|---|
+| `src` | `src` | `string \| null` | `null` | URL to a `.blend` file to fetch and display. |
+| `wasm-src` | `wasmSrc` | `string \| null` | bundled WASM | Optional override URL for `blend_wasm.wasm`. |
+| `shading` | `shading` | `"auto" \| "wireframe" \| "clay" \| "material"` | `"auto"` | Viewport shading mode (`auto` chooses `material` when materials exist, else `clay`). |
+| `tone-mapping` | `toneMapping` | `"agx" \| "aces" \| "filmic" \| "standard"` | `"agx"` | HDR post-processing tone-mapping curve (seeded from Blender's `Scene.view_settings`). |
+| `bloom` | `bloom` | `boolean` | `true` | Enables or disables quarter-resolution HDR Bloom (`bloom="false"` to disable). |
+| `camera` | — | `"orbit" \| "active" \| "iso" \| "front" \| "right" \| "top"` | `"orbit"` | Initial camera mode (`active` uses Blender's active scene camera). |
+| `outliner` | — | `"collapsed" \| "open"` | `"collapsed"` | Initial state of the scene Outliner panel. |
+| `diagnostics` | — | `"badge" \| "open" \| "hidden"` | `"badge"` | Visibility of the fidelity badge and diagnostics drawer. |
+| `controls` | `controls` | `"visible" \| "hidden"` | `"visible"` | Hides the built-in HUD overlay when `"hidden"` (ideal for thumbnails or custom UI). |
+| `auto-bake` | — | boolean attr | `false` | Automatically runs `bakeProvider.bake()` when `fidelity !== "full"`. |
+| — | `assetResolver` | `AssetResolver \| null` | `null` | Async hook to resolve unpacked external texture filepaths. |
+| — | `bakeProvider` | `BakeProvider` | `NoopBakeProvider` | Optional server-side `.glb` bake provider. |
+
+### Read-Only Properties
+
+| Property | Type | Description |
+|---|---|---|
+| `manifest` | `ViewerManifest \| null` | Parsed scene IR manifest for the loaded `.blend`. |
+| `diagnostics` | `SceneDiagnostics \| null` | Fidelity level, stats, unsupported modifiers/nodes/objects, missing files. |
+| `isPlaying` | `boolean` | Whether timeline animation playback is currently active. |
+| `currentFrame` | `number` | Current Blender timeline frame. |
+| `frameRange` | `[number, number] \| null` | `[frameStart, frameEnd]` if animated, else `null`. |
+
+### Methods
+
+| Method | Signature | Description |
+|---|---|---|
+| `loadUrl` | `(url: string, options?: LoadOptions) => Promise<ViewerManifest>` | Fetches and loads a `.blend` from a URL. |
+| `loadBuffer` | `(data: ArrayBuffer \| Uint8Array, options?: LoadOptions) => Promise<ViewerManifest>` | Loads a `.blend` directly from memory. |
+| `loadFile` | `(file: File \| Blob, options?: LoadOptions) => Promise<ViewerManifest>` | Loads a `.blend` from a browser `File` or `Blob`. |
+| `setShading` | `(mode: ShadingMode) => void` | Changes viewport shading mode. |
+| `setCamera` | `(target: CameraPreset \| "active" \| "orbit" \| number) => void` | Switches to a preset, `"orbit"`, `"active"`, or scene camera index. |
+| `frameBounds` | `() => void` | Frames the orbit camera to fit the scene bounding box. |
+| `setObjectVisibility` | `(objectIndex: number, visible: boolean) => void` | Shows or hides an object by its index in `manifest.objects`. |
+| `setToneMapping` | `(mode: ToneMappingMode) => void` | Sets HDR tone-mapping curve. |
+| `setBloomEnabled` | `(enabled: boolean) => void` | Toggles HDR Bloom post-processing. |
+| `play` / `pause` | `() => void` | Starts or pauses timeline animation playback. |
+| `setFrame` | `(frame: number) => void` | Seeks animation to a specific Blender frame. |
+| `screenshot` | `(type?: string, quality?: number) => Promise<Blob \| null>` | Renders and captures the WebGL2 viewport as an image `Blob`. |
+| `triggerBake` | `() => Promise<void>` | Invokes `bakeProvider.bake()` and hot-swaps the returned `.glb`. |
+
+### Custom Events
+
+| Event | `event.detail` | Description |
+|---|---|---|
+| `blend-load` | `{ manifest: ViewerManifest }` | Fired after a `.blend` file is parsed and uploaded to WebGL2. |
+| `blend-error` | `Error` | Fired if fetching or parsing fails. |
+| `blend-baked` | `BakeResult` | Fired after a `BakeProvider` `.glb` has been hot-swapped. |
+
+### CSS Custom Properties
+
+```css
+blend-viewer {
+  --bv-bg: #1e2024;
+  --bv-fg: #e6e8ec;
+  --bv-radius: 12px;
+}
+```
+
+### Package Entry Points
+
+| Import Path | Side Effects | Contents |
+|---|---|---|
+| `blend-viewer` | Registers `<blend-viewer>` | Full Web Component, `WebGL2Renderer`, `BlendWasmEngine`, `HttpBakeProvider`, and all types. |
+| `blend-viewer/engine` | None (SSR/Node-safe) | `BlendWasmEngine`, `DEFAULT_WASM_URL`, `SceneAnimator`, `evaluateDriverExpression`, `decodeRadianceHdr`, `parseGlb`, `HttpBakeProvider`, types. |
+| `blend-viewer/bake-http` | None | `HttpBakeProvider` & `HttpBakeProviderOptions`. |
+| `blend-viewer/wasm` | — | Raw `blend_wasm.wasm` binary asset for custom bundler / CDN pipelines. |
+
+---
+
+## Documentation & License
+
+- Full TypeScript API & architecture guide: [docs/API.md](https://github.com/alexngai/blend-view/blob/feat/mvp-blend-viewer/docs/API.md)
+- Implementation roadmap (M0–M12): [ROADMAP.md](https://github.com/alexngai/blend-view/blob/feat/mvp-blend-viewer/ROADMAP.md)
+- Dual-licensed under **`MIT OR Apache-2.0`** (100% clean-room implementation).

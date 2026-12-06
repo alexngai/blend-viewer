@@ -448,4 +448,20 @@ for (const [file, expectedTris] of [
   assert.throws(() => engine.load(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])));
 }
 
-console.log("All M0-M12 blend-viewer JS/WASM/GLB/ShaderGraph/Animation/Skinning/M5-M12 tests passed!");
+// 19. Verify single-package subpath exports (`blend-viewer/engine` & `blend-viewer/bake-http`)
+{
+  const engineMod = await import("../dist/engine.js");
+  assert.equal(typeof engineMod.BlendWasmEngine.instantiate, "function");
+  assert.ok(engineMod.DEFAULT_WASM_URL instanceof URL, "Expected DEFAULT_WASM_URL to be a URL");
+  assert.ok(engineMod.DEFAULT_WASM_URL.href.endsWith("/wasm/blend_wasm.wasm"));
+  assert.equal(typeof engineMod.HttpBakeProvider, "function");
+
+  const bakeMod = await import("../dist/bake-http.js");
+  const provider = new bakeMod.HttpBakeProvider({ endpoint: "https://bake.example.com/bake" });
+  assert.equal(provider.name, "http-bake");
+  assert.equal(provider.shouldBake({ fidelity: "full" }), false);
+  assert.equal(provider.shouldBake({ fidelity: "partial" }), true);
+}
+
+console.log("All M0-M12 blend-viewer JS/WASM/GLB/ShaderGraph/Animation/Skinning/Packaging tests passed!");
+

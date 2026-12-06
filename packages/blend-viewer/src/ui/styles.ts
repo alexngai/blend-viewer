@@ -5,12 +5,12 @@ export const VIEWER_STYLES = `
   width: 100%;
   height: 100%;
   min-height: 360px;
-  background: #25272b;
-  color: #e6e8ec;
+  background: var(--bv-bg, #25272b);
+  color: var(--bv-fg, #e6e8ec);
   font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   font-size: 12px;
   overflow: hidden;
-  border-radius: 8px;
+  border-radius: var(--bv-radius, 8px);
   user-select: none;
   box-sizing: border-box;
 }
@@ -23,6 +23,13 @@ export const VIEWER_STYLES = `
   position: relative;
   width: 100%;
   height: 100%;
+}
+
+.bv-root.bv-no-controls .bv-topbar,
+.bv-root.bv-no-controls .bv-outliner,
+.bv-root.bv-no-controls .bv-timeline,
+.bv-root.bv-no-controls .bv-status {
+  display: none !important;
 }
 
 .bv-canvas {

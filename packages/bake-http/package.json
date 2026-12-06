@@ -1,5 +1,6 @@
 {
   "name": "@blend-viewer/bake-http",
+  "private": true,
   "version": "0.1.0",
   "description": "HTTP BakeProvider and stateless headless-Blender GLB bake worker for <blend-viewer>",
   "license": "MIT OR Apache-2.0",

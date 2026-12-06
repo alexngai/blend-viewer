@@ -1399,6 +1399,11 @@ export class WebGL2Renderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
+  /** Synchronously renders a frame (useful right before `canvas.toBlob()` screenshots). */
+  renderNow(): void {
+    this.render();
+  }
+
   private render(): void {
     const gl = this.gl;
     this.resize();

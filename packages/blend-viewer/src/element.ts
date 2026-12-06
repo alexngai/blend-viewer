@@ -1,6 +1,7 @@
-import { NoopBakeProvider, type BakeProvider } from "./bake-provider.js";
+import { NoopBakeProvider, type BakeProvider, type BakeResult } from "./bake-provider.js";
 import { WebGL2Renderer, type CameraPreset } from "./renderer/webgl2-renderer.js";
 import type {
+  AssetResolver,
   CollectionNode,
   LoadOptions,
   ResolvedShadingMode,
@@ -10,9 +11,14 @@ import type {
   ViewerManifest,
 } from "./types.js";
 import { VIEWER_STYLES } from "./ui/styles.js";
-import { BlendWasmEngine, type LoadedBlendSession } from "./wasm-bridge.js";
+import { BlendWasmEngine, DEFAULT_WASM_URL, type LoadedBlendSession } from "./wasm-bridge.js";
 
-const DEFAULT_WASM_URL = new URL("../wasm/blend_wasm.wasm", import.meta.url).href;
+/** Custom DOM events dispatched by `<blend-viewer>`. */
+export interface BlendViewerEventMap {
+  "blend-load": CustomEvent<{ manifest: ViewerManifest }>;
+  "blend-error": CustomEvent<Error>;
+  "blend-baked": CustomEvent<BakeResult>;
+}
 
 /**
  * Embeddable `<blend-viewer>` Web Component.
@@ -24,6 +30,9 @@ const DEFAULT_WASM_URL = new URL("../wasm/blend_wasm.wasm", import.meta.url).hre
  * - `outliner`: `"collapsed"` (default) | `"open"`
  * - `diagnostics`: `"badge"` (default) | `"open"` | `"hidden"`
  * - `camera`: `"active"` | `"orbit"` | `"front"` | `"right"` | `"top"` | `"iso"`
+ * - `tone-mapping`: `"agx"` (default) | `"aces"` | `"filmic"` | `"standard"`
+ * - `bloom`: `"true"` (default) | `"false"`
+ * - `controls`: `"visible"` (default) | `"hidden"`
  * - `auto-bake`: if present, automatically invokes `bakeProvider.bake(...)` when `shouldBake` is true
  */
 const BaseElement: typeof HTMLElement =
@@ -39,10 +48,14 @@ export class BlendViewerElement extends BaseElement {
     "outliner",
     "diagnostics",
     "camera",
+    "tone-mapping",
+    "bloom",
+    "controls",
     "auto-bake",
   ];
 
   private readonly shadow: ShadowRoot;
+  private rootEl!: HTMLDivElement;
   private canvas!: HTMLCanvasElement;
   private posterCanvas!: HTMLCanvasElement;
   private renderer: WebGL2Renderer | null = null;
@@ -52,7 +65,7 @@ export class BlendViewerElement extends BaseElement {
   private currentSession: LoadedBlendSession | null = null;
   private currentSource: ArrayBuffer | string | null = null;
   private _bakeProvider: BakeProvider = new NoopBakeProvider();
-  private _assetResolver: ((filepath: string) => Promise<Blob | ArrayBuffer | Uint8Array | string | null>) | null = null;
+  private _assetResolver: AssetResolver | null = null;
   private isBaked = false;
 
   // HUD elements
@@ -84,6 +97,60 @@ export class BlendViewerElement extends BaseElement {
     this.buildDom();
   }
 
+  /** URL of the `.blend` file to load (reflects `src` attribute). */
+  get src(): string | null {
+    return this.getAttribute("src");
+  }
+  set src(val: string | null) {
+    if (val === null) this.removeAttribute("src");
+    else this.setAttribute("src", val);
+  }
+
+  /** Optional override URL for `blend_wasm.wasm` (reflects `wasm-src` attribute). */
+  get wasmSrc(): string | null {
+    return this.getAttribute("wasm-src");
+  }
+  set wasmSrc(val: string | null) {
+    if (val === null) this.removeAttribute("wasm-src");
+    else this.setAttribute("wasm-src", val);
+  }
+
+  /** Shading mode (`"auto"` | `"wireframe"` | `"clay"` | `"material"`). */
+  get shading(): ShadingMode {
+    return this.shadingAttr;
+  }
+  set shading(val: ShadingMode) {
+    this.setAttribute("shading", val);
+  }
+
+  /** Tone mapping curve (`"agx"` | `"aces"` | `"filmic"` | `"standard"`). */
+  get toneMapping(): ToneMappingMode {
+    return (
+      this.renderer?.getPostSettings().toneMapping ??
+      ((this.getAttribute("tone-mapping") as ToneMappingMode) || "agx")
+    );
+  }
+  set toneMapping(val: ToneMappingMode) {
+    this.setAttribute("tone-mapping", val);
+  }
+
+  /** Whether quarter-res HDR Bloom is enabled (reflects `bloom` attribute). */
+  get bloom(): boolean {
+    return this.renderer?.getPostSettings().bloomEnabled ?? this.getAttribute("bloom") !== "false";
+  }
+  set bloom(val: boolean) {
+    this.setAttribute("bloom", val ? "true" : "false");
+  }
+
+  /** HUD visibility (`"visible"` | `"hidden"`). */
+  get controls(): "visible" | "hidden" {
+    return this.getAttribute("controls") === "hidden" ? "hidden" : "visible";
+  }
+  set controls(val: "visible" | "hidden") {
+    this.setAttribute("controls", val);
+  }
+
+  /** Optional `BakeProvider` for server-side headless-Blender `.glb` fallback. */
   get bakeProvider(): BakeProvider {
     return this._bakeProvider;
   }
@@ -96,23 +163,40 @@ export class BlendViewerElement extends BaseElement {
     }
   }
 
-  get assetResolver(): ((filepath: string) => Promise<Blob | ArrayBuffer | Uint8Array | string | null>) | null {
+  /** Optional hook to resolve unpacked external texture/asset paths (e.g. `//textures/albedo.png`). */
+  get assetResolver(): AssetResolver | null {
     return this._assetResolver;
   }
 
-  set assetResolver(
-    resolver: ((filepath: string) => Promise<Blob | ArrayBuffer | Uint8Array | string | null>) | null
-  ) {
+  set assetResolver(resolver: AssetResolver | null) {
     this._assetResolver = resolver;
     this.renderer?.setAssetResolver(resolver);
   }
 
+  /** Parsed manifest of the currently loaded `.blend` file, or `null`. */
   get manifest(): ViewerManifest | null {
     return this.currentSession?.manifest ?? null;
   }
 
+  /** Diagnostics report for the currently loaded `.blend` file, or `null`. */
   get diagnostics(): SceneDiagnostics | null {
     return this.currentSession?.manifest.diagnostics ?? null;
+  }
+
+  /** Whether timeline animation playback is currently running. */
+  get isPlaying(): boolean {
+    return this.renderer?.getAnimationInfo().playing ?? false;
+  }
+
+  /** Current Blender timeline frame number. */
+  get currentFrame(): number {
+    return this.renderer?.getAnimationInfo().currentFrame ?? 1;
+  }
+
+  /** `[frameStart, frameEnd]` of the loaded scene animation, or `null` if static. */
+  get frameRange(): [number, number] | null {
+    const info = this.renderer?.getAnimationInfo();
+    return info?.hasAnimation ? [info.frameStart, info.frameEnd] : null;
   }
 
   connectedCallback(): void {
@@ -278,6 +362,13 @@ export class BlendViewerElement extends BaseElement {
     }
   }
 
+  /** Loads a `.blend` file from a browser `File` or `Blob` (e.g. from `<input type="file">`). */
+  async loadFile(file: File | Blob, options?: LoadOptions): Promise<ViewerManifest> {
+    const buf = await file.arrayBuffer();
+    this.currentSource = buf;
+    return this.loadBuffer(buf, options);
+  }
+
   private getEngine(): Promise<BlendWasmEngine> {
     if (!this.enginePromise) {
       const url = this.getAttribute("wasm-src") || DEFAULT_WASM_URL;
@@ -303,6 +394,50 @@ export class BlendViewerElement extends BaseElement {
     this.renderer?.setFrame(frame);
   }
 
+  /** Sets the viewport shading mode (`"auto"`, `"wireframe"`, `"clay"`, or `"material"`). */
+  setShading(mode: ShadingMode): void {
+    this.setAttribute("shading", mode);
+  }
+
+  /**
+   * Switches the active camera to a preset (`"front"`, `"right"`, `"top"`, `"iso"`),
+   * `"orbit"` (auto-framed), `"active"` (Blender's active scene camera), or a
+   * zero-based index into `manifest.cameras`.
+   */
+  setCamera(target: CameraPreset | "active" | "orbit" | number): void {
+    if (typeof target === "number") {
+      this.renderer?.setSceneCamera(target);
+      if (this.cameraSelectEl) this.cameraSelectEl.value = `scene:${target}`;
+      return;
+    }
+    if (target === "active") {
+      const idx = this.currentSession?.manifest.activeCamera;
+      if (idx !== null && idx !== undefined) {
+        this.renderer?.setSceneCamera(idx);
+        if (this.cameraSelectEl) this.cameraSelectEl.value = `scene:${idx}`;
+      }
+      return;
+    }
+    if (target === "orbit") {
+      this.renderer?.frameBounds(true);
+      if (this.cameraSelectEl) this.cameraSelectEl.value = "preset:iso";
+      return;
+    }
+    this.renderer?.setCameraPreset(target);
+    if (this.cameraSelectEl) this.cameraSelectEl.value = `preset:${target}`;
+  }
+
+  /** Frames the orbit camera to fit the entire scene bounding box. */
+  frameBounds(): void {
+    this.renderer?.frameBounds(false);
+  }
+
+  /** Shows or hides a scene object by its index in `manifest.objects`. */
+  setObjectVisibility(objectIndex: number, visible: boolean): void {
+    this.objectVisibility.set(objectIndex, visible);
+    this.renderer?.setObjectVisibility(objectIndex, visible);
+  }
+
   /** Sets the HDR post-processing tone mapping curve (`agx`, `aces`, `filmic`, or `standard`). */
   setToneMapping(mode: ToneMappingMode): void {
     this.renderer?.setToneMapping(mode);
@@ -313,6 +448,17 @@ export class BlendViewerElement extends BaseElement {
   setBloomEnabled(enabled: boolean): void {
     this.renderer?.setBloomEnabled(enabled);
     this.syncPostUi();
+  }
+
+  /**
+   * Captures the current WebGL2 viewport as an encoded image `Blob` (default `"image/png"`).
+   */
+  async screenshot(type = "image/png", quality?: number): Promise<Blob | null> {
+    if (!this.canvas) return null;
+    this.renderer?.renderNow();
+    return new Promise<Blob | null>((resolve) => {
+      this.canvas.toBlob((blob) => resolve(blob), type, quality);
+    });
   }
 
   private resolveShading(manifest: ViewerManifest): ResolvedShadingMode {
@@ -354,6 +500,22 @@ export class BlendViewerElement extends BaseElement {
     const diagAttr = (this.getAttribute("diagnostics") || "badge").toLowerCase();
     this.diagWrapEl.style.display = diagAttr === "hidden" ? "none" : "flex";
     this.diagDrawerEl.classList.toggle("open", diagAttr === "open");
+
+    const controlsAttr = (this.getAttribute("controls") || "visible").toLowerCase();
+    this.rootEl.classList.toggle("bv-no-controls", controlsAttr === "hidden");
+
+    const toneAttr = this.getAttribute("tone-mapping")?.toLowerCase();
+    if (toneAttr === "agx" || toneAttr === "aces" || toneAttr === "filmic" || toneAttr === "standard") {
+      this.renderer?.setToneMapping(toneAttr);
+      this.syncPostUi();
+    }
+
+    const bloomAttr = this.getAttribute("bloom")?.toLowerCase();
+    if (bloomAttr !== undefined) {
+      const enabled = bloomAttr !== "false" && bloomAttr !== "off" && bloomAttr !== "0";
+      this.renderer?.setBloomEnabled(enabled);
+      this.syncPostUi();
+    }
   }
 
   private showThumbnailPoster(session: LoadedBlendSession): void {
@@ -378,6 +540,7 @@ export class BlendViewerElement extends BaseElement {
 
     const root = document.createElement("div");
     root.className = "bv-root";
+    this.rootEl = root;
     root.innerHTML = `
       <canvas class="bv-canvas"></canvas>
       <canvas class="bv-poster"></canvas>
@@ -846,3 +1009,10 @@ export function registerBlendViewer(tagName = "blend-viewer"): void {
     customElements.define(tagName, BlendViewerElement);
   }
 }
+
+declare global {
+  interface HTMLElementTagNameMap {
+    "blend-viewer": BlendViewerElement;
+  }
+}
+
