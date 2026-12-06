@@ -1,6 +1,6 @@
 {
   "name": "blend-viewer",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Embeddable pure-Rust/WASM + WebGL2 <blend-viewer> Web Component and headless .blend parser for Blender 2.8–5.x files",
   "license": "MIT OR Apache-2.0",
   "type": "module",
@@ -75,7 +75,7 @@
     "test": "node test/smoke.mjs",
     "test:unit": "node test/unit.mjs",
     "pack:check": "npm run ensure:wasm && npm run build && npm run verify:pkg && npm pack --dry-run",
-    "prepublishOnly": "npm run ensure:wasm && npm run typecheck && npm run build && npm run verify:pkg"
+    "prepublishOnly": "npm run ensure:wasm && npm run typecheck && npm run build && npm run test:unit && npm run verify:pkg"
   },
   "devDependencies": {
     "esbuild": "^0.24.2",
