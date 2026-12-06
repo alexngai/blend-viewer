@@ -50,12 +50,12 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/alexngai/blend-view.git",
+    "url": "git+https://github.com/alexngai/blend-viewer.git",
     "directory": "packages/blend-viewer"
   },
-  "homepage": "https://github.com/alexngai/blend-view#readme",
+  "homepage": "https://github.com/alexngai/blend-viewer#readme",
   "bugs": {
-    "url": "https://github.com/alexngai/blend-view/issues"
+    "url": "https://github.com/alexngai/blend-viewer/issues"
   },
   "engines": {
     "node": ">=18.0.0"
@@ -65,13 +65,16 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "build:wasm": "bash ../../scripts/build-wasm.sh",
+    "ensure:wasm": "node -e \"const fs=require('fs'),cp=require('child_process'); if (!fs.existsSync('wasm/blend_wasm.wasm')) cp.execSync('npm run build:wasm', {stdio:'inherit'});\"",
     "build:js": "esbuild src/index.ts --bundle --format=esm --minify --sourcemap --outfile=dist/blend-viewer.js && esbuild src/engine.ts --bundle --format=esm --minify --sourcemap --outfile=dist/engine.js && esbuild src/bake-http.ts --bundle --format=esm --minify --sourcemap --outfile=dist/bake-http.js",
     "build:types": "tsc --emitDeclarationOnly --declaration --outDir dist",
     "copy:licenses": "node -e \"const fs=require('fs'); for (const f of ['LICENSE-MIT','LICENSE-APACHE']) fs.copyFileSync('../../'+f, f);\"",
     "build": "npm run build:js && npm run build:types && npm run copy:licenses",
+    "verify:pkg": "node test/pkg-verify.mjs",
     "test": "node test/smoke.mjs",
-    "pack:check": "npm run build && npm pack --dry-run",
-    "prepublishOnly": "npm run typecheck && npm run build && npm test"
+    "pack:check": "npm run ensure:wasm && npm run build && npm run verify:pkg && npm pack --dry-run",
+    "prepublishOnly": "npm run ensure:wasm && npm run typecheck && npm run build && npm run verify:pkg"
   },
   "devDependencies": {
     "esbuild": "^0.24.2",

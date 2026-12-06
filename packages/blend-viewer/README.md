@@ -239,6 +239,6 @@ blend-viewer {
 
 ## Documentation & License
 
-- Full TypeScript API & architecture guide: [docs/API.md](https://github.com/alexngai/blend-view/blob/feat/mvp-blend-viewer/docs/API.md)
-- Implementation roadmap (M0–M12): [ROADMAP.md](https://github.com/alexngai/blend-view/blob/feat/mvp-blend-viewer/ROADMAP.md)
+- Full TypeScript API & architecture guide: [docs/API.md](https://github.com/alexngai/blend-viewer/blob/main/docs/API.md)
+- Implementation roadmap (M0–M12): [ROADMAP.md](https://github.com/alexngai/blend-viewer/blob/main/ROADMAP.md)
 - Dual-licensed under **`MIT OR Apache-2.0`** (100% clean-room implementation).
