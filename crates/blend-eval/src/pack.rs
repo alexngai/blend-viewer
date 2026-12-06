@@ -12,6 +12,10 @@ use blend_scene::{
 use serde::Serialize;
 
 use crate::curve_eval::{evaluate_curve, evaluate_font};
+use crate::extra_geo_eval::{
+    evaluate_gpencil, evaluate_hair_curves, evaluate_metaball, evaluate_pointcloud,
+    evaluate_surface,
+};
 use crate::math::{
     add3, camera_matrix_zup_to_yup, len3, mat4_det3, mat4_mul, mat4_transform_point,
     mesh_matrix_zup_to_yup, newell_normal, normalize3, z_up_to_y_up,
@@ -256,6 +260,26 @@ impl<'a> PackState<'a> {
             }
             return Some((self.cached_font_meshes[&fi].clone(), true));
         }
+        if let Some(mbi) = obj.metaball_index {
+            let mb = self.scene.metaballs.get(mbi)?;
+            return Some((evaluate_metaball(mb), true));
+        }
+        if let Some(si) = obj.surface_index {
+            let sf = self.scene.surfaces.get(si)?;
+            return Some((evaluate_surface(sf), true));
+        }
+        if let Some(pci) = obj.pointcloud_index {
+            let pc = self.scene.pointclouds.get(pci)?;
+            return Some((evaluate_pointcloud(pc), true));
+        }
+        if let Some(hci) = obj.hair_curves_index {
+            let hc = self.scene.hair_curves.get(hci)?;
+            return Some((evaluate_hair_curves(hc), true));
+        }
+        if let Some(gpi) = obj.gpencil_index {
+            let gp = self.scene.gpencils.get(gpi)?;
+            return Some((evaluate_gpencil(gp), true));
+        }
         None
     }
 
@@ -318,6 +342,19 @@ impl<'a> PackState<'a> {
                     self.cached_font_prims.insert(fi, prims);
                 }
                 return Some((self.cached_font_prims[&fi].clone(), mats, None));
+            }
+            // Extra geometry types (MetaBall, Surface, PointCloud, HairCurves, GreasePencil)
+            if let Some((extra_mesh, _)) = self.get_base_datablock_mesh(obj) {
+                let mats = extra_mesh.materials.clone();
+                let prims = evaluate_mesh_to_arena(
+                    &extra_mesh,
+                    None,
+                    &mut self.arena,
+                    &mut self.total_triangles,
+                    self.options.max_triangles,
+                    &mut self.truncated,
+                );
+                return Some((prims, mats, None));
             }
             return None;
         }

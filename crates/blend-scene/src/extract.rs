@@ -7,10 +7,14 @@ use crate::anim::{
     extract_pose, extract_timeline,
 };
 use crate::curve::{extract_curve, extract_font};
+use crate::extra_geo::{
+    extract_gpencil, extract_hair_curves, extract_metaball, extract_pointcloud, extract_surface,
+};
 use crate::ir::{
     ActionData, ArmatureData, CameraData, CameraProjection, CollectionNode, CurveData, Fidelity,
-    FontData, InstancedCollectionData, LightData, LightKind, MeshData, ModifierSpec, ObjectKind,
-    SceneDiagnostics, SceneIR, SceneObject, SceneStats, ThumbnailData, UnsupportedAnimation,
+    FontData, GreasePencilData, HairCurvesData, InstancedCollectionData, LightData, LightKind,
+    MeshData, MetaBallData, ModifierSpec, ObjectKind, PointCloudData, SceneDiagnostics, SceneIR,
+    SceneObject, SceneStats, SurfaceData, ThumbnailData, UnsupportedAnimation,
     UnsupportedModifier, UnsupportedObjectType,
 };
 use crate::material::MaterialContext;
@@ -78,6 +82,16 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         curve_map: HashMap::new(),
         fonts: Vec::new(),
         font_map: HashMap::new(),
+        metaballs: Vec::new(),
+        metaball_map: HashMap::new(),
+        surfaces: Vec::new(),
+        surface_map: HashMap::new(),
+        pointclouds: Vec::new(),
+        pointcloud_map: HashMap::new(),
+        hair_curves: Vec::new(),
+        hair_curves_map: HashMap::new(),
+        gpencils: Vec::new(),
+        gpencil_map: HashMap::new(),
         armatures: Vec::new(),
         armature_map: HashMap::new(),
         actions: Vec::new(),
@@ -204,6 +218,11 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         meshes: ctx.meshes,
         curves: ctx.curves,
         fonts: ctx.fonts,
+        metaballs: ctx.metaballs,
+        surfaces: ctx.surfaces,
+        pointclouds: ctx.pointclouds,
+        hair_curves: ctx.hair_curves,
+        gpencils: ctx.gpencils,
         materials: ctx.mat_ctx.materials,
         packed_images: ctx.mat_ctx.packed_images,
         cameras: ctx.cameras,
@@ -229,6 +248,16 @@ struct ExtractContext<'a> {
     curve_map: HashMap<BlockId, usize>,
     fonts: Vec<FontData>,
     font_map: HashMap<BlockId, usize>,
+    metaballs: Vec<MetaBallData>,
+    metaball_map: HashMap<BlockId, usize>,
+    surfaces: Vec<SurfaceData>,
+    surface_map: HashMap<BlockId, usize>,
+    pointclouds: Vec<PointCloudData>,
+    pointcloud_map: HashMap<BlockId, usize>,
+    hair_curves: Vec<HairCurvesData>,
+    hair_curves_map: HashMap<BlockId, usize>,
+    gpencils: Vec<GreasePencilData>,
+    gpencil_map: HashMap<BlockId, usize>,
     armatures: Vec<ArmatureData>,
     armature_map: HashMap<BlockId, usize>,
     actions: Vec<ActionData>,
@@ -393,6 +422,11 @@ impl<'a> ExtractContext<'a> {
         let mut mesh_index = None;
         let mut curve_index = None;
         let mut font_index = None;
+        let mut metaball_index = None;
+        let mut surface_index = None;
+        let mut pointcloud_index = None;
+        let mut hair_curves_index = None;
+        let mut gpencil_index = None;
         let mut camera_index = None;
         let mut light_index = None;
         let mut armature_index = None;
@@ -430,6 +464,36 @@ impl<'a> ExtractContext<'a> {
                     font_index = self.resolve_font(data_bid);
                 }
                 ObjectKind::Font
+            }
+            OB_MBALL => {
+                if let Some(data_bid) = view.deref_block("data") {
+                    metaball_index = self.resolve_metaball(data_bid);
+                }
+                ObjectKind::MetaBall
+            }
+            OB_SURF => {
+                if let Some(data_bid) = view.deref_block("data") {
+                    surface_index = self.resolve_surface(data_bid);
+                }
+                ObjectKind::Surface
+            }
+            OB_POINTCLOUD => {
+                if let Some(data_bid) = view.deref_block("data") {
+                    pointcloud_index = self.resolve_pointcloud(data_bid);
+                }
+                ObjectKind::PointCloud
+            }
+            OB_CURVES => {
+                if let Some(data_bid) = view.deref_block("data") {
+                    hair_curves_index = self.resolve_hair_curves(data_bid);
+                }
+                ObjectKind::HairCurves
+            }
+            OB_GPENCIL_LEGACY => {
+                if let Some(data_bid) = view.deref_block("data") {
+                    gpencil_index = self.resolve_gpencil(data_bid);
+                }
+                ObjectKind::GreasePencil
             }
             OB_ARMATURE => {
                 if let Some(data_bid) = view.deref_block("data") {
@@ -499,6 +563,11 @@ impl<'a> ExtractContext<'a> {
             mesh_index,
             curve_index,
             font_index,
+            metaball_index,
+            surface_index,
+            pointcloud_index,
+            hair_curves_index,
+            gpencil_index,
             camera_index,
             light_index,
             material_overrides,
@@ -524,6 +593,71 @@ impl<'a> ExtractContext<'a> {
         let idx = self.armatures.len();
         self.armatures.push(arm);
         self.armature_map.insert(arm_bid, idx);
+        Some(idx)
+    }
+
+    fn resolve_metaball(&mut self, bid: BlockId) -> Option<usize> {
+        if let Some(&idx) = self.metaball_map.get(&bid) {
+            return Some(idx);
+        }
+        let blend = self.blend;
+        let mat_ctx = &mut self.mat_ctx;
+        let mb = extract_metaball(blend, bid, &mut |mbid| mat_ctx.resolve_material(blend, mbid))?;
+        let idx = self.metaballs.len();
+        self.metaballs.push(mb);
+        self.metaball_map.insert(bid, idx);
+        Some(idx)
+    }
+
+    fn resolve_surface(&mut self, bid: BlockId) -> Option<usize> {
+        if let Some(&idx) = self.surface_map.get(&bid) {
+            return Some(idx);
+        }
+        let blend = self.blend;
+        let mat_ctx = &mut self.mat_ctx;
+        let sf = extract_surface(blend, bid, &mut |mbid| mat_ctx.resolve_material(blend, mbid))?;
+        let idx = self.surfaces.len();
+        self.surfaces.push(sf);
+        self.surface_map.insert(bid, idx);
+        Some(idx)
+    }
+
+    fn resolve_pointcloud(&mut self, bid: BlockId) -> Option<usize> {
+        if let Some(&idx) = self.pointcloud_map.get(&bid) {
+            return Some(idx);
+        }
+        let blend = self.blend;
+        let mat_ctx = &mut self.mat_ctx;
+        let pc = extract_pointcloud(blend, bid, &mut |mbid| mat_ctx.resolve_material(blend, mbid))?;
+        let idx = self.pointclouds.len();
+        self.pointclouds.push(pc);
+        self.pointcloud_map.insert(bid, idx);
+        Some(idx)
+    }
+
+    fn resolve_hair_curves(&mut self, bid: BlockId) -> Option<usize> {
+        if let Some(&idx) = self.hair_curves_map.get(&bid) {
+            return Some(idx);
+        }
+        let blend = self.blend;
+        let mat_ctx = &mut self.mat_ctx;
+        let hc = extract_hair_curves(blend, bid, &mut |mbid| mat_ctx.resolve_material(blend, mbid))?;
+        let idx = self.hair_curves.len();
+        self.hair_curves.push(hc);
+        self.hair_curves_map.insert(bid, idx);
+        Some(idx)
+    }
+
+    fn resolve_gpencil(&mut self, bid: BlockId) -> Option<usize> {
+        if let Some(&idx) = self.gpencil_map.get(&bid) {
+            return Some(idx);
+        }
+        let blend = self.blend;
+        let mat_ctx = &mut self.mat_ctx;
+        let gp = extract_gpencil(blend, bid, &mut |mbid| mat_ctx.resolve_material(blend, mbid))?;
+        let idx = self.gpencils.len();
+        self.gpencils.push(gp);
+        self.gpencil_map.insert(bid, idx);
         Some(idx)
     }
 

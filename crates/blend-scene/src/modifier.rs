@@ -14,8 +14,18 @@ const MOD_TYPE_SUBSURF: i32 = 1;
 const MOD_TYPE_MIRROR: i32 = 5;
 const MOD_TYPE_ARMATURE: i32 = 8;
 const MOD_TYPE_ARRAY: i32 = 12;
+const MOD_TYPE_EDGE_SPLIT: i32 = 13;
+const MOD_TYPE_DISPLACE: i32 = 14;
+const MOD_TYPE_SMOOTH: i32 = 16;
+const MOD_TYPE_CAST: i32 = 17;
 const MOD_TYPE_BEVEL: i32 = 24;
+const MOD_TYPE_SIMPLE_DEFORM: i32 = 28;
 const MOD_TYPE_SOLIDIFY: i32 = 33;
+const MOD_TYPE_SCREW: i32 = 34;
+const MOD_TYPE_TRIANGULATE: i32 = 44;
+const MOD_TYPE_WIREFRAME: i32 = 48;
+const MOD_TYPE_WEIGHTED_NORMAL: i32 = 54;
+const MOD_TYPE_WELD: i32 = 55;
 
 // `MirrorModifierData.flag`
 const MOD_MIR_MIRROR_U: i64 = 1 << 1;
@@ -102,6 +112,40 @@ pub fn extract_object_modifiers(
                 .unwrap_or(ModifierSpec::Unsupported {
                     modifier_type: mod_type_str.clone(),
                 }),
+            MOD_TYPE_SIMPLE_DEFORM => extract_simple_deform(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_SCREW => extract_screw(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_WIREFRAME => extract_wireframe(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_SMOOTH => extract_smooth(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_CAST => extract_cast(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_DISPLACE => extract_displace(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_EDGE_SPLIT => extract_edge_split(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_TRIANGULATE => ModifierSpec::Triangulate,
+            MOD_TYPE_WELD => extract_weld(blend, mbid)
+                .unwrap_or(ModifierSpec::Unsupported {
+                    modifier_type: mod_type_str.clone(),
+                }),
+            MOD_TYPE_WEIGHTED_NORMAL => ModifierSpec::WeightedNormal,
             _ => ModifierSpec::Unsupported {
                 modifier_type: mod_type_str.clone(),
             },
@@ -115,6 +159,122 @@ pub fn extract_object_modifiers(
         });
     }
     out
+}
+
+fn extract_simple_deform(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "SimpleDeformModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let mode = view.get_int_any("mode").unwrap_or(1).clamp(1, 4) as u8;
+    let axis = view.get_int_any("deform_axis").unwrap_or(2).clamp(0, 2) as u8;
+    let factor = finite(view.get_f32("factor").unwrap_or(0.0), 0.0);
+    let lim = view.get_f32_array::<2>("limit").unwrap_or([0.0, 1.0]);
+    Some(ModifierSpec::SimpleDeform {
+        mode,
+        axis,
+        factor,
+        limit: [finite(lim[0], 0.0).clamp(0.0, 1.0), finite(lim[1], 1.0).clamp(0.0, 1.0)],
+    })
+}
+
+fn extract_screw(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "ScrewModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let axis = view.get_int_any("axis").unwrap_or(2).clamp(0, 2) as u8;
+    let steps = view.get_int_any("steps").unwrap_or(16).clamp(3, 128) as usize;
+    let iter = view.get_int_any("iter").unwrap_or(1).clamp(1, 32) as usize;
+    let angle = finite(view.get_f32("angle").unwrap_or(std::f32::consts::TAU), std::f32::consts::TAU);
+    let screw_ofs = finite(view.get_f32("screw_ofs").unwrap_or(0.0), 0.0);
+    Some(ModifierSpec::Screw {
+        axis,
+        steps,
+        iter,
+        angle,
+        screw_ofs,
+    })
+}
+
+fn extract_wireframe(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "WireframeModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let thickness = finite(view.get_f32("offset").unwrap_or(0.02), 0.02).abs().max(1e-4);
+    let flag = view.get_int_any("flag").unwrap_or(1);
+    // MOD_WIREFRAME_REPLACE = 1 << 0
+    let replace_original = (flag & 1) != 0;
+    let mat_offset = view.get_int_any("mat_ofs").unwrap_or(0) as i16;
+    Some(ModifierSpec::Wireframe {
+        thickness,
+        replace_original,
+        mat_offset,
+    })
+}
+
+fn extract_smooth(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "SmoothModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let factor = finite(view.get_f32("fac").unwrap_or(0.5), 0.5).clamp(-2.0, 2.0);
+    let repeat = view.get_int_any("repeat").unwrap_or(1).clamp(0, 50) as usize;
+    let flag = view.get_int_any("flag").unwrap_or(14);
+    Some(ModifierSpec::Smooth {
+        factor,
+        repeat,
+        axis_x: (flag & 2) != 0,
+        axis_y: (flag & 4) != 0,
+        axis_z: (flag & 8) != 0,
+    })
+}
+
+fn extract_cast(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "CastModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let cast_type = view.get_int_any("type").unwrap_or(0).clamp(0, 2) as u8;
+    let factor = finite(view.get_f32("fac").unwrap_or(0.5), 0.5).clamp(-2.0, 2.0);
+    let radius = finite(view.get_f32("radius").unwrap_or(0.0), 0.0).max(0.0);
+    let size = finite(view.get_f32("size").unwrap_or(0.0), 0.0).max(0.0);
+    Some(ModifierSpec::Cast {
+        cast_type,
+        factor,
+        radius,
+        size,
+    })
+}
+
+fn extract_displace(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "DisplaceModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let strength = finite(view.get_f32("strength").unwrap_or(1.0), 1.0);
+    let midlevel = finite(view.get_f32("midlevel").unwrap_or(0.5), 0.5);
+    let direction = view.get_int_any("direction").unwrap_or(3) as i32;
+    Some(ModifierSpec::Displace {
+        strength,
+        midlevel,
+        direction,
+    })
+}
+
+fn extract_edge_split(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "EdgeSplitModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let split_angle_rad = finite(view.get_f32("split_angle").unwrap_or(0.5236), 0.5236).clamp(0.0, std::f32::consts::PI);
+    let flags = view.get_int_any("flags").unwrap_or(1);
+    Some(ModifierSpec::EdgeSplit {
+        split_angle_rad,
+        use_angle: (flags & 1) != 0,
+    })
+}
+
+fn extract_weld(blend: &BlendFile<'_>, mbid: BlockId) -> Option<ModifierSpec> {
+    let view = blend
+        .block_view_as(mbid, "WeldModifierData", 0)
+        .or_else(|| blend.block_view(mbid))?;
+    let merge_dist = finite(view.get_f32("merge_dist").unwrap_or(0.001), 0.001).max(0.0);
+    Some(ModifierSpec::Weld { merge_dist })
 }
 
 // `ArmatureModifierData.deformflag`: `ARM_DEF_VGROUP = 1`

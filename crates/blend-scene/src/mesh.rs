@@ -75,6 +75,7 @@ pub fn extract_mesh(
         mesh_era: 2,
         vertex_group_names: Vec::new(),
         deform_weights: Vec::new(),
+        edges: Vec::new(),
     })
 }
 
@@ -85,6 +86,37 @@ fn attach_deform_data(blend: &BlendFile<'_>, view: &StructView<'_>, mesh: &mut M
         let vlayers = read_customdata_layers(blend, view, "vert_data", "vdata");
         mesh.corner_colors =
             extract_colors_from_layers(blend, &llayers, &vlayers, &mesh.corner_verts);
+    }
+
+    // Also extract loose/profile edges for faceless meshes (e.g., Screw modifier profiles)
+    if mesh.face_count() == 0 && !mesh.positions.is_empty() {
+        let elayers = read_customdata_layers(blend, view, "edge_data", "edata");
+        let edge_count = view
+            .get_int_any("edges_num")
+            .or_else(|| view.get_int_any("totedge"))
+            .unwrap_or(0)
+            .clamp(0, 200_000) as usize;
+        if let Some(el) = elayers.iter().find(|l| l.name == ".edge_verts") {
+            let ints = blend.block_i32s(el.data_bid);
+            for pair in ints.chunks_exact(2).take(edge_count) {
+                if pair[0] >= 0 && pair[1] >= 0 {
+                    mesh.edges.push([pair[0] as u32, pair[1] as u32]);
+                }
+            }
+        } else if let Some(medge_bid) = view.deref_block("medge") {
+            for i in 0..edge_count {
+                if let Some(me) = blend
+                    .block_view_at(medge_bid, i)
+                    .or_else(|| blend.block_view_as(medge_bid, "MEdge", i))
+                {
+                    let v1 = me.get_int_any("v1").unwrap_or(-1);
+                    let v2 = me.get_int_any("v2").unwrap_or(-1);
+                    if v1 >= 0 && v2 >= 0 {
+                        mesh.edges.push([v1 as u32, v2 as u32]);
+                    }
+                }
+            }
+        }
     }
 
     let mut vg_names = Vec::new();
@@ -458,6 +490,7 @@ fn try_extract_era3_attribute_storage(
         mesh_era: 3,
         vertex_group_names: Vec::new(),
         deform_weights: Vec::new(),
+        edges: Vec::new(),
     })
 }
 
@@ -616,6 +649,7 @@ fn try_extract_era2_customdata(
         mesh_era: 2,
         vertex_group_names: Vec::new(),
         deform_weights: Vec::new(),
+        edges: Vec::new(),
     })
 }
 
@@ -777,5 +811,6 @@ fn try_extract_era1_legacy(
         mesh_era: 1,
         vertex_group_names: Vec::new(),
         deform_weights: Vec::new(),
+        edges: Vec::new(),
     })
 }

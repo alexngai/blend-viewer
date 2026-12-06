@@ -2,6 +2,7 @@
 //! coordinate conversion, contiguous GPU arena packing, and GLB export.
 
 pub mod curve_eval;
+pub mod extra_geo_eval;
 #[cfg(feature = "glb")]
 pub mod glb;
 pub mod math;

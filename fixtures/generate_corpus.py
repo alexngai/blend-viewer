@@ -1031,12 +1031,70 @@ def build_all_fixtures(out_dir):
     sun.data.energy = 3.2
     save_fixture(out_dir, "24_m5_shading_lighting_shadows", compress_zstd=True)
 
+    # =========================================================================
+    # MILESTONE 6 FIXTURE — Metaballs, NURBS Surface, SimpleDeform, Screw, Wireframe
+    # =========================================================================
+    clear_scene()
+    scene = bpy.context.scene
+
+    # 1. Metaballs (2 fused spheres)
+    bpy.ops.object.metaball_add(type="BALL", radius=0.65, location=(-2.4, 0.0, 1.0))
+    mb = bpy.context.active_object
+    mb.name = "FusedMetaballs"
+    el2 = mb.data.elements.new(type="BALL")
+    el2.co = (0.75, 0.0, 0.35)
+    el2.radius = 0.55
+    mb.data.materials.append(make_pbr_mat("LiquidChrome", (0.85, 0.88, 0.94, 1.0), 0.92, 0.14))
+
+    # 2. SimpleDeform (TWIST) tall box
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(-0.6, 0.0, 1.0))
+    tw = bpy.context.active_object
+    tw.name = "TwistedTower"
+    tw.scale = (0.55, 0.55, 1.8)
+    bpy.ops.object.transform_apply(scale=True)
+    m_sub = tw.modifiers.new("Subd", "SUBSURF")
+    m_sub.subdivision_type = "SIMPLE"
+    m_sub.levels = 2
+    m_tw = tw.modifiers.new("TwistZ", "SIMPLE_DEFORM")
+    m_tw.deform_method = "TWIST"
+    m_tw.deform_axis = "Z"
+    m_tw.angle = math.radians(120)
+    tw.data.materials.append(make_pbr_mat("Coral", (0.90, 0.32, 0.25, 1.0), 0.15, 0.32))
+
+    # 3. Wireframe modifier on an icosphere
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2, radius=0.75, location=(1.1, 0.0, 1.0))
+    wf = bpy.context.active_object
+    wf.name = "WireframeCage"
+    m_wf = wf.modifiers.new("CageWire", "WIREFRAME")
+    m_wf.thickness = 0.06
+    m_wf.use_replace = True
+    wf.data.materials.append(make_pbr_mat("GoldCage", (0.92, 0.72, 0.24, 1.0), 0.88, 0.24))
+
+    # 4. Screw modifier (lathe goblet from a 5-vertex open profile)
+    prof_mesh = bpy.data.meshes.new("GobletProfileMesh")
+    prof_mesh.from_pydata(
+        [(0.45, 0.0, 0.0), (0.12, 0.0, 0.15), (0.10, 0.0, 0.75), (0.52, 0.0, 1.25), (0.48, 0.0, 1.65)],
+        [(0, 1), (1, 2), (2, 3), (3, 4)],
+        [],
+    )
+    gob = bpy.data.objects.new("ScrewGoblet", prof_mesh)
+    gob.location = (2.7, 0.0, 0.0)
+    scene.collection.objects.link(gob)
+    m_sc = gob.modifiers.new("LatheScrew", "SCREW")
+    m_sc.axis = "Z"
+    m_sc.steps = 20
+    m_sc.angle = math.radians(360)
+    gob.data.materials.append(make_pbr_mat("CeramicBlue", (0.20, 0.50, 0.82, 1.0), 0.1, 0.22))
+
+    add_default_cam_and_light()
+    save_fixture(out_dir, "25_m6_geometry_and_modifiers", compress_zstd=True)
+
     shutil.rmtree(tmp_dir, ignore_errors=True)
     # Remove any .blend1 backup files
     for fname in os.listdir(out_dir):
         if fname.endswith(".blend1"):
             os.remove(os.path.join(out_dir, fname))
-    print(f"Generated 24 fixtures in {out_dir}")
+    print(f"Generated 25 fixtures in {out_dir}")
 
 
 if __name__ == "__main__":

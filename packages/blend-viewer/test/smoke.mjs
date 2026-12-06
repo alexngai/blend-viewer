@@ -224,9 +224,22 @@ for (const [file, expectedTris] of [
   session.dispose();
 }
 
-// 11. Verify error handling on corrupted input
+// 11. Verify M6 MetaBalls, SimpleDeform Twist, Wireframe & Screw Lathe
+{
+  const data = fs.readFileSync(path.join(fixturesDir, "25_m6_geometry_and_modifiers.blend"));
+  const session = engine.load(data);
+  assert.equal(session.manifest.diagnostics.fidelity, "full");
+  assert.ok(session.manifest.diagnostics.stats.triangles >= 500);
+  const names = new Set(session.manifest.drawCalls.map((d) => d.objectName));
+  for (const expected of ["FusedMetaballs", "TwistedTower", "WireframeCage", "ScrewGoblet"]) {
+    assert.ok(names.has(expected), `expected draw call for ${expected}, got ${[...names].join(", ")}`);
+  }
+  session.dispose();
+}
+
+// 12. Verify error handling on corrupted input
 {
   assert.throws(() => engine.load(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])));
 }
 
-console.log("All M0-M4 blend-viewer JS/WASM/GLB/ShaderGraph/Animation/Skinning tests passed!");
+console.log("All M0-M6 blend-viewer JS/WASM/GLB/ShaderGraph/Animation/Skinning/M5/M6 tests passed!");

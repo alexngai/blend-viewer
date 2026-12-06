@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use blend_scene::{MeshData, ModifierSpec, ObjectModifier, UnsupportedModifier};
 
-use crate::math::{add3, dot3, len3, mat4_transform_point, newell_normal, normalize3, sub3};
+use crate::math::{add3, cross3, dot3, len3, mat4_transform_point, newell_normal, normalize3, sub3};
 
 /// Result of evaluating an object's modifier stack.
 pub struct StackEvalResult {
@@ -136,6 +136,81 @@ pub fn evaluate_modifier_stack(
             }
             ModifierSpec::Armature { .. } => {
                 // Evaluated in real time via GPU linear-blend skinning in <blend-viewer>.
+                applied_any = true;
+            }
+            ModifierSpec::SimpleDeform {
+                mode,
+                axis,
+                factor,
+                limit,
+            } => {
+                apply_simple_deform(&mut mesh, *mode, *axis, *factor, *limit);
+                applied_any = true;
+            }
+            ModifierSpec::Screw {
+                axis,
+                steps,
+                iter,
+                angle,
+                screw_ofs,
+            } => {
+                apply_screw(&mut mesh, *axis, *steps, *iter, *angle, *screw_ofs, max_triangles);
+                applied_any = true;
+            }
+            ModifierSpec::Wireframe {
+                thickness,
+                replace_original,
+                mat_offset,
+            } => {
+                apply_wireframe(&mut mesh, *thickness, *replace_original, *mat_offset, max_triangles);
+                applied_any = true;
+            }
+            ModifierSpec::Smooth {
+                factor,
+                repeat,
+                axis_x,
+                axis_y,
+                axis_z,
+            } => {
+                apply_smooth(&mut mesh, *factor, *repeat, [*axis_x, *axis_y, *axis_z]);
+                applied_any = true;
+            }
+            ModifierSpec::Cast {
+                cast_type,
+                factor,
+                radius,
+                size,
+            } => {
+                apply_cast(&mut mesh, *cast_type, *factor, *radius, *size);
+                applied_any = true;
+            }
+            ModifierSpec::Displace {
+                strength,
+                midlevel,
+                direction,
+            } => {
+                apply_displace(&mut mesh, *strength, *midlevel, *direction);
+                applied_any = true;
+            }
+            ModifierSpec::EdgeSplit {
+                split_angle_rad,
+                use_angle,
+            } => {
+                if *use_angle {
+                    apply_edge_split(&mut mesh, *split_angle_rad);
+                }
+                applied_any = true;
+            }
+            ModifierSpec::Triangulate => {
+                apply_triangulate(&mut mesh);
+                applied_any = true;
+            }
+            ModifierSpec::Weld { merge_dist } => {
+                apply_weld(&mut mesh, *merge_dist);
+                applied_any = true;
+            }
+            ModifierSpec::WeightedNormal => {
+                // Area-weighted smooth normals are already computed in pack.rs
                 applied_any = true;
             }
             ModifierSpec::Unsupported { .. } => {
@@ -1443,3 +1518,489 @@ fn apply_vertex_bevel(mesh: &mut MeshData, width: f32) {
     mesh.face_sharp = new_sharp;
     mesh.face_material_indices = new_mats;
 }
+
+// ============================================================================
+// 6. SIMPLE DEFORM (Twist / Bend / Taper / Stretch)
+// ============================================================================
+
+fn apply_simple_deform(mesh: &mut MeshData, mode: u8, axis: u8, factor: f32, limit: [f32; 2]) {
+    if mesh.positions.is_empty() || factor.abs() < 1e-6 {
+        return;
+    }
+    let ax = (axis as usize).min(2);
+    let u_ax = (ax + 1) % 3;
+    let v_ax = (ax + 2) % 3;
+
+    let mut min_a = f32::INFINITY;
+    let mut max_a = f32::NEG_INFINITY;
+    for p in &mesh.positions {
+        min_a = min_a.min(p[ax]);
+        max_a = max_a.max(p[ax]);
+    }
+    let span = (max_a - min_a).max(1e-5);
+    let lo = min_a + limit[0].clamp(0.0, 1.0) * span;
+    let hi = min_a + limit[1].clamp(0.0, 1.0) * span;
+    let lim_span = (hi - lo).max(1e-5);
+
+    for p in &mut mesh.positions {
+        let a_clamped = p[ax].clamp(lo, hi);
+        // Normalized coordinate in [-0.5, 0.5] across active limit range
+        let norm = (a_clamped - lo) / lim_span - 0.5;
+        let u = p[u_ax];
+        let v = p[v_ax];
+        match mode {
+            1 => {
+                // TWIST: rotate (u, v) around axis by angle = factor * norm
+                let theta = factor * norm;
+                let (s, c) = theta.sin_cos();
+                p[u_ax] = u * c - v * s;
+                p[v_ax] = u * s + v * c;
+            }
+            2 => {
+                // BEND: bend along u_ax around ax
+                let theta = factor * norm;
+                let r = lim_span / factor;
+                let (s, c) = theta.sin_cos();
+                let rad = r - u;
+                p[u_ax] = r - rad * c;
+                p[ax] = lo + 0.5 * lim_span + rad * s;
+            }
+            3 => {
+                // TAPER: linearly scale (u, v) by (1 + factor * norm)
+                let sc = (1.0 + factor * norm).max(0.0);
+                p[u_ax] = u * sc;
+                p[v_ax] = v * sc;
+            }
+            4 => {
+                // STRETCH: parabolic stretch along axis, inverse squash perpendicular
+                let sc = 1.0 + factor * (norm * norm - 0.25);
+                p[ax] = lo + 0.5 * lim_span + (p[ax] - (lo + 0.5 * lim_span)) * (1.0 + factor);
+                p[u_ax] = u * sc;
+                p[v_ax] = v * sc;
+            }
+            _ => {}
+        }
+    }
+}
+
+// ============================================================================
+// 7. SCREW (Lathe Revolution)
+// ============================================================================
+
+fn apply_screw(
+    mesh: &mut MeshData,
+    axis: u8,
+    steps: usize,
+    iter: usize,
+    angle: f32,
+    screw_ofs: f32,
+    max_triangles: usize,
+) {
+    if mesh.positions.is_empty() {
+        return;
+    }
+    // Collect edges from either loose profile edges or existing face boundaries
+    let mut profile_edges: Vec<[u32; 2]> = mesh.edges.clone();
+    if profile_edges.is_empty() && mesh.face_count() > 0 {
+        for f in 0..mesh.face_count() {
+            let s = mesh.face_offsets[f] as usize;
+            let e = mesh.face_offsets[f + 1] as usize;
+            let c = &mesh.corner_verts[s..e];
+            for i in 0..c.len() {
+                profile_edges.push([c[i], c[(i + 1) % c.len()]]);
+            }
+        }
+    }
+    if profile_edges.is_empty() {
+        return;
+    }
+
+    let total_steps = (steps * iter).clamp(3, 256);
+    let closed_full = (angle.abs() - std::f32::consts::TAU).abs() < 1e-3 && screw_ofs.abs() < 1e-5 && iter == 1;
+    let ring_count = if closed_full { total_steps } else { total_steps + 1 };
+    if profile_edges.len() * total_steps * 2 > max_triangles {
+        return;
+    }
+
+    let orig_n = mesh.positions.len();
+    let ax = (axis as usize).min(2);
+    let u_ax = (ax + 1) % 3;
+    let v_ax = (ax + 2) % 3;
+
+    let mut new_pos = Vec::with_capacity(orig_n * ring_count);
+    for r in 0..ring_count {
+        let t = r as f32 / total_steps as f32;
+        let theta = angle * (iter as f32) * t;
+        let dz = screw_ofs * (iter as f32) * t;
+        let (s, c) = theta.sin_cos();
+        for &p in &mesh.positions {
+            let mut q = p;
+            q[u_ax] = p[u_ax] * c - p[v_ax] * s;
+            q[v_ax] = p[u_ax] * s + p[v_ax] * c;
+            q[ax] = p[ax] + dz;
+            new_pos.push(q);
+        }
+    }
+
+    let mut new_offsets = vec![0u32];
+    let mut new_corners = Vec::with_capacity(profile_edges.len() * total_steps * 4);
+    let mut new_sharp = Vec::with_capacity(profile_edges.len() * total_steps);
+    let mut new_mats = Vec::with_capacity(profile_edges.len() * total_steps);
+
+    for r in 0..total_steps {
+        let r_next = if closed_full { (r + 1) % ring_count } else { r + 1 };
+        let b0 = (r * orig_n) as u32;
+        let b1 = (r_next * orig_n) as u32;
+        for &[e0, e1] in &profile_edges {
+            if (e0 as usize) >= orig_n || (e1 as usize) >= orig_n {
+                continue;
+            }
+            new_corners.extend_from_slice(&[b0 + e0, b0 + e1, b1 + e1, b1 + e0]);
+            new_offsets.push(new_corners.len() as u32);
+            new_sharp.push(false);
+            new_mats.push(0);
+        }
+    }
+
+    mesh.positions = new_pos;
+    mesh.face_offsets = new_offsets;
+    mesh.corner_verts = new_corners;
+    mesh.corner_uvs = None;
+    mesh.corner_colors = None;
+    mesh.face_sharp = new_sharp;
+    mesh.face_material_indices = new_mats;
+    mesh.edges.clear();
+}
+
+// ============================================================================
+// 8. WIREFRAME (Solid Strut Cage along Unique Mesh Edges)
+// ============================================================================
+
+fn apply_wireframe(
+    mesh: &mut MeshData,
+    thickness: f32,
+    replace_original: bool,
+    mat_offset: i16,
+    max_triangles: usize,
+) {
+    let fc = mesh.face_count();
+    if fc == 0 {
+        return;
+    }
+    let mut unique_edges: HashMap<(u32, u32), u16> = HashMap::new();
+    for f in 0..fc {
+        let s = mesh.face_offsets[f] as usize;
+        let e = mesh.face_offsets[f + 1] as usize;
+        let c = &mesh.corner_verts[s..e];
+        let mat = mesh.face_material_indices.get(f).copied().unwrap_or(0);
+        for i in 0..c.len() {
+            let a = c[i];
+            let b = c[(i + 1) % c.len()];
+            let key = if a < b { (a, b) } else { (b, a) };
+            unique_edges.entry(key).or_insert(mat);
+        }
+    }
+    // 4 quads = 8 tris per strut
+    if unique_edges.len() * 8 > max_triangles {
+        return;
+    }
+
+    let r = (thickness * 0.5).max(1e-4);
+    let max_mat = mesh.materials.len().saturating_sub(1) as i32;
+    let mut out_pos = if replace_original { Vec::new() } else { mesh.positions.clone() };
+    let mut out_offsets = if replace_original { vec![0u32] } else { mesh.face_offsets.clone() };
+    let mut out_corners = if replace_original { Vec::new() } else { mesh.corner_verts.clone() };
+    let mut out_sharp = if replace_original { Vec::new() } else { mesh.face_sharp.clone() };
+    let mut out_mats = if replace_original { Vec::new() } else { mesh.face_material_indices.clone() };
+
+    for (&(a, b), &base_mat) in &unique_edges {
+        let Some(&pa) = mesh.positions.get(a as usize) else { continue };
+        let Some(&pb) = mesh.positions.get(b as usize) else { continue };
+        let d = sub3(pb, pa);
+        if len3(d) < 1e-6 {
+            continue;
+        }
+        let t = normalize3(d);
+        let up = if t[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        let u = normalize3(cross3(up, t));
+        let v = normalize3(cross3(t, u));
+        let base = out_pos.len() as u32;
+        let dirs = [
+            [u[0] * r, u[1] * r, u[2] * r],
+            [v[0] * r, v[1] * r, v[2] * r],
+            [-u[0] * r, -u[1] * r, -u[2] * r],
+            [-v[0] * r, -v[1] * r, -v[2] * r],
+        ];
+        for dir in &dirs {
+            out_pos.push(add3(pa, *dir));
+        }
+        for dir in &dirs {
+            out_pos.push(add3(pb, *dir));
+        }
+        let mat = (base_mat as i32 + mat_offset as i32).clamp(0, max_mat) as u16;
+        for s in 0..4u32 {
+            let sn = (s + 1) % 4;
+            out_corners.extend_from_slice(&[base + s, base + sn, base + 4 + sn, base + 4 + s]);
+            out_offsets.push(out_corners.len() as u32);
+            out_sharp.push(true);
+            out_mats.push(mat);
+        }
+    }
+
+    mesh.positions = out_pos;
+    mesh.face_offsets = out_offsets;
+    mesh.corner_verts = out_corners;
+    mesh.corner_uvs = None;
+    mesh.corner_colors = None;
+    mesh.face_sharp = out_sharp;
+    mesh.face_material_indices = out_mats;
+}
+
+// ============================================================================
+// 9. SMOOTH (Iterative Laplacian Smoothing)
+// ============================================================================
+
+fn apply_smooth(mesh: &mut MeshData, factor: f32, repeat: usize, axes: [bool; 3]) {
+    let n = mesh.positions.len();
+    if n == 0 || repeat == 0 || factor.abs() < 1e-6 {
+        return;
+    }
+    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for f in 0..mesh.face_count() {
+        let s = mesh.face_offsets[f] as usize;
+        let e = mesh.face_offsets[f + 1] as usize;
+        let c = &mesh.corner_verts[s..e];
+        for i in 0..c.len() {
+            let a = c[i] as usize;
+            let b = c[(i + 1) % c.len()] as usize;
+            if a < n && b < n {
+                adj[a].push(b as u32);
+                adj[b].push(a as u32);
+            }
+        }
+    }
+    for _ in 0..repeat {
+        let prev = mesh.positions.clone();
+        for i in 0..n {
+            if adj[i].is_empty() {
+                continue;
+            }
+            let mut avg = [0.0f32; 3];
+            for &nb in &adj[i] {
+                let p = prev[nb as usize];
+                avg[0] += p[0];
+                avg[1] += p[1];
+                avg[2] += p[2];
+            }
+            let inv = 1.0 / adj[i].len() as f32;
+            for k in 0..3 {
+                if axes[k] {
+                    mesh.positions[i][k] = prev[i][k] + (avg[k] * inv - prev[i][k]) * factor;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 10. CAST (Sphere / Cylinder / Cuboid Projection)
+// ============================================================================
+
+fn apply_cast(mesh: &mut MeshData, cast_type: u8, factor: f32, radius: f32, size: f32) {
+    if mesh.positions.is_empty() || factor.abs() < 1e-6 {
+        return;
+    }
+    let target_r = if size > 1e-5 {
+        size
+    } else {
+        let mut mean = 0.0f32;
+        for &p in &mesh.positions {
+            mean += len3(p);
+        }
+        (mean / mesh.positions.len() as f32).max(0.1)
+    };
+    for p in &mut mesh.positions {
+        let d = len3(*p);
+        if radius > 0.0 && d > radius {
+            continue;
+        }
+        let target = match cast_type {
+            1 => {
+                // Cylinder (XY radius = target_r, keep Z)
+                let xy = (p[0] * p[0] + p[1] * p[1]).sqrt().max(1e-6);
+                [p[0] / xy * target_r, p[1] / xy * target_r, p[2]]
+            }
+            2 => {
+                // Cuboid
+                let m = p[0].abs().max(p[1].abs()).max(p[2].abs()).max(1e-6);
+                [p[0] / m * target_r, p[1] / m * target_r, p[2] / m * target_r]
+            }
+            _ => {
+                // Sphere
+                let inv = target_r / d.max(1e-6);
+                [p[0] * inv, p[1] * inv, p[2] * inv]
+            }
+        };
+        for k in 0..3 {
+            p[k] += (target[k] - p[k]) * factor;
+        }
+    }
+}
+
+// ============================================================================
+// 11. DISPLACE (Along Normal / X / Y / Z)
+// ============================================================================
+
+fn apply_displace(mesh: &mut MeshData, strength: f32, midlevel: f32, direction: i32) {
+    let delta = strength * (1.0 - midlevel);
+    if mesh.positions.is_empty() || delta.abs() < 1e-6 {
+        return;
+    }
+    match direction {
+        0 => { for p in &mut mesh.positions { p[0] += delta; } }
+        1 => { for p in &mut mesh.positions { p[1] += delta; } }
+        2 => { for p in &mut mesh.positions { p[2] += delta; } }
+        _ => {
+            // Normal direction
+            let mut vnorm = vec![[0.0f32; 3]; mesh.positions.len()];
+            for f in 0..mesh.face_count() {
+                let s = mesh.face_offsets[f] as usize;
+                let e = mesh.face_offsets[f + 1] as usize;
+                let pts: Vec<[f32; 3]> = mesh.corner_verts[s..e]
+                    .iter()
+                    .filter_map(|&vi| mesh.positions.get(vi as usize).copied())
+                    .collect();
+                if pts.len() < 3 { continue; }
+                let n = normalize3(crate::math::newell_normal(&pts));
+                for &vi in &mesh.corner_verts[s..e] {
+                    if let Some(vn) = vnorm.get_mut(vi as usize) {
+                        *vn = add3(*vn, n);
+                    }
+                }
+            }
+            for (p, vn) in mesh.positions.iter_mut().zip(vnorm.into_iter()) {
+                let n = normalize3(vn);
+                p[0] += n[0] * delta;
+                p[1] += n[1] * delta;
+                p[2] += n[2] * delta;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 12. EDGE SPLIT (Mark Faces Sharp Above Angle Threshold)
+// ============================================================================
+
+fn apply_edge_split(mesh: &mut MeshData, split_angle_rad: f32) {
+    let fc = mesh.face_count();
+    if fc == 0 { return; }
+    let cos_thresh = split_angle_rad.cos();
+    let mut fnorms = vec![[0.0f32, 0.0, 1.0]; fc];
+    let mut edge_faces: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for f in 0..fc {
+        let s = mesh.face_offsets[f] as usize;
+        let e = mesh.face_offsets[f + 1] as usize;
+        let c = &mesh.corner_verts[s..e];
+        let pts: Vec<[f32; 3]> = c.iter().filter_map(|&vi| mesh.positions.get(vi as usize).copied()).collect();
+        if pts.len() >= 3 {
+            fnorms[f] = normalize3(crate::math::newell_normal(&pts));
+        }
+        for i in 0..c.len() {
+            let a = c[i];
+            let b = c[(i + 1) % c.len()];
+            let key = if a < b { (a, b) } else { (b, a) };
+            edge_faces.entry(key).or_default().push(f);
+        }
+    }
+    mesh.face_sharp.resize(fc, false);
+    for faces in edge_faces.values() {
+        if faces.len() == 2 {
+            let d = dot3(fnorms[faces[0]], fnorms[faces[1]]);
+            if d < cos_thresh {
+                mesh.face_sharp[faces[0]] = true;
+                mesh.face_sharp[faces[1]] = true;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 13. TRIANGULATE
+// ============================================================================
+
+fn apply_triangulate(mesh: &mut MeshData) {
+    let fc = mesh.face_count();
+    if fc == 0 { return; }
+    let mut new_offsets = vec![0u32];
+    let mut new_corners = Vec::new();
+    let mut new_sharp = Vec::new();
+    let mut new_mats = Vec::new();
+    let mut tri_buf = Vec::new();
+
+    for f in 0..fc {
+        let s = mesh.face_offsets[f] as usize;
+        let e = mesh.face_offsets[f + 1] as usize;
+        let c = &mesh.corner_verts[s..e];
+        if c.len() < 3 { continue; }
+        let sharp = mesh.face_sharp.get(f).copied().unwrap_or(false);
+        let mat = mesh.face_material_indices.get(f).copied().unwrap_or(0);
+        if c.len() == 3 {
+            new_corners.extend_from_slice(c);
+            new_offsets.push(new_corners.len() as u32);
+            new_sharp.push(sharp);
+            new_mats.push(mat);
+        } else {
+            let pts: Vec<[f32; 3]> = c.iter().filter_map(|&vi| mesh.positions.get(vi as usize).copied()).collect();
+            if pts.len() != c.len() { continue; }
+            tri_buf.clear();
+            crate::triangulate::triangulate_polygon(&pts, &mut tri_buf);
+            for &[i0, i1, i2] in &tri_buf {
+                new_corners.extend_from_slice(&[c[i0], c[i1], c[i2]]);
+                new_offsets.push(new_corners.len() as u32);
+                new_sharp.push(sharp);
+                new_mats.push(mat);
+            }
+        }
+    }
+    mesh.face_offsets = new_offsets;
+    mesh.corner_verts = new_corners;
+    mesh.corner_uvs = None;
+    mesh.corner_colors = None;
+    mesh.face_sharp = new_sharp;
+    mesh.face_material_indices = new_mats;
+}
+
+// ============================================================================
+// 14. WELD (Spatial Vertex Merge)
+// ============================================================================
+
+fn apply_weld(mesh: &mut MeshData, merge_dist: f32) {
+    if mesh.positions.is_empty() || merge_dist <= 0.0 {
+        return;
+    }
+    let inv = 1.0 / merge_dist.max(1e-6);
+    let mut grid: HashMap<(i32, i32, i32), u32> = HashMap::new();
+    let mut remap: Vec<u32> = Vec::with_capacity(mesh.positions.len());
+    let mut new_pos: Vec<[f32; 3]> = Vec::new();
+    for &p in &mesh.positions {
+        let key = (
+            (p[0] * inv).round() as i32,
+            (p[1] * inv).round() as i32,
+            (p[2] * inv).round() as i32,
+        );
+        let id = *grid.entry(key).or_insert_with(|| {
+            let idx = new_pos.len() as u32;
+            new_pos.push(p);
+            idx
+        });
+        remap.push(id);
+    }
+    for vi in &mut mesh.corner_verts {
+        if let Some(&r) = remap.get(*vi as usize) {
+            *vi = r;
+        }
+    }
+    mesh.positions = new_pos;
+}
+

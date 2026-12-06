@@ -206,7 +206,24 @@ struct RefMetadata {
     objects: Vec<RefObject>,
 }
 
-const SUPPORTED_MODIFIERS: &[&str] = &["MIRROR", "ARRAY", "SOLIDIFY", "SUBSURF", "BEVEL", "ARMATURE"];
+const SUPPORTED_MODIFIERS: &[&str] = &[
+    "MIRROR",
+    "ARRAY",
+    "SOLIDIFY",
+    "SUBSURF",
+    "BEVEL",
+    "ARMATURE",
+    "SIMPLE_DEFORM",
+    "SCREW",
+    "WIREFRAME",
+    "SMOOTH",
+    "CAST",
+    "DISPLACE",
+    "EDGE_SPLIT",
+    "TRIANGULATE",
+    "WELD",
+    "WEIGHTED_NORMAL",
+];
 
 fn expected_skipped_modifiers(meta: &RefMetadata) -> Vec<(&str, &str, &str, usize)> {
     let mut out = Vec::new();
@@ -364,18 +381,27 @@ fn cmd_corpus_test(dir: &Path) -> Result<(), String> {
                     errs.push(format!("expected Partial fidelity, got {:?}", diag.fidelity));
                 }
             }
-            // 09: Now evaluates ProfileCurve + LabelText too; only MetaBlob is unsupported!
+            // 09: Now evaluates ProfileCurve + LabelText + MetaBlob — 0 unsupported object types!
             "09_unsupported_objects_and_lights" => {
                 if diag.stats.triangles <= meta.total_base_triangles {
-                    errs.push("expected curves/text to add triangles beyond base torus".into());
+                    errs.push("expected curves/text/metaball to add triangles beyond base torus".into());
                 }
-                if diag.unsupported_object_types.len() != 1
-                    || diag.unsupported_object_types[0].object_type != "META"
-                {
+                if !diag.unsupported_object_types.is_empty() {
                     errs.push(format!(
-                        "expected exactly 1 unsupported META object, got {:?}",
+                        "expected 0 unsupported object types (MetaBall now supported), got {:?}",
                         diag.unsupported_object_types
                     ));
+                }
+                if diag.fidelity != blend_scene::Fidelity::Full {
+                    errs.push(format!("expected Full fidelity, got {:?}", diag.fidelity));
+                }
+            }
+            "25_m6_geometry_and_modifiers" => {
+                if diag.stats.triangles < 500 {
+                    errs.push(format!("expected >= 500 evaluated triangles, got {}", diag.stats.triangles));
+                }
+                if diag.fidelity != blend_scene::Fidelity::Full {
+                    errs.push(format!("expected Full fidelity, got {:?}", diag.fidelity));
                 }
             }
             // All static M0/M1 mesh fixtures: strict < 1e-4 parity with Blender base geometry

@@ -2,6 +2,7 @@
 
 pub mod anim;
 pub mod curve;
+pub mod extra_geo;
 pub mod extract;
 pub mod ir;
 pub mod material;

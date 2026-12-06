@@ -78,6 +78,11 @@ pub enum ObjectKind {
     Mesh,
     Curve,
     Font,
+    MetaBall,
+    Surface,
+    PointCloud,
+    HairCurves,
+    GreasePencil,
     Armature,
     Camera,
     Light,
@@ -145,6 +150,55 @@ pub enum ModifierSpec {
         object_name: Option<String>,
         use_vertex_groups: bool,
     },
+    SimpleDeform {
+        /// `1` = Twist, `2` = Bend, `3` = Taper, `4` = Stretch.
+        mode: u8,
+        /// `0` = X, `1` = Y, `2` = Z.
+        axis: u8,
+        factor: f32,
+        limit: [f32; 2],
+    },
+    Screw {
+        /// `0` = X, `1` = Y, `2` = Z.
+        axis: u8,
+        steps: usize,
+        iter: usize,
+        angle: f32,
+        screw_ofs: f32,
+    },
+    Wireframe {
+        thickness: f32,
+        replace_original: bool,
+        mat_offset: i16,
+    },
+    Smooth {
+        factor: f32,
+        repeat: usize,
+        axis_x: bool,
+        axis_y: bool,
+        axis_z: bool,
+    },
+    Cast {
+        /// `0` = Sphere, `1` = Cylinder, `2` = Cuboid.
+        cast_type: u8,
+        factor: f32,
+        radius: f32,
+        size: f32,
+    },
+    Displace {
+        strength: f32,
+        midlevel: f32,
+        direction: i32,
+    },
+    EdgeSplit {
+        split_angle_rad: f32,
+        use_angle: bool,
+    },
+    Triangulate,
+    Weld {
+        merge_dist: f32,
+    },
+    WeightedNormal,
     Unsupported {
         modifier_type: String,
     },
@@ -302,6 +356,11 @@ pub struct SceneObject {
     pub mesh_index: Option<usize>,
     pub curve_index: Option<usize>,
     pub font_index: Option<usize>,
+    pub metaball_index: Option<usize>,
+    pub surface_index: Option<usize>,
+    pub pointcloud_index: Option<usize>,
+    pub hair_curves_index: Option<usize>,
+    pub gpencil_index: Option<usize>,
     pub camera_index: Option<usize>,
     pub light_index: Option<usize>,
     /// Per-object material slot overrides (if present, overrides datablock materials).
@@ -361,6 +420,9 @@ pub struct MeshData {
     /// Sparse per-vertex `(group_index, weight)` lists (`MDeformVert`); empty when unweighted.
     #[serde(skip_serializing)]
     pub deform_weights: Vec<Vec<(u32, f32)>>,
+    /// Loose/profile edges (populated for faceless meshes such as `Screw` modifier profiles).
+    #[serde(skip_serializing)]
+    pub edges: Vec<[u32; 2]>,
 }
 
 impl MeshData {
@@ -574,6 +636,89 @@ pub struct LightData {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MetaElemData {
+    /// `0` = Ball, `4` = Tube/Capsule, `5` = Plane, `6` = Ellipsoid, `7` = Cube.
+    pub elem_type: i16,
+    pub negative: bool,
+    pub co: [f32; 3],
+    pub quat: [f32; 4],
+    pub rad: f32,
+    pub stiffness: f32,
+    pub exp: [f32; 3],
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetaBallData {
+    pub name: String,
+    pub threshold: f32,
+    pub wiresize: f32,
+    pub elems: Vec<MetaElemData>,
+    pub materials: Vec<Option<usize>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NurbsSurfacePatch {
+    pub pntsu: usize,
+    pub pntsv: usize,
+    pub orderu: usize,
+    pub orderv: usize,
+    pub cyclic_u: bool,
+    pub cyclic_v: bool,
+    /// Homogeneous control points `[x, y, z, w]` in U-major order (`v * pntsu + u`).
+    pub points: Vec<[f32; 4]>,
+    pub material_slot: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SurfaceData {
+    pub name: String,
+    pub res_u: u16,
+    pub res_v: u16,
+    pub patches: Vec<NurbsSurfacePatch>,
+    pub materials: Vec<Option<usize>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PointCloudData {
+    pub name: String,
+    pub positions: Vec<[f32; 3]>,
+    pub radii: Vec<f32>,
+    pub materials: Vec<Option<usize>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HairCurvesData {
+    pub name: String,
+    pub positions: Vec<[f32; 3]>,
+    pub radii: Vec<f32>,
+    pub curve_offsets: Vec<u32>,
+    pub materials: Vec<Option<usize>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GreasePencilStroke {
+    pub points: Vec<[f32; 3]>,
+    pub radii: Vec<f32>,
+    pub cyclic: bool,
+    pub material_slot: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GreasePencilData {
+    pub name: String,
+    pub strokes: Vec<GreasePencilStroke>,
+    pub materials: Vec<Option<usize>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorldData {
     pub name: String,
     pub color: [f32; 3],
@@ -601,6 +746,11 @@ pub struct SceneIR {
     pub meshes: Vec<MeshData>,
     pub curves: Vec<CurveData>,
     pub fonts: Vec<FontData>,
+    pub metaballs: Vec<MetaBallData>,
+    pub surfaces: Vec<SurfaceData>,
+    pub pointclouds: Vec<PointCloudData>,
+    pub hair_curves: Vec<HairCurvesData>,
+    pub gpencils: Vec<GreasePencilData>,
     pub materials: Vec<MaterialData>,
     pub packed_images: Vec<PackedImageData>,
     pub cameras: Vec<CameraData>,
