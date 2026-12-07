@@ -416,6 +416,44 @@ def build_instanced_lattice_fixture(out_dir):
     save_fixture(out_dir, "34_instanced_lattice", export_glb=False)
 
 
+def build_section_house_fixture(out_dir):
+    """35: a one-room house of closed boxes: slab, walls with a door and window, roof (issue #10)."""
+    clear_scene()
+    concrete = make_pbr_mat("Concrete", (0.7, 0.7, 0.68, 1.0), roughness=0.9)
+    plaster = make_pbr_mat("Plaster", (0.92, 0.9, 0.86, 1.0), roughness=0.8)
+    timber = make_pbr_mat("Timber", (0.62, 0.43, 0.25, 1.0), roughness=0.7)
+
+    def box(name, lo, hi, mat):
+        center = tuple((a + b) / 2 for a, b in zip(lo, hi))
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=center)
+        ob = bpy.context.active_object
+        ob.name = name
+        ob.scale = tuple(b - a for a, b in zip(lo, hi))
+        ob.data.materials.append(mat)
+        return ob
+
+    t, h = 0.25, 3.0  # wall thickness and height; the room is 8 x 6 m on a 0.3 m slab
+    box("Slab", (-4.5, -3.5, -0.3), (4.5, 3.5, 0.0), concrete)
+    box("WallNorth", (-4.0, 2.75, 0.0), (4.0, 3.0, h), plaster)
+    box("WallEast", (3.75, -3.0, 0.0), (4.0, 3.0, h), plaster)
+    box("WallWest", (-4.0, -3.0, 0.0), (-3.75, 3.0, h), plaster)
+    # South wall with a 1 m door and a 2 m window (sill 0.9 m, head 2.1 m)
+    box("WallSouthA", (-4.0, -3.0, 0.0), (-1.5, -2.75, h), plaster)
+    box("WallSouthB", (-0.5, -3.0, 0.0), (1.0, -2.75, h), plaster)
+    box("WallSouthC", (3.0, -3.0, 0.0), (4.0, -2.75, h), plaster)
+    box("DoorHead", (-1.5, -3.0, 2.1), (-0.5, -2.75, h), plaster)
+    box("WindowSill", (1.0, -3.0, 0.0), (3.0, -2.75, 0.9), plaster)
+    box("WindowHead", (1.0, -3.0, 2.1), (3.0, -2.75, h), plaster)
+    box("Partition", (0.5, -0.5, 0.0), (0.6, 2.75, h), plaster)
+    box("Roof", (-4.3, -3.3, h), (4.3, 3.3, h + 0.25), concrete)
+    box("TableTop", (-2.6, 0.4, 0.72), (-1.0, 1.4, 0.76), timber)
+    for i, (x, y) in enumerate([(-2.5, 0.5), (-1.1, 0.5), (-2.5, 1.3), (-1.1, 1.3)]):
+        box(f"TableLeg{i}", (x - 0.03, y - 0.03, 0.0), (x + 0.03, y + 0.03, 0.72), timber)
+
+    add_default_cam_and_light()
+    save_fixture(out_dir, "35_section_house", export_glb=False)
+
+
 def build_all_fixtures(out_dir):
     os.makedirs(out_dir, exist_ok=True)
     tmp_dir = os.path.join(out_dir, "_tmp_assets")
@@ -2080,13 +2118,14 @@ def build_all_fixtures(out_dir):
     build_custom_properties_fixture(out_dir)
     build_shadow_contacts_fixture(out_dir)
     build_instanced_lattice_fixture(out_dir)
+    build_section_house_fixture(out_dir)
 
     shutil.rmtree(tmp_dir, ignore_errors=True)
     # Remove any .blend1 backup files
     for fname in os.listdir(out_dir):
         if fname.endswith(".blend1"):
             os.remove(os.path.join(out_dir, fname))
-    print(f"Generated 34 fixtures in {out_dir}")
+    print(f"Generated 35 fixtures in {out_dir}")
 
 
 if __name__ == "__main__":

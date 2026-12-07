@@ -107,6 +107,16 @@ export interface BlendPickDetail {
   metaKey: boolean;
 }
 
+/**
+ * A section plane in Blender's Z-up world space. It keeps the points with
+ * `dot(normal, p) <= offset`: the normal points at the part cut away. A plan cut 1.2 m above a
+ * floor at z = 0 is `{ normal: [0, 0, 1], offset: 1.2 }`.
+ */
+export interface ClipPlane {
+  normal: [number, number, number];
+  offset: number;
+}
+
 /** Draw calls issued for the last frame. Objects sharing a mesh and material draw as one. */
 export interface RenderStats {
   drawCalls: number;

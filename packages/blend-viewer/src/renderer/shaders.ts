@@ -45,6 +45,52 @@ vec3 bvQuatRotate(vec4 q, vec3 v) {
  * the base colour. aStyleB: x = opacity, y = pick id (draw call index + 1). aHighlight: linear
  * rgb, a = 1 when highlighted.
  */
+/**
+ * Section planes (render space): a fragment with dot(n, p) > w for any plane is cut away. The
+ * instance attribute aStyleB.z is 1 for objects whose cut is filled (see SECTION_FILL_GLSL).
+ */
+const CLIP_GLSL = `
+uniform vec4 uClipPlanes[6];
+uniform int uClipCount;
+bool bvClipped(vec3 p) {
+  for (int i = 0; i < 6; i++) {
+    if (i >= uClipCount) break;
+    if (dot(uClipPlanes[i].xyz, p) > uClipPlanes[i].w) return true;
+  }
+  return false;
+}
+`;
+
+/**
+ * Section fill (needs CLIP_GLSL and uCameraPos). A back face seen through the cut is the inside
+ * of a solid, so it is drawn flat in the fill colour.
+ */
+const SECTION_FILL_GLSL = `
+uniform vec3 uSectionFill; // sRGB
+uniform mat4 uView;
+uniform mat4 uProj;
+// Depth of the cut in front of p (where its view ray enters the kept region), or -1 when no plane
+// lies between the camera and p: a real back face, such as an open surface seen from behind.
+// n is the normal of that plane.
+float bvCutDepth(vec3 p, out vec3 n) {
+  vec3 d = uProj[3][3] > 0.5 ? -vec3(uView[0][2], uView[1][2], uView[2][2]) : normalize(p - uCameraPos);
+  float s = 1e30;
+  n = vec3(0.0);
+  for (int i = 0; i < 6; i++) {
+    if (i >= uClipCount) break;
+    float nd = -dot(uClipPlanes[i].xyz, d);
+    if (nd > 1e-6) {
+      float t = (uClipPlanes[i].w - dot(uClipPlanes[i].xyz, p)) / nd;
+      if (t < s) { s = t; n = uClipPlanes[i].xyz; }
+    }
+  }
+  if (s > 1e29) return -1.0;
+  vec4 c = uProj * uView * vec4(p - d * max(s, 0.0), 1.0);
+  if (c.w <= 0.0 || c.z < -c.w) return -1.0;
+  return min(c.z / c.w * 0.5 + 0.5, 1.0);
+}
+`;
+
 const INSTANCE_ATTRIBS = `layout(location = 6) in mat4 aModel;
 layout(location = 10) in vec4 aStyleColor;
 layout(location = 11) in vec4 aStyleB;
@@ -149,6 +195,7 @@ layout(location = 6) in mat4 aModel;
 uniform mat4 uLightSpaceMat;
 uniform int uSkinned;
 uniform mat4 uBoneMatrices[64];
+out vec3 vWorldPos;
 ${DQS_GLSL_HELPERS}
 void main() {
   vec4 localP = vec4(aPosition, 1.0);
@@ -178,13 +225,19 @@ void main() {
       aWeights.w * uBoneMatrices[j.w];
     localP = skinMat * localP;
   }
-  gl_Position = uLightSpaceMat * aModel * localP;
+  vec4 worldPos = aModel * localP;
+  vWorldPos = worldPos.xyz;
+  gl_Position = uLightSpaceMat * worldPos;
 }
 `;
 
 export const SHADOW_FRAG = `#version 300 es
 precision highp float;
-void main() {}
+in vec3 vWorldPos;
+${CLIP_GLSL}
+void main() {
+  if (bvClipped(vWorldPos)) discard;
+}
 `;
 
 export const SKY_VERT = `#version 300 es
@@ -383,10 +436,20 @@ flat in vec4 vHighlight;
 
 uniform vec3 uCameraPos;
 uniform vec3 uBaseTint;
+${CLIP_GLSL}
+${SECTION_FILL_GLSL}
 
 out vec4 fragColor;
 
 void main() {
+  if (bvClipped(vWorldPos)) discard;
+  vec3 cutN;
+  if (!gl_FrontFacing && vStyleB.z > 0.5 && bvCutDepth(vWorldPos, cutN) >= 0.0) {
+    vec3 fill = uSectionFill;
+    if (vHighlight.a > 0.5) fill = mix(fill, pow(vHighlight.rgb, vec3(1.0 / 2.2)), 0.5);
+    fragColor = vec4(fill, 1.0);
+    return;
+  }
   vec3 vn = normalize(vViewNormal);
   if (!gl_FrontFacing) vn = -vn;
 
@@ -825,6 +888,8 @@ uniform float uEnvMaxMip;
 uniform sampler2D uEnvMap;
 uniform int uOutputLinear;
 uniform int uMatBlended; // material alpha counts; opaque materials ignore texture alpha
+${CLIP_GLSL}
+${SECTION_FILL_GLSL}
 
 uniform int uHasBaseColorTex;
 uniform sampler2D uBaseColorTex;
@@ -848,6 +913,13 @@ out vec4 fragColor;
 ${PBR_SHARED_FUNCTIONS}
 
 void main() {
+  if (bvClipped(vWorldPos)) discard;
+  vec3 cutN;
+  if (!gl_FrontFacing && vStyleB.z > 0.5 && bvCutDepth(vWorldPos, cutN) >= 0.0) {
+    vec3 fill = uOutputLinear != 0 ? pow(uSectionFill, vec3(2.2)) : uSectionFill;
+    fragColor = bvApplyObjectStyle(vec4(fill, 1.0), vHighlight, 1.0);
+    return;
+  }
   vec3 N = normalize(vWorldNormal);
   if (!gl_FrontFacing) N = -N;
   vec3 Ng = N;
@@ -1141,6 +1213,8 @@ uniform float uEnvMaxMip;
 uniform sampler2D uEnvMap;
 uniform int uOutputLinear;
 uniform int uMatBlended; // material alpha counts; opaque materials ignore texture alpha
+${CLIP_GLSL}
+${SECTION_FILL_GLSL}
 
 uniform int uHasBaseColorTex;
 uniform sampler2D uBaseColorTex;
@@ -1166,6 +1240,13 @@ ${GRAPH_HELPERS}
 ${graphGlsl}
 
 void main() {
+  if (bvClipped(vWorldPos)) discard;
+  vec3 cutN;
+  if (!gl_FrontFacing && vStyleB.z > 0.5 && bvCutDepth(vWorldPos, cutN) >= 0.0) {
+    vec3 fill = uOutputLinear != 0 ? pow(uSectionFill, vec3(2.2)) : uSectionFill;
+    fragColor = bvApplyObjectStyle(vec4(fill, 1.0), vHighlight, 1.0);
+    return;
+  }
   vec3 N = normalize(vWorldNormal);
   if (!gl_FrontFacing) N = -N;
   vec3 Ng = N;
@@ -1221,9 +1302,12 @@ export const SILHOUETTE_FRAG = `#version 300 es
 precision highp float;
 
 in vec3 vViewNormal;
+in vec3 vWorldPos;
 out vec4 fragColor;
+${CLIP_GLSL}
 
 void main() {
+  if (bvClipped(vWorldPos)) discard;
   vec3 vn = normalize(vViewNormal);
   if (!gl_FrontFacing) vn = -vn;
   float fresnel = pow(1.0 - max(vn.z, 0.0), 2.5);
@@ -1245,6 +1329,7 @@ uniform int uSkinned;
 uniform mat4 uBoneMatrices[64];
 uniform vec4 uWireColor;
 flat out vec4 vWireColor;
+out vec3 vWorldPos;
 
 void main() {
   vWireColor = aHighlight.a > 0.5 ? vec4(pow(aHighlight.rgb, vec3(1.0 / 2.2)), 1.0)
@@ -1261,7 +1346,9 @@ void main() {
       aWeights.w * uBoneMatrices[j.w];
     localP = skinMat * localP;
   }
-  vec4 clip = uProj * uView * aModel * localP;
+  vec4 worldPos = aModel * localP;
+  vWorldPos = worldPos.xyz;
+  vec4 clip = uProj * uView * worldPos;
   clip.z -= 0.0004 * clip.w;
   gl_Position = clip;
 }
@@ -1271,9 +1358,12 @@ export const WIRE_FRAG = `#version 300 es
 precision highp float;
 
 flat in vec4 vWireColor;
+in vec3 vWorldPos;
 out vec4 fragColor;
+${CLIP_GLSL}
 
 void main() {
+  if (bvClipped(vWorldPos)) discard;
   fragColor = vWireColor;
 }
 `;
@@ -1319,19 +1409,29 @@ export const PICK_FRAG = `#version 300 es
 precision highp float;
 
 in vec3 vWorldNormal;
+in vec3 vWorldPos;
 flat in vec4 vStyleB;
+uniform vec3 uCameraPos;
+${CLIP_GLSL}
+${SECTION_FILL_GLSL}
 
 layout(location = 0) out vec4 outId;
 layout(location = 1) out vec4 outNormal;
 layout(location = 2) out vec4 outDepth;
 
 void main() {
+  if (bvClipped(vWorldPos)) discard;
   uint id = uint(vStyleB.y + 0.5);
   outId = vec4(float(id & 255u), float((id >> 8u) & 255u), float((id >> 16u) & 255u), 255.0) / 255.0;
   vec3 n = normalize(vWorldNormal);
   if (!gl_FrontFacing) n = -n;
+  // A filled cut answers as the cut face: the depth of the cut and the plane's normal.
+  vec3 cutN;
+  float z = !gl_FrontFacing && vStyleB.z > 0.5 ? bvCutDepth(vWorldPos, cutN) : -1.0;
+  if (z >= 0.0) n = cutN;
+  else z = gl_FragCoord.z;
   outNormal = vec4(n * 0.5 + 0.5, 1.0);
-  vec4 enc = fract(gl_FragCoord.z * vec4(1.0, 255.0, 65025.0, 16581375.0));
+  vec4 enc = fract(z * vec4(1.0, 255.0, 65025.0, 16581375.0));
   outDepth = enc - enc.yzww * vec4(vec3(1.0 / 255.0), 0.0);
 }
 `;

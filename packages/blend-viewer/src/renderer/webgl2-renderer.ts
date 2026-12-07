@@ -1,6 +1,7 @@
 import type {
   Aabb,
   CameraPose,
+  ClipPlane,
   ManifestCamera,
   ManifestLight,
   MaterialData,
@@ -156,8 +157,29 @@ const DEFAULT_MAT: MaterialData = {
 };
 
 const SHADOW_SIZE = 2048;
+const MAX_CLIP_PLANES = 6;
+const CLIP_UNIFORMS = ["uClipPlanes", "uClipCount", "uSectionFill"];
+
+/**
+ * Z-up clip planes as the `uClipPlanes` array: render (Y-up) space, unit normals, offsets scaled
+ * to match. Throws RangeError for more than 6 planes or a zero or non-finite plane.
+ */
+export function normalizeClipPlanes(planes: readonly ClipPlane[]): Float32Array {
+  if (planes.length > MAX_CLIP_PLANES) throw new RangeError(`At most ${MAX_CLIP_PLANES} clip planes`);
+  const out = new Float32Array(MAX_CLIP_PLANES * 4);
+  planes.forEach((plane, i) => {
+    const n = zupToYup(plane.normal);
+    const len = Math.hypot(n[0], n[1], n[2]);
+    if (!(len > 0) || !Number.isFinite(len) || !Number.isFinite(plane.offset)) {
+      throw new RangeError("A clip plane needs a finite, non-zero normal and a finite offset");
+    }
+    out.set([n[0] / len, n[1] / len, n[2] / len, plane.offset / len], i * 4);
+  });
+  return out;
+}
 
 const PBR_UNIFORMS = [
+  ...CLIP_UNIFORMS,
   "uView",
   "uProj",
   "uLightSpaceMat0",
@@ -236,6 +258,11 @@ export class WebGL2Renderer {
   private pickFbo: WebGLFramebuffer | null = null;
   private pickRbos: WebGLRenderbuffer[] = [];
   private styles = new Map<number, ResolvedStyle>();
+  /** Section planes in render (Y-up) space: xyz unit normal, w offset; dot(n, p) > w is cut. */
+  private clipPlanes: Float32Array = new Float32Array(MAX_CLIP_PLANES * 4);
+  private clipCount = 0;
+  /** sRGB colour of cut faces, or null for hollow cuts. */
+  private sectionFill: Vec3 | null = null;
   private drawCount = 0;
   private stats: RenderStats = { drawCalls: 0, shadowDrawCalls: 0 };
   private readonly graphProgs = new Map<string, ProgramBundle | null>();
@@ -356,12 +383,14 @@ export class WebGL2Renderer {
       "uBoneMatrices",
       "uCameraPos",
       "uBaseTint",
+      ...CLIP_UNIFORMS,
     ]);
     this.pbrProg = compileProgram(gl, MESH_VERT, PBR_FRAG, PBR_UNIFORMS);
     this.shadowProg = compileProgram(gl, SHADOW_VERT, SHADOW_FRAG, [
       "uLightSpaceMat",
       "uSkinned",
       "uBoneMatrices",
+      ...CLIP_UNIFORMS,
     ]);
     this.skyProg = compileProgram(gl, SKY_VERT, SKY_FRAG, [
       "uInvViewProj",
@@ -393,6 +422,7 @@ export class WebGL2Renderer {
       "uLocalSize",
       "uSkinned",
       "uBoneMatrices",
+      ...CLIP_UNIFORMS,
     ]);
     this.wireProg = compileProgram(gl, WIRE_VERT, WIRE_FRAG, [
       "uView",
@@ -400,6 +430,7 @@ export class WebGL2Renderer {
       "uSkinned",
       "uBoneMatrices",
       "uWireColor",
+      ...CLIP_UNIFORMS,
     ]);
     this.pickProg = compileProgram(gl, MESH_VERT, PICK_FRAG, [
       "uView",
@@ -408,6 +439,8 @@ export class WebGL2Renderer {
       "uLocalSize",
       "uSkinned",
       "uBoneMatrices",
+      "uCameraPos",
+      ...CLIP_UNIFORMS,
     ]);
     this.instanceVbo = gl.createBuffer()!;
     this.gridProg = compileProgram(gl, GRID_VERT, GRID_FRAG, [
@@ -1583,6 +1616,7 @@ export class WebGL2Renderer {
     gl.disable(gl.BLEND);
     gl.disable(gl.CULL_FACE);
     gl.useProgram(this.shadowProg.program);
+    this.setClipUniforms(this.shadowProg);
 
     for (let slot = 0; slot < chosen.length; slot++) {
       const fbo = this.shadowFbos[slot];
@@ -1928,7 +1962,7 @@ export class WebGL2Renderer {
       data[o + 19] = c ? 1 : 0;
       data[o + 20] = st?.opacity ?? 1;
       data[o + 21] = dc.id + 1;
-      data[o + 22] = 0;
+      data[o + 22] = this.fillsCut(dc) ? 1 : 0;
       data[o + 23] = 0;
       data[o + 24] = h ? h[0] : 0;
       data[o + 25] = h ? h[1] : 0;
@@ -2003,6 +2037,62 @@ export class WebGL2Renderer {
     this.dirty = true;
   }
 
+  /**
+   * Section planes in Blender's Z-up world space, at most 6. A plane keeps the points with
+   * dot(normal, p) <= offset (the normal points at the part cut away); with several planes only
+   * what all of them keep is drawn. An empty list removes the cut.
+   */
+  setClipPlanes(planes: readonly ClipPlane[]): void {
+    this.clipPlanes = normalizeClipPlanes(planes);
+    this.clipCount = planes.length;
+    this.dirty = true;
+  }
+
+  /** Colour (sRGB, 0..1) for the faces cut by the clip planes, or null to leave cuts hollow. */
+  setSectionFill(color: readonly [number, number, number] | null): void {
+    this.sectionFill = color ? [color[0], color[1], color[2]] : null;
+    this.dirty = true;
+  }
+
+  private fillOn(): boolean {
+    return this.sectionFill !== null && this.clipCount > 0 && this.shading !== "wireframe";
+  }
+
+  /** Whether this object's cut is filled: opaque and not faded, in clay or material shading. */
+  private fillsCut(dc: GpuDrawCall): boolean {
+    if (!this.fillOn() || this.opacityOf(dc) < 0.999) return false;
+    return this.shading !== "material" || !WebGL2Renderer.materialBlended(this.materialOf(dc));
+  }
+
+  /**
+   * With a filled cut, front faces draw first and back faces (the fill) second, pulled slightly
+   * toward the camera: the fill of a wall then beats the slab top it stands on, coplanar with its
+   * bottom face. Without a fill both sides draw in one pass, as always.
+   */
+  private drawFilling(filled: boolean, draw: () => void): void {
+    if (!filled) {
+      draw();
+      return;
+    }
+    const gl = this.gl;
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.BACK);
+    draw();
+    gl.cullFace(gl.FRONT);
+    gl.enable(gl.POLYGON_OFFSET_FILL);
+    gl.polygonOffset(-1, -1);
+    draw();
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+    gl.disable(gl.CULL_FACE);
+  }
+
+  private setClipUniforms(prog: ProgramBundle): void {
+    const gl = this.gl;
+    gl.uniform4fv(prog.uniforms["uClipPlanes"], this.clipPlanes);
+    gl.uniform1i(prog.uniforms["uClipCount"], this.clipCount);
+    gl.uniform3fv(prog.uniforms["uSectionFill"], this.sectionFill ?? [0, 0, 0]);
+  }
+
   /** Draw calls issued for the last frame: the main pass, and the shadow maps. */
   getRenderStats(): RenderStats {
     return { ...this.stats };
@@ -2051,10 +2141,13 @@ export class WebGL2Renderer {
     gl.useProgram(this.pickProg.program);
     gl.uniformMatrix4fv(this.pickProg.uniforms["uView"], false, view);
     gl.uniformMatrix4fv(this.pickProg.uniforms["uProj"], false, mat4Mul(zoom, proj));
+    gl.uniform3fv(this.pickProg.uniforms["uCameraPos"], eye);
+    this.setClipUniforms(this.pickProg);
+    const fill = this.fillOn();
     for (const b of batches) {
       gl.frontFace(b.dc.negativeScale ? gl.CW : gl.CCW);
       this.uploadSkinUniforms(this.pickProg, b.dc);
-      this.drawBatch(b);
+      this.drawFilling(fill, () => this.drawBatch(b));
     }
     const out = new Uint8Array(12);
     for (let i = 0; i < 3; i++) {
@@ -2129,13 +2222,15 @@ export class WebGL2Renderer {
     gl.uniformMatrix4fv(this.clayProg.uniforms["uProj"], false, proj);
     gl.uniform3fv(this.clayProg.uniforms["uCameraPos"], eye);
     gl.uniform3f(this.clayProg.uniforms["uBaseTint"], 0.84, 0.80, 0.76);
+    this.setClipUniforms(this.clayProg);
+    const fill = this.fillOn();
 
     const batches = this.uploadBatches(this.sortedItems(eye, () => DEFAULT_MAT, (dc) => this.opacityOf(dc) < 0.999));
     for (const b of batches) {
       this.setBlend(b.blend);
       gl.frontFace(b.dc.negativeScale ? gl.CW : gl.CCW);
       this.uploadSkinUniforms(this.clayProg, b.dc);
-      this.drawBatch(b);
+      this.drawFilling(fill && !b.blend, () => this.drawBatch(b));
     }
     this.setBlend(false);
     gl.bindVertexArray(null);
@@ -2241,6 +2336,7 @@ export class WebGL2Renderer {
       )
     );
 
+    const fill = this.fillOn();
     const drawOne = (b: DrawBatch) => {
       const { dc, mat } = b;
       const prog = this.getGraphProgram(mat);
@@ -2270,6 +2366,7 @@ export class WebGL2Renderer {
         gl.uniform4fv(prog.uniforms["uLightColorEnergy"], colEnergy);
         gl.uniform4fv(prog.uniforms["uLightSpotDirCos"], spotDirCos);
         gl.uniform1fv(prog.uniforms["uLightSpotInner"], spotInner);
+        this.setClipUniforms(prog);
       }
 
       gl.frontFace(dc.negativeScale ? gl.CW : gl.CCW);
@@ -2312,7 +2409,7 @@ export class WebGL2Renderer {
         }
       }
 
-      this.drawBatch(b);
+      this.drawFilling(fill && !b.blend, () => this.drawBatch(b));
     };
 
     // Opaque batches first, then transparent ones back to front
@@ -2333,6 +2430,7 @@ export class WebGL2Renderer {
     gl.useProgram(this.silhouetteProg.program);
     gl.uniformMatrix4fv(this.silhouetteProg.uniforms["uView"], false, view);
     gl.uniformMatrix4fv(this.silhouetteProg.uniforms["uProj"], false, proj);
+    this.setClipUniforms(this.silhouetteProg);
 
     // Ghosted objects (style opacity < 1) draw faded wires and no silhouette, so they hide nothing.
     const items: DrawItem[] = [];
@@ -2354,6 +2452,7 @@ export class WebGL2Renderer {
     gl.uniformMatrix4fv(this.wireProg.uniforms["uView"], false, view);
     gl.uniformMatrix4fv(this.wireProg.uniforms["uProj"], false, proj);
     gl.uniform4f(this.wireProg.uniforms["uWireColor"], 0.96, 0.62, 0.24, 0.92);
+    this.setClipUniforms(this.wireProg);
 
     for (const b of batches) {
       this.uploadSkinUniforms(this.wireProg, b.dc);

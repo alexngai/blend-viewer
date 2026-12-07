@@ -228,6 +228,10 @@ viewer.bakeProvider = new HttpBakeProvider({
 | `setObjectStyles` | `(entries: Iterable<[number, ObjectStyle \| null]>) => void` | Several styles in one call and one redraw (a `Map` works). |
 | `clearObjectStyles` | `() => void` | Removes every style. |
 | `pick` | `(clientX: number, clientY: number, options?: { pickThrough?: number }) => PickResult \| null` | The visible object under a point in client pixels: `{ objectIndex, objectName, drawCallIndex, point, normal, distance }`, Z-up. `pickThrough` skips objects less opaque than it (glass, ghosted objects). |
+| `setClipPlanes` | `(planes: ClipPlane[] \| null) => void` | Section planes in Z-up world space, at most 6: `{ normal, offset }` keeps `dot(normal, p) <= offset` (the normal points at the part cut away). Applies in every shading mode, to shadows and to `pick`. Kept across loads. |
+| `setClipBox` | `(min: [x, y, z], max: [x, y, z]) => void` | Keeps only what is inside a Z-up box (6 planes). |
+| `clearClipPlanes` | `() => void` | Removes the cut. |
+| `setSectionFill` | `(color: [r, g, b] \| null) => void` | Fills cut faces in a flat sRGB colour (poché), or `null` for hollow cuts (default). Assumes closed meshes that don't overlap: an open surface seen from behind through a cut also takes the fill, and overlapping solids show their inner faces in the cut. Tone-mapped in material shading. |
 | `getRenderStats` | `() => RenderStats \| null` | `{ drawCalls, shadowDrawCalls }` for the last frame. Objects that share a mesh and material draw as one instanced call. |
 | `setToneMapping` | `(mode: ToneMappingMode) => void` | Sets HDR tone-mapping curve. |
 | `setBloomEnabled` | `(enabled: boolean) => void` | Toggles HDR Bloom post-processing. |

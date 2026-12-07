@@ -87,6 +87,13 @@ viewer.addEventListener("blend-pick", (ev) => {
   const { result, shiftKey } = ev.detail; // result: { objectIndex, objectName, drawCallIndex, point, normal, distance } | null
 });
 
+// Section planes (Z-up, at most 6): each keeps dot(normal, p) <= offset, so the normal points at
+// the part cut away. Cuts apply in every shading mode, to shadows and to pick().
+viewer.setClipPlanes([{ normal: [0, 0, 1], offset: 1.2 }]); // plan cut 1.2 m above z = 0
+viewer.setSectionFill([0.12, 0.12, 0.13]);                  // solid cut faces (poché); null = hollow
+viewer.setClipBox([-5, -5, 0], [5, 0, 3]);                  // cut-away view: keep what is inside
+viewer.clearClipPlanes();
+
 // Objects sharing a mesh and material (linked duplicates, collection instances) draw as one instanced call
 console.log(viewer.getRenderStats()); // { drawCalls, shadowDrawCalls }
 
