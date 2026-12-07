@@ -33,6 +33,7 @@ export interface BlendViewerEventMap {
  * - `tone-mapping`: `"agx"` (default) | `"aces"` | `"filmic"` | `"standard"`
  * - `bloom`: `"true"` (default) | `"false"`
  * - `controls`: `"visible"` (default) | `"hidden"`
+ * - `grid`: `"visible"` (default) | `"hidden"`
  * - `auto-bake`: if present, automatically invokes `bakeProvider.bake(...)` when `shouldBake` is true
  */
 const BaseElement: typeof HTMLElement =
@@ -51,6 +52,7 @@ export class BlendViewerElement extends BaseElement {
     "tone-mapping",
     "bloom",
     "controls",
+    "grid",
     "auto-bake",
   ];
 
@@ -156,6 +158,14 @@ export class BlendViewerElement extends BaseElement {
   }
   set controls(val: "visible" | "hidden") {
     this.setAttribute("controls", val);
+  }
+
+  /** Ground grid visibility (`"visible"` | `"hidden"`), also in `screenshot()`. */
+  get grid(): "visible" | "hidden" {
+    return this.getAttribute("grid")?.toLowerCase() === "hidden" ? "hidden" : "visible";
+  }
+  set grid(val: "visible" | "hidden") {
+    this.setAttribute("grid", val);
   }
 
   /** Optional `BakeProvider` for server-side headless-Blender `.glb` fallback. */
@@ -451,6 +461,7 @@ export class BlendViewerElement extends BaseElement {
       r.setToneMapping(post.toneMapping);
       r.setBloomEnabled(post.bloomEnabled);
     }
+    r.setGridVisible(this.grid === "visible");
     this.syncPostUi();
     this.updateTimelineUi();
   }
@@ -599,6 +610,7 @@ export class BlendViewerElement extends BaseElement {
 
     const controlsAttr = (this.getAttribute("controls") || "visible").toLowerCase();
     this.rootEl.classList.toggle("bv-no-controls", controlsAttr === "hidden");
+    this.renderer?.setGridVisible(this.grid === "visible");
 
     const toneAttr = this.getAttribute("tone-mapping")?.toLowerCase();
     if (toneAttr === "agx" || toneAttr === "aces" || toneAttr === "filmic" || toneAttr === "standard") {

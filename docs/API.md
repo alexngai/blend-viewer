@@ -65,6 +65,7 @@ viewer.setBloomEnabled(true);
 
 // Hide built-in HUD overlay for custom chrome or clean thumbnails
 viewer.controls = "hidden";
+viewer.grid = "hidden"; // no ground grid, in the viewport and in screenshot()
 
 // Capture a PNG or JPEG screenshot
 const png = await viewer.screenshot("image/png");
