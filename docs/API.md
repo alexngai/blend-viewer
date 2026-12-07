@@ -13,7 +13,7 @@ This document covers the complete public TypeScript API, data structures, entry 
 | `blend-viewer` | Registers the `<blend-viewer>` custom element and exports all classes, helpers, and TypeScript types. | Yes (safe no-op if `customElements` is undefined) |
 | `blend-viewer/engine` | Side-effect-free headless WASM engine, glTF session loader (`loadGlb`), animation evaluator, driver evaluator, Radiance `.hdr` decoder, and `.glb` parser. | No (Node.js, Deno, Bun, Web Workers, SSR) |
 | `blend-viewer/bake-http` | `HttpBakeProvider` for optional server-side headless-Blender `.glb` fallback. | No |
-| `blend-viewer/wasm` | Direct path to `wasm/blend_wasm.wasm` (`259 KB` gzipped, zero imports). | — |
+| `blend-viewer/wasm` | Direct path to `wasm/blend_wasm.wasm` (`271 KB` gzipped, zero imports). | — |
 
 ---
 

@@ -1,6 +1,6 @@
 {
   "name": "blend-viewer",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Embeddable pure-Rust/WASM + WebGL2 <blend-viewer> Web Component and headless .blend parser for Blender 2.8–5.x files",
   "license": "MIT OR Apache-2.0",
   "type": "module",

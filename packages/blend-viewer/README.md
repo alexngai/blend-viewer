@@ -21,7 +21,7 @@ Screenshots of `<blend-viewer>` rendering `.blend` files in the browser. More in
 
 ## Highlights
 
-- **Tiny, zero-dependency embed:** `259 KB` gzipped zero-import Rust WASM + `40 KB` gzipped custom WebGL2 renderer & Shadow DOM Web Component (`~299 KB` total).
+- **Tiny, zero-dependency embed:** `271 KB` gzipped zero-import Rust WASM + `54 KB` gzipped custom WebGL2 renderer & Shadow DOM Web Component (`~325 KB` total).
 - **All `.blend` formats & eras:** Uncompressed, Gzip, and Zstd; Format v0 (Blender ≤ 4.5, LE/BE) and Format v1 (Blender 5.0+); all 3 mesh storage eras (`AttributeStorage`, `CustomData`, `MVert`/`MPoly`/`MLoop`).
 - **Rich Geometry & 30+ Modifiers:** Meshes (N-gon ear-clipping), Collection Instances, Bezier/Poly/NURBS Curves & 3D Text, MetaBalls, NURBS Surfaces, Point Clouds, Hair Curves, Grease Pencil (legacy & v3), Volumes, Lattices, 30 clean-room modifiers, a 17-op **Geometry Nodes** evaluator, and baked **Cloth / Soft Body** `PointCache` playback.
 - **PBR Shading, Lighting & Post-Processing:** `bNodeTree` → GLSL ES 3.0 transpiler (Principled BSDF, Clearcoat, Glass/Transmission, SSS, Sheen, Volumes, Nishita Sky, procedural Noise/Voronoi/Wave/Brick/Magic/Checker/Gradient, Bump/NormalMap), Dual `1024×1024` PCF Shadow Maps, clean-room Radiance `.hdr` (RGBE) mipmapped IBL & Skybox, quarter-res HDR Bloom, and **AgX / ACES / Filmic / Standard** tone mapping.
