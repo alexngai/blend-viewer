@@ -53,8 +53,6 @@ uniform mat4 uModel;
 uniform mat4 uView;
 uniform mat4 uProj;
 uniform mat3 uNormalMat;
-uniform mat4 uLightSpaceMat0;
-uniform mat4 uLightSpaceMat1;
 uniform vec3 uLocalMin;
 uniform vec3 uLocalSize;
 uniform int uSkinned;
@@ -68,8 +66,6 @@ out vec3 vLocalPos;
 out vec3 vGeneratedPos;
 out vec3 vLocalNormal;
 out vec4 vColor;
-out vec4 vLightSpacePos0;
-out vec4 vLightSpacePos1;
 ${DQS_GLSL_HELPERS}
 void main() {
   vec4 localP = vec4(aPosition, 1.0);
@@ -115,8 +111,6 @@ void main() {
 
   vec4 worldPos = uModel * localP;
   vWorldPos = worldPos.xyz;
-  vLightSpacePos0 = uLightSpaceMat0 * worldPos;
-  vLightSpacePos1 = uLightSpaceMat1 * worldPos;
   vec3 wn = normalize(uNormalMat * localN);
   vWorldNormal = wn;
   vViewNormal = normalize(mat3(uView) * wn);
@@ -433,24 +427,35 @@ float bv_fresnel(vec3 N, vec3 V, float ior) {
   return f0 + (1.0 - f0) * pow(1.0 - cosT, 5.0);
 }
 
-// 3x3 PCF soft directional shadow lookup
-float sampleShadowPcf(sampler2D shadowMap, vec4 lightSpacePos, float ndl, int hasShadow) {
-  if (hasShadow == 0) return 1.0;
-  vec3 proj = lightSpacePos.xyz / max(lightSpacePos.w, 1e-5);
-  proj = proj * 0.5 + 0.5;
+// Shadow lookup: 2x2 hardware-filtered (bilinear) PCF taps, a smooth 3x3-texel tent. params: (texel size in world units, 1 / depth range), zero for
+// perspective lights. geomN is the surface normal before normal mapping, facing the viewer.
+float sampleShadowPcf(sampler2DShadow shadowMap, mat4 lightMat, vec4 params, vec3 worldPos, vec3 geomN, vec3 L) {
+  float nl = dot(geomN, L);
+  float ndl = clamp(nl, 0.0, 1.0);
+  vec3 p = worldPos;
+  float bias;
+  if (params.x > 0.0) {
+    // Orthographic (sun, studio key): offset toward the lit side of the surface by 2.5 texels x
+    // sin(angle to the light), which clears the depth slope across the PCF footprint, plus half a
+    // texel of depth. Both scale with the texel, so a 120 mm stick or a course resting on a course
+    // still shadows. (Toward the lit side keeps thin surfaces lit from behind, for translucency.)
+    p += geomN * (sign(nl) * params.x * 2.5 * sqrt(1.0 - min(nl * nl, 1.0)));
+    bias = params.x * 0.5 * params.y;
+  } else {
+    bias = max(0.004 * (1.0 - ndl), 0.0012);
+  }
+  vec4 ls = lightMat * vec4(p, 1.0);
+  vec3 proj = ls.xyz / max(ls.w, 1e-5) * 0.5 + 0.5;
   if (proj.z > 1.0 || proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0) {
     return 1.0;
   }
-  float bias = max(0.004 * (1.0 - ndl), 0.0012);
-  vec2 texel = 1.0 / vec2(textureSize(shadowMap, 0));
-  float lit = 0.0;
-  for (int x = -1; x <= 1; x++) {
-    for (int y = -1; y <= 1; y++) {
-      float depth = texture(shadowMap, proj.xy + vec2(float(x), float(y)) * texel).r;
-      lit += (proj.z - bias <= depth) ? 1.0 : 0.0;
-    }
-  }
-  return mix(0.20, 1.0, lit / 9.0);
+  vec2 texel = 0.5 / vec2(textureSize(shadowMap, 0));
+  float z = proj.z - bias;
+  float lit = texture(shadowMap, vec3(proj.xy + vec2(-texel.x, -texel.y), z))
+    + texture(shadowMap, vec3(proj.xy + vec2(texel.x, -texel.y), z))
+    + texture(shadowMap, vec3(proj.xy + vec2(-texel.x, texel.y), z))
+    + texture(shadowMap, vec3(proj.xy + vec2(texel.x, texel.y), z));
+  return mix(0.20, 1.0, lit * 0.25);
 }
 
 vec3 sampleStudioEnv(vec3 dir, float roughness, vec3 worldTint) {
@@ -541,10 +546,9 @@ vec4 shadePbrSurface(
   vec3 worldTint,
   int shadowLightIdx0,
   int shadowLightIdx1,
-  sampler2D shadowMap0,
-  sampler2D shadowMap1,
-  vec4 lightSpacePos0,
-  vec4 lightSpacePos1,
+  sampler2DShadow shadowMap0,
+  sampler2DShadow shadowMap1,
+  vec3 geomN,
   int lightCount,
   vec4 lightPosDir[4],
   vec4 lightColorEnergy[4],
@@ -633,7 +637,7 @@ vec4 shadePbrSurface(
       coatSpec = vec3(coatWeight * (cD * cG * cF) / max(4.0 * ndv * ndl, 0.001));
     }
     float sh = (lightCount == 0 && shadowLightIdx0 == -2)
-      ? sampleShadowPcf(shadowMap0, lightSpacePos0, ndl, 1)
+      ? sampleShadowPcf(shadowMap0, uLightSpaceMat0, uShadowParams0, worldPos, geomN, studioL)
       : 1.0;
     float studioScale = (lightCount == 0) ? 1.0 : 0.35;
     Lo += (diffTerm + (spec + coatSpec) * ndl) * vec3(1.55, 1.50, 1.44) * studioScale * sh;
@@ -673,9 +677,9 @@ vec4 shadePbrSurface(
     float ndl = max(rawNdl, 0.0);
     float sh = 1.0;
     if (i == shadowLightIdx0) {
-      sh = sampleShadowPcf(shadowMap0, lightSpacePos0, ndl, 1);
+      sh = sampleShadowPcf(shadowMap0, uLightSpaceMat0, uShadowParams0, worldPos, geomN, L);
     } else if (i == shadowLightIdx1) {
-      sh = sampleShadowPcf(shadowMap1, lightSpacePos1, ndl, 1);
+      sh = sampleShadowPcf(shadowMap1, uLightSpaceMat1, uShadowParams1, worldPos, geomN, L);
     }
 
     vec3 H = normalize(V + L);
@@ -744,14 +748,17 @@ vec4 shadePbrSurface(
 
 export const PBR_FRAG = `#version 300 es
 precision highp float;
+precision highp sampler2DShadow;
 
 in vec3 vWorldPos;
 in vec3 vWorldNormal;
 in vec3 vViewNormal;
 in vec2 vUv;
 in vec4 vColor;
-in vec4 vLightSpacePos0;
-in vec4 vLightSpacePos1;
+uniform mat4 uLightSpaceMat0;
+uniform mat4 uLightSpaceMat1;
+uniform vec4 uShadowParams0;
+uniform vec4 uShadowParams1;
 
 uniform vec3 uCameraPos;
 uniform vec4 uBaseColor;
@@ -774,8 +781,8 @@ uniform float uVolumeAnisotropy;
 uniform vec3 uWorldColor;
 uniform int uShadowLightIdx0;
 uniform int uShadowLightIdx1;
-uniform sampler2D uShadowMap0;
-uniform sampler2D uShadowMap1;
+uniform sampler2DShadow uShadowMap0;
+uniform sampler2DShadow uShadowMap1;
 uniform int uHasEnvMap;
 uniform int uEnvIsHdr;
 uniform float uEnvStrength;
@@ -807,6 +814,7 @@ ${PBR_SHARED_FUNCTIONS}
 void main() {
   vec3 N = normalize(vWorldNormal);
   if (!gl_FrontFacing) N = -N;
+  vec3 Ng = N;
 
   vec2 texUv = vec2(vUv.x, 1.0 - vUv.y);
   if (uHasNormalTex != 0) {
@@ -844,7 +852,7 @@ void main() {
 
   fragColor = shadePbrSurface(
     s, vWorldPos, uCameraPos, uWorldColor,
-    uShadowLightIdx0, uShadowLightIdx1, uShadowMap0, uShadowMap1, vLightSpacePos0, vLightSpacePos1,
+    uShadowLightIdx0, uShadowLightIdx1, uShadowMap0, uShadowMap1, Ng,
     uLightCount, uLightPosDir, uLightColorEnergy, uLightSpotDirCos, uLightSpotInner
   );
 }
@@ -1047,6 +1055,7 @@ export function buildGraphPbrFragmentShader(graphGlsl: string, texCount: number)
   }
   return `#version 300 es
 precision highp float;
+precision highp sampler2DShadow;
 
 in vec3 vWorldPos;
 in vec3 vWorldNormal;
@@ -1056,8 +1065,10 @@ in vec3 vLocalPos;
 in vec3 vGeneratedPos;
 in vec3 vLocalNormal;
 in vec4 vColor;
-in vec4 vLightSpacePos0;
-in vec4 vLightSpacePos1;
+uniform mat4 uLightSpaceMat0;
+uniform mat4 uLightSpaceMat1;
+uniform vec4 uShadowParams0;
+uniform vec4 uShadowParams1;
 
 uniform vec3 uCameraPos;
 uniform vec4 uBaseColor;
@@ -1080,8 +1091,8 @@ uniform float uVolumeAnisotropy;
 uniform vec3 uWorldColor;
 uniform int uShadowLightIdx0;
 uniform int uShadowLightIdx1;
-uniform sampler2D uShadowMap0;
-uniform sampler2D uShadowMap1;
+uniform sampler2DShadow uShadowMap0;
+uniform sampler2DShadow uShadowMap1;
 uniform int uHasEnvMap;
 uniform int uEnvIsHdr;
 uniform float uEnvStrength;
@@ -1115,6 +1126,7 @@ ${graphGlsl}
 void main() {
   vec3 N = normalize(vWorldNormal);
   if (!gl_FrontFacing) N = -N;
+  vec3 Ng = N;
 
   vec2 texUv = vec2(vUv.x, 1.0 - vUv.y);
   if (uHasNormalTex != 0) {
@@ -1154,7 +1166,7 @@ void main() {
 
   fragColor = shadePbrSurface(
     s, vWorldPos, uCameraPos, uWorldColor,
-    uShadowLightIdx0, uShadowLightIdx1, uShadowMap0, uShadowMap1, vLightSpacePos0, vLightSpacePos1,
+    uShadowLightIdx0, uShadowLightIdx1, uShadowMap0, uShadowMap1, Ng,
     uLightCount, uLightPosDir, uLightColorEnergy, uLightSpotDirCos, uLightSpotInner
   );
 }

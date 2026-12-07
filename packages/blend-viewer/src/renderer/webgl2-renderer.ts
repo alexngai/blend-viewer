@@ -102,7 +102,7 @@ const DEFAULT_MAT: MaterialData = {
   alphaTexture: null,
 };
 
-const SHADOW_SIZE = 1024;
+const SHADOW_SIZE = 2048;
 
 const PBR_UNIFORMS = [
   "uModel",
@@ -111,6 +111,8 @@ const PBR_UNIFORMS = [
   "uNormalMat",
   "uLightSpaceMat0",
   "uLightSpaceMat1",
+  "uShadowParams0",
+  "uShadowParams1",
   "uLocalMin",
   "uLocalSize",
   "uSkinned",
@@ -183,6 +185,8 @@ export class WebGL2Renderer {
     new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
   ];
   private shadowLightIdxs: [number, number] = [-1, -1];
+  /** Per slot: (texel size in world units, 1 / depth range); zero for perspective lights. */
+  private shadowParams: [Float32Array, Float32Array] = [new Float32Array(4), new Float32Array(4)];
 
   // Offscreen HDR + quarter-res Bloom FBO pipeline
   private readonly hasHdrFboSupport: boolean;
@@ -646,6 +650,18 @@ export class WebGL2Renderer {
     for (let i = 0; i < parsed.primitives.length; i++) {
       const prim = parsed.primitives[i];
       totalTris += Math.floor(prim.indices.length / 3);
+      const lo: [number, number, number] = [Infinity, Infinity, Infinity];
+      const hi: [number, number, number] = [-Infinity, -Infinity, -Infinity];
+      for (let v = 0; v + 2 < prim.positions.length; v += 3) {
+        for (let k = 0; k < 3; k++) {
+          lo[k] = Math.min(lo[k], prim.positions[v + k]);
+          hi[k] = Math.max(hi[k], prim.positions[v + k]);
+        }
+      }
+      if (!(lo[0] <= hi[0])) {
+        lo.fill(0);
+        hi.fill(0);
+      }
       this.drawCalls.push(
         this.uploadPrimitive(
           gl,
@@ -656,8 +672,8 @@ export class WebGL2Renderer {
           prim.negativeScale,
           prim.materialIndex,
           null,
-          [0, 0, 0],
-          [1, 1, 1],
+          lo,
+          [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]],
           prim.positions,
           prim.normals,
           prim.uvs,
@@ -843,8 +859,7 @@ export class WebGL2Renderer {
   /** Bounds of the visible draw calls (Y-up), cached until visibility or transforms change. */
   private visibleBounds(): Aabb | null {
     if (this.visibleBoundsCache === undefined) {
-      // A baked `.glb` carries no per-draw bounds: fall back to the file's.
-      this.visibleBoundsCache = this.session ? this.boundsOf((dc) => dc.visible) : this.sceneBounds;
+      this.visibleBoundsCache = this.boundsOf((dc) => dc.visible);
     }
     return this.visibleBoundsCache;
   }
@@ -1029,8 +1044,11 @@ export class WebGL2Renderer {
         gl.UNSIGNED_INT,
         null
       );
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      // Compare mode + LINEAR: each lookup is a bilinear-filtered depth test (hardware PCF).
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
@@ -1450,26 +1468,20 @@ export class WebGL2Renderer {
 
     // Pick up to 2 shadow-casting lights (prioritize Sun & Spot, then Point/Area, else studio key)
     const count = Math.min(this.lights.length, 4);
-    const chosen: Array<{ lightIdx: number; mat: Float32Array }> = [];
+    const chosen: Array<{ lightIdx: number; mat: Float32Array; texel?: number; depthRange?: number }> = [];
+    const box = bounds ?? { min: [-4, -3.5, -4], max: [4, 4.5, 4] };
+    // Skinning and shape keys move vertices outside their rest-pose boxes: leave room for that.
+    const slack = this.drawCalls.some((dc) => dc.visible && (dc.skinArmatureObjectIndex !== null || dc.morphTargets))
+      ? 0.25
+      : 0;
     if (count === 0) {
-      const lx = 0.52, ly = 0.78, lz = 0.45;
-      const llen = Math.hypot(lx, ly, lz);
-      const eye: Vec3 = [cx + (lx / llen) * radius * 2.5, cy + (ly / llen) * radius * 2.5, cz + (lz / llen) * radius * 2.5];
-      const lView = mat4LookAt(eye, [cx, cy, cz], [0, 1, 0]);
-      const lProj = mat4Ortho(-radius, radius, -radius, radius, 0.1, radius * 6.0);
-      chosen.push({ lightIdx: -2, mat: mat4Mul(lProj, lView) });
+      chosen.push({ lightIdx: -2, ...fitOrthoLight([0.52, 0.78, 0.45], box, slack) });
     } else {
       for (let i = 0; i < count && chosen.length < 2; i++) {
         const l = this.lights[i];
         const m = l.matrixWorld;
         if (l.kind === "sun") {
-          const lx = m[8], ly = m[9], lz = m[10];
-          const llen = Math.hypot(lx, ly, lz) || 1;
-          const eye: Vec3 = [cx + (lx / llen) * radius * 2.5, cy + (ly / llen) * radius * 2.5, cz + (lz / llen) * radius * 2.5];
-          const up: Vec3 = Math.abs(ly / llen) > 0.96 ? [0, 0, 1] : [0, 1, 0];
-          const lView = mat4LookAt(eye, [cx, cy, cz], up);
-          const lProj = mat4Ortho(-radius, radius, -radius, radius, 0.1, radius * 6.0);
-          chosen.push({ lightIdx: i, mat: mat4Mul(lProj, lView) });
+          chosen.push({ lightIdx: i, ...fitOrthoLight([m[8], m[9], m[10]], box, slack) });
         } else if (l.kind === "spot") {
           const eye: Vec3 = [m[12], m[13], m[14]];
           const fwd: Vec3 = [-m[8], -m[9], -m[10]];
@@ -1507,6 +1519,9 @@ export class WebGL2Renderer {
       if (!fbo) continue;
       this.shadowLightIdxs[slot] = chosen[slot].lightIdx;
       this.lightSpaceMats[slot].set(chosen[slot].mat);
+      const { texel = 0, depthRange = 1 } = chosen[slot];
+      this.shadowParams[slot][0] = texel;
+      this.shadowParams[slot][1] = 1 / depthRange;
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
@@ -1914,6 +1929,8 @@ export class WebGL2Renderer {
         gl.uniformMatrix4fv(prog.uniforms["uProj"], false, proj);
         gl.uniformMatrix4fv(prog.uniforms["uLightSpaceMat0"], false, this.lightSpaceMats[0]);
         gl.uniformMatrix4fv(prog.uniforms["uLightSpaceMat1"], false, this.lightSpaceMats[1]);
+        gl.uniform4fv(prog.uniforms["uShadowParams0"], this.shadowParams[0]);
+        gl.uniform4fv(prog.uniforms["uShadowParams1"], this.shadowParams[1]);
         gl.uniform3fv(prog.uniforms["uCameraPos"], eye);
         gl.uniform3fv(prog.uniforms["uWorldColor"], worldColor);
         gl.uniform1i(prog.uniforms["uShadowLightIdx0"], this.shadowLightIdxs[0]);
@@ -2174,6 +2191,38 @@ export class WebGL2Renderer {
 function sceneCameraFovY(cam: ManifestCamera, aspect: number): number {
   const fovX = 2 * Math.atan(cam.sensorWidthMm / (2 * cam.lensMm));
   return 2 * Math.atan(Math.tan(fovX * 0.5) / Math.max(aspect, 1e-4));
+}
+
+/**
+ * Orthographic shadow frustum for a light shining from `dir` (toward the light), fitted to the
+ * box's corners in light space: x/y to the map, near/far to its depth range. The texel size in
+ * world units lets the shader set bias in world units rather than in normalised depth.
+ */
+function fitOrthoLight(dir: Vec3, box: Aabb, slack: number): { mat: Float32Array; texel: number; depthRange: number } {
+  const len = Math.hypot(dir[0], dir[1], dir[2]) || 1;
+  const d: Vec3 = [dir[0] / len, dir[1] / len, dir[2] / len];
+  const c: Vec3 = [0, 1, 2].map((i) => (box.min[i] + box.max[i]) * 0.5) as Vec3;
+  const up: Vec3 = Math.abs(d[1]) > 0.96 ? [0, 0, 1] : [0, 1, 0];
+  const view = mat4LookAt([c[0] + d[0], c[1] + d[1], c[2] + d[2]], c, up);
+  const lo = [Infinity, Infinity, Infinity];
+  const hi = [-Infinity, -Infinity, -Infinity];
+  for (let k = 0; k < 8; k++) {
+    const p = [k & 1 ? box.max[0] : box.min[0], k & 2 ? box.max[1] : box.min[1], k & 4 ? box.max[2] : box.min[2]];
+    for (let i = 0; i < 3; i++) {
+      const v = view[i] * p[0] + view[4 + i] * p[1] + view[8 + i] * p[2] + view[12 + i];
+      lo[i] = Math.min(lo[i], v);
+      hi[i] = Math.max(hi[i], v);
+    }
+  }
+  // A few texels of margin keep the PCF taps and normal offsets on the map at its edges. The near
+  // plane goes further toward the light, so casters the box misses still write depth (which needs
+  // no resolution; the bias follows the range).
+  const extent = Math.max(hi[0] - lo[0], hi[1] - lo[1]);
+  const pad = Math.max(extent, 0.01) * (4 / SHADOW_SIZE + slack);
+  const near = -hi[2] - Math.max(pad, extent);
+  const far = -lo[2] + pad;
+  const proj = mat4Ortho(lo[0] - pad, hi[0] + pad, lo[1] - pad, hi[1] + pad, near, far);
+  return { mat: mat4Mul(proj, view), texel: (extent + 2 * pad) / SHADOW_SIZE, depthRange: far - near };
 }
 
 function compileProgram(
