@@ -2,6 +2,7 @@ import { NoopBakeProvider, type BakeProvider, type BakeResult } from "./bake-pro
 import { WebGL2Renderer, type CameraPreset } from "./renderer/webgl2-renderer.js";
 import type {
   AssetResolver,
+  CameraPose,
   CollectionNode,
   LoadOptions,
   ResolvedShadingMode,
@@ -18,6 +19,8 @@ export interface BlendViewerEventMap {
   "blend-load": CustomEvent<{ manifest: ViewerManifest }>;
   "blend-error": CustomEvent<Error>;
   "blend-baked": CustomEvent<BakeResult>;
+  /** The view changed (orbit, zoom, presets, resize), at most once a frame. Not fired for `setCameraPose`. */
+  "blend-camera-change": CustomEvent<CameraPose>;
 }
 
 /**
@@ -440,6 +443,8 @@ export class BlendViewerElement extends BaseElement {
     try {
       const r = new WebGL2Renderer(this.canvas);
       r.onFrameChange = (frame) => this.syncTimelineFrame(frame);
+      r.onCameraChange = () =>
+        this.dispatchEvent(new CustomEvent("blend-camera-change", { detail: r.getCameraPose() }));
       r.onContextRestored = () => this.remountAfterContextLoss();
       this.renderer = r;
     } catch (err) {
@@ -533,9 +538,37 @@ export class BlendViewerElement extends BaseElement {
     if (this.cameraSelectEl) this.cameraSelectEl.value = `preset:${target}`;
   }
 
-  /** Frames the orbit camera to fit the entire scene bounding box. */
+  /** Frames the orbit camera to fit the visible objects (hidden ones are left out). */
   frameBounds(): void {
     this.renderer?.frameBounds(false);
+  }
+
+  /**
+   * Frames the given objects (indices into `manifest.objects`), keeping the view direction.
+   * `padding` is extra margin as a fraction of their size (default `0.15`).
+   */
+  frameObjects(objectIndices: number[], options?: { padding?: number }): void {
+    this.renderer?.frameObjects(objectIndices, options?.padding ?? 0.15);
+  }
+
+  /** Frames one object (an index into `manifest.objects`). */
+  focusObject(objectIndex: number): void {
+    this.renderer?.focusObject(objectIndex);
+  }
+
+  /**
+   * Places the orbit camera, in Blender's Z-up world space. With the same position, target and
+   * `fovY` as a three.js `PerspectiveCamera` (Y-up, so swap axes), it frames the same view.
+   * Unset `fovY`, `orthoScale`, `near` and `far` keep their current values.
+   */
+  setCameraPose(pose: CameraPose): void {
+    this.renderer?.setCameraPose(pose);
+    if (this.cameraSelectEl) this.cameraSelectEl.value = "preset:iso";
+  }
+
+  /** The current view in Blender's Z-up world space, or `null` before the viewer is ready. */
+  getCameraPose(): CameraPose | null {
+    return this.renderer?.getCameraPose() ?? null;
   }
 
   /** Shows or hides a scene object by its index in `manifest.objects`. */

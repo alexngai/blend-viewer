@@ -43,6 +43,21 @@ export interface SceneDiagnostics {
 /** A Blender custom property value. Boolean arrays hold 0 and 1. */
 export type CustomPropertyValue = string | number | boolean | number[];
 
+/**
+ * A camera view in Blender's Z-up world space. `fovY` is the vertical field of view in degrees
+ * (as in three.js) for perspective views; `orthoScale` is the view width in world units for
+ * orthographic ones. The orbit camera stays level: it has no roll.
+ */
+export interface CameraPose {
+  position: [number, number, number];
+  target: [number, number, number];
+  projection: "perspective" | "orthographic";
+  fovY?: number;
+  orthoScale?: number;
+  near?: number;
+  far?: number;
+}
+
 export interface Aabb {
   min: [number, number, number];
   max: [number, number, number];
