@@ -30,8 +30,8 @@ Each image is a `<blend-viewer>` screenshot of a `.blend` file from the [fixture
 
 ## Features
 
-- **Zero-import WASM binary:** `259.1 KB` gzipped — zero WASI, zero `wasm-bindgen`, zero image codecs in WASM.
-- **Total embed payload (JS + WASM gzipped):** `298.6 KB` (`39.5 KB` custom WebGL2 + Shadow DOM Web Component + `259.1 KB` WASM).
+- **Zero-import WASM binary:** `270.9 KB` gzipped — zero WASI, zero `wasm-bindgen`, zero image codecs in WASM.
+- **Total embed payload (JS + WASM gzipped):** `325.2 KB` (`54.3 KB` custom WebGL2 + Shadow DOM Web Component + `270.9 KB` WASM).
 - **Multi-version `.blend` support:** Uncompressed, Gzip, and seekable/concatenated Zstd; Format **v0** (Blender ≤ 4.5, `BHead4` / `SmallBHead8`, LE/BE) and **v1** (Blender 5.0+, 17-byte header + `LargeBHead8`); per-ID scoped `DATA` pointer resolution; all **3 mesh storage eras** (5.0+ `AttributeStorage`, 3.6–4.x `CustomData`, pre-3.6 `MVert`/`MPoly`/`MLoop`).
 - **Progressive Fidelity Wave 1 (Milestone 3):**
   - **Collection Instances** (`OB_EMPTY` with `instance_collection` / `dup_group` + `instance_offset`) with zero-copy GPU buffer sharing; objects that share a mesh and material draw as one instanced call.
@@ -162,8 +162,8 @@ npm publish --access public
 
 | Metric | Budget | Measured |
 |---|---:|---:|
-| WASM payload (gzipped) | ≤ 600 KB | **259.1 KB** |
-| Total JS + WASM embed (gzipped) | ≤ 800 KB | **298.6 KB** (39.5 KB JS + 259.1 KB WASM) |
+| WASM payload (gzipped) | ≤ 600 KB | **270.9 KB** |
+| Total JS + WASM embed (gzipped) | ≤ 800 KB | **325.2 KB** (54.3 KB JS + 270.9 KB WASM) |
 | WASM imports | 0 | **0** |
 | Corpus parity tests | 100% | **32 / 32 passing** |
 | Node + WASM smoke tests | 100% | **18 / 18 passing** |
