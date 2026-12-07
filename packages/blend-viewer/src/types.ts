@@ -58,6 +58,61 @@ export interface CameraPose {
   far?: number;
 }
 
+/**
+ * A per-object override set with `setObjectStyle`. Colours are sRGB, components 0..1.
+ * - `color` replaces the base colour (textures included) and keeps the lighting.
+ * - `opacity` below 1 draws the object blended, sorted with the file's transparent materials;
+ *   below 0.5 it casts no shadow, and in wireframe it hides no wires behind it.
+ * - `highlight` tints the object toward a colour (`true`: orange).
+ */
+export interface ObjectStyle {
+  color?: [number, number, number];
+  opacity?: number;
+  highlight?: boolean | [number, number, number];
+}
+
+/** The surface under a picked pixel. `point` and `normal` are in Blender's Z-up world space. */
+export interface PickResult {
+  /** Index into `manifest.objects`; -1 for a baked `.glb` part that matches no object by name. */
+  objectIndex: number;
+  objectName: string;
+  /**
+   * Index into `manifest.drawCalls` (one object can have several, one per material); -1 after a
+   * bake hot-swap. For a collection instance, `objectIndex` is the instancing empty and
+   * `manifest.drawCalls[drawCallIndex].objectName` names the instanced object.
+   */
+  drawCallIndex: number;
+  point: [number, number, number];
+  /** Unit normal of the face, toward the camera. */
+  normal: [number, number, number];
+  /** From the camera position to `point`. */
+  distance: number;
+}
+
+export interface PickOptions {
+  /**
+   * Skip objects less opaque than this, so a pick goes through glass or ghosted objects. Opacity
+   * is the style opacity, times material alpha × (1 − transmission) in material shading.
+   * Default 0: only fully transparent objects (opacity 0, volumes) are skipped.
+   */
+  pickThrough?: number;
+}
+
+/** Detail of the `blend-pick` event: a click that didn't drag. */
+export interface BlendPickDetail {
+  result: PickResult | null;
+  shiftKey: boolean;
+  ctrlKey: boolean;
+  altKey: boolean;
+  metaKey: boolean;
+}
+
+/** Draw calls issued for the last frame. Objects sharing a mesh and material draw as one. */
+export interface RenderStats {
+  drawCalls: number;
+  shadowDrawCalls: number;
+}
+
 export interface Aabb {
   min: [number, number, number];
   max: [number, number, number];

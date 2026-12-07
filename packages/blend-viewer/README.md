@@ -197,6 +197,7 @@ viewer.bakeProvider = new HttpBakeProvider({
 | `auto-bake` | — | boolean attr | `false` | Automatically runs `bakeProvider.bake()` when `fidelity !== "full"`. |
 | — | `assetResolver` | `AssetResolver \| null` | `null` | Async hook to resolve unpacked external texture filepaths. |
 | — | `bakeProvider` | `BakeProvider` | `NoopBakeProvider` | Optional server-side `.glb` bake provider. |
+| — | `pickThrough` | `number` | `0` | `pickThrough` for `blend-pick` clicks (see `pick`). |
 
 ### Read-Only Properties
 
@@ -223,6 +224,11 @@ viewer.bakeProvider = new HttpBakeProvider({
 | `setCameraPose` | `(pose: CameraPose) => void` | Places the orbit camera: `{ position, target, projection, fovY?, orthoScale?, near?, far? }` in Blender Z-up world space, `fovY` in degrees. |
 | `getCameraPose` | `() => CameraPose \| null` | The current view (scene cameras included) as a `CameraPose`. |
 | `setObjectVisibility` | `(objectIndex: number, visible: boolean) => void` | Shows or hides an object by its index in `manifest.objects`. |
+| `setObjectStyle` | `(objectIndex: number, style: ObjectStyle \| null) => void` | Overrides an object's look: `{ color?, opacity?, highlight? }` (`color` in sRGB 0–1, `highlight` `true` or a colour). `null` restores the file's material. Cleared when a new file loads. |
+| `setObjectStyles` | `(entries: Iterable<[number, ObjectStyle \| null]>) => void` | Several styles in one call and one redraw (a `Map` works). |
+| `clearObjectStyles` | `() => void` | Removes every style. |
+| `pick` | `(clientX: number, clientY: number, options?: { pickThrough?: number }) => PickResult \| null` | The visible object under a point in client pixels: `{ objectIndex, objectName, drawCallIndex, point, normal, distance }`, Z-up. `pickThrough` skips objects less opaque than it (glass, ghosted objects). |
+| `getRenderStats` | `() => RenderStats \| null` | `{ drawCalls, shadowDrawCalls }` for the last frame. Objects that share a mesh and material draw as one instanced call. |
 | `setToneMapping` | `(mode: ToneMappingMode) => void` | Sets HDR tone-mapping curve. |
 | `setBloomEnabled` | `(enabled: boolean) => void` | Toggles HDR Bloom post-processing. |
 | `play` / `pause` | `() => void` | Starts or pauses timeline animation playback. |
@@ -237,6 +243,7 @@ viewer.bakeProvider = new HttpBakeProvider({
 | `blend-load` | `{ manifest: ViewerManifest }` | Fired after a `.blend` file is parsed and uploaded to WebGL2. |
 | `blend-error` | `Error` | Fired if fetching or parsing fails. |
 | `blend-baked` | `BakeResult` | Fired after a `BakeProvider` `.glb` has been hot-swapped. |
+| `blend-pick` | `{ result: PickResult \| null, shiftKey, ctrlKey, altKey, metaKey }` | A left click that didn't drag; `result` is `null` on empty space. |
 | `blend-camera-change` | `CameraPose` | The view changed (orbit, zoom, presets, framing, resize), at most once a frame. Not fired for `setCameraPose`, so two viewers can follow each other. |
 
 ### CSS Custom Properties

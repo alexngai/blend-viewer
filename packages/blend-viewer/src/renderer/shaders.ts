@@ -39,6 +39,18 @@ vec3 bvQuatRotate(vec4 q, vec3 v) {
 }
 `;
 
+/**
+ * Per-instance attributes, one vec4 each (see INSTANCE_FLOATS in the renderer): the model
+ * matrix, then the object style from setObjectStyle. aStyleColor: linear rgb, a = 1 to replace
+ * the base colour. aStyleB: x = opacity, y = pick id (draw call index + 1). aHighlight: linear
+ * rgb, a = 1 when highlighted.
+ */
+const INSTANCE_ATTRIBS = `layout(location = 6) in mat4 aModel;
+layout(location = 10) in vec4 aStyleColor;
+layout(location = 11) in vec4 aStyleB;
+layout(location = 12) in vec4 aHighlight;
+`;
+
 export const MESH_VERT = `#version 300 es
 precision highp float;
 
@@ -48,11 +60,9 @@ layout(location = 2) in vec2 aUv;
 layout(location = 3) in vec4 aJoints;
 layout(location = 4) in vec4 aWeights;
 layout(location = 5) in vec4 aColor;
-
-uniform mat4 uModel;
+${INSTANCE_ATTRIBS}
 uniform mat4 uView;
 uniform mat4 uProj;
-uniform mat3 uNormalMat;
 uniform vec3 uLocalMin;
 uniform vec3 uLocalSize;
 uniform int uSkinned;
@@ -66,10 +76,16 @@ out vec3 vLocalPos;
 out vec3 vGeneratedPos;
 out vec3 vLocalNormal;
 out vec4 vColor;
+flat out vec4 vStyleColor;
+flat out vec4 vStyleB;
+flat out vec4 vHighlight;
 ${DQS_GLSL_HELPERS}
 void main() {
   vec4 localP = vec4(aPosition, 1.0);
   vec3 localN = aNormal;
+  vStyleColor = aStyleColor;
+  vStyleB = aStyleB;
+  vHighlight = aHighlight;
 
   if (uSkinned == 2) {
     // True Dual-Quaternion Skinning (ARM_DEF_QUATERNION / Preserve Volume)
@@ -109,9 +125,11 @@ void main() {
   vGeneratedPos = clamp((zupPos - zupMin) / zupSize, 0.0, 1.0);
   vLocalNormal = normalize(vec3(localN.x, -localN.z, localN.y) + vec3(1e-8));
 
-  vec4 worldPos = uModel * localP;
+  vec4 worldPos = aModel * localP;
   vWorldPos = worldPos.xyz;
-  vec3 wn = normalize(uNormalMat * localN);
+  mat3 m3 = mat3(aModel);
+  mat3 normalMat = abs(determinant(m3)) > 1e-12 ? transpose(inverse(m3)) : m3;
+  vec3 wn = normalize(normalMat * localN);
   vWorldNormal = wn;
   vViewNormal = normalize(mat3(uView) * wn);
   vUv = aUv;
@@ -126,8 +144,8 @@ precision highp float;
 layout(location = 0) in vec3 aPosition;
 layout(location = 3) in vec4 aJoints;
 layout(location = 4) in vec4 aWeights;
+layout(location = 6) in mat4 aModel;
 
-uniform mat4 uModel;
 uniform mat4 uLightSpaceMat;
 uniform int uSkinned;
 uniform mat4 uBoneMatrices[64];
@@ -160,7 +178,7 @@ void main() {
       aWeights.w * uBoneMatrices[j.w];
     localP = skinMat * localP;
   }
-  gl_Position = uLightSpaceMat * uModel * localP;
+  gl_Position = uLightSpaceMat * aModel * localP;
 }
 `;
 
@@ -359,6 +377,9 @@ in vec3 vWorldPos;
 in vec3 vWorldNormal;
 in vec3 vViewNormal;
 in vec2 vUv;
+flat in vec4 vStyleColor;
+flat in vec4 vStyleB;
+flat in vec4 vHighlight;
 
 uniform vec3 uCameraPos;
 uniform vec3 uBaseTint;
@@ -380,7 +401,7 @@ void main() {
   float hemi = vn.y * 0.5 + 0.5;
 
   float wrapKey = max((dot(vn, keyDir) + 0.25) / 1.25, 0.0);
-  vec3 clayBase = uBaseTint;
+  vec3 clayBase = vStyleColor.a > 0.5 ? vStyleColor.rgb : uBaseTint;
   vec3 warmKey = vec3(1.02, 0.98, 0.93) * wrapKey * 0.72;
   vec3 coolFill = vec3(0.58, 0.68, 0.84) * ndlFill * 0.26;
   vec3 dome = mix(vec3(0.14, 0.15, 0.18), vec3(0.30, 0.31, 0.34), hemi);
@@ -400,12 +421,23 @@ void main() {
 
   col = col / (col + vec3(0.15));
   col = pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2));
-  fragColor = vec4(col, 1.0);
+  if (vHighlight.a > 0.5) col = mix(col, pow(vHighlight.rgb, vec3(1.0 / 2.2)), 0.5);
+  fragColor = vec4(col, vStyleB.x);
 }
 `;
 
 const PBR_SHARED_FUNCTIONS = `
 const float PI = 3.14159265359;
+
+// Per-object highlight (a tint toward its colour) and opacity, from setObjectStyle.
+vec4 bvApplyObjectStyle(vec4 c, vec4 highlight, float opacity) {
+  if (highlight.a > 0.5) {
+    vec3 h = uOutputLinear == 0 ? pow(highlight.rgb, vec3(1.0 / 2.2)) : highlight.rgb;
+    c.rgb = mix(c.rgb, h, 0.5);
+  }
+  c.a = (uMatBlended != 0 ? c.a : 1.0) * opacity;
+  return c;
+}
 
 float D_GGX(float ndh, float a2) {
   float d = (ndh * ndh) * (a2 - 1.0) + 1.0;
@@ -755,6 +787,9 @@ in vec3 vWorldNormal;
 in vec3 vViewNormal;
 in vec2 vUv;
 in vec4 vColor;
+flat in vec4 vStyleColor;
+flat in vec4 vStyleB;
+flat in vec4 vHighlight;
 uniform mat4 uLightSpaceMat0;
 uniform mat4 uLightSpaceMat1;
 uniform vec4 uShadowParams0;
@@ -789,6 +824,7 @@ uniform float uEnvStrength;
 uniform float uEnvMaxMip;
 uniform sampler2D uEnvMap;
 uniform int uOutputLinear;
+uniform int uMatBlended; // material alpha counts; opaque materials ignore texture alpha
 
 uniform int uHasBaseColorTex;
 uniform sampler2D uBaseColorTex;
@@ -849,12 +885,14 @@ void main() {
   s.volumeEmission = uVolumeEmission;
   s.volumeAnisotropy = uVolumeAnisotropy;
   s.normal = N;
+  if (vStyleColor.a > 0.5) s.baseColor.rgb = vStyleColor.rgb;
 
   fragColor = shadePbrSurface(
     s, vWorldPos, uCameraPos, uWorldColor,
     uShadowLightIdx0, uShadowLightIdx1, uShadowMap0, uShadowMap1, Ng,
     uLightCount, uLightPosDir, uLightColorEnergy, uLightSpotDirCos, uLightSpotInner
   );
+  fragColor = bvApplyObjectStyle(fragColor, vHighlight, vStyleB.x);
 }
 `;
 
@@ -1065,6 +1103,9 @@ in vec3 vLocalPos;
 in vec3 vGeneratedPos;
 in vec3 vLocalNormal;
 in vec4 vColor;
+flat in vec4 vStyleColor;
+flat in vec4 vStyleB;
+flat in vec4 vHighlight;
 uniform mat4 uLightSpaceMat0;
 uniform mat4 uLightSpaceMat1;
 uniform vec4 uShadowParams0;
@@ -1099,6 +1140,7 @@ uniform float uEnvStrength;
 uniform float uEnvMaxMip;
 uniform sampler2D uEnvMap;
 uniform int uOutputLinear;
+uniform int uMatBlended; // material alpha counts; opaque materials ignore texture alpha
 
 uniform int uHasBaseColorTex;
 uniform sampler2D uBaseColorTex;
@@ -1163,12 +1205,14 @@ void main() {
   s.normal = N;
 
   bvGraph(s);
+  if (vStyleColor.a > 0.5) s.baseColor.rgb = vStyleColor.rgb;
 
   fragColor = shadePbrSurface(
     s, vWorldPos, uCameraPos, uWorldColor,
     uShadowLightIdx0, uShadowLightIdx1, uShadowMap0, uShadowMap1, Ng,
     uLightCount, uLightPosDir, uLightColorEnergy, uLightSpotDirCos, uLightSpotInner
   );
+  fragColor = bvApplyObjectStyle(fragColor, vHighlight, vStyleB.x);
 }
 `;
 }
@@ -1194,14 +1238,19 @@ precision highp float;
 layout(location = 0) in vec3 aPosition;
 layout(location = 3) in vec4 aJoints;
 layout(location = 4) in vec4 aWeights;
-
-uniform mat4 uModel;
+${INSTANCE_ATTRIBS}
 uniform mat4 uView;
 uniform mat4 uProj;
 uniform int uSkinned;
 uniform mat4 uBoneMatrices[64];
+uniform vec4 uWireColor;
+flat out vec4 vWireColor;
 
 void main() {
+  vWireColor = aHighlight.a > 0.5 ? vec4(pow(aHighlight.rgb, vec3(1.0 / 2.2)), 1.0)
+    : aStyleColor.a > 0.5 ? vec4(pow(aStyleColor.rgb, vec3(1.0 / 2.2)), uWireColor.a)
+    : uWireColor;
+  vWireColor.a *= aStyleB.x;
   vec4 localP = vec4(aPosition, 1.0);
   if (uSkinned != 0) {
     ivec4 j = clamp(ivec4(aJoints + 0.5), ivec4(0), ivec4(63));
@@ -1212,7 +1261,7 @@ void main() {
       aWeights.w * uBoneMatrices[j.w];
     localP = skinMat * localP;
   }
-  vec4 clip = uProj * uView * uModel * localP;
+  vec4 clip = uProj * uView * aModel * localP;
   clip.z -= 0.0004 * clip.w;
   gl_Position = clip;
 }
@@ -1221,11 +1270,11 @@ void main() {
 export const WIRE_FRAG = `#version 300 es
 precision highp float;
 
-uniform vec4 uWireColor;
+flat in vec4 vWireColor;
 out vec4 fragColor;
 
 void main() {
-  fragColor = uWireColor;
+  fragColor = vWireColor;
 }
 `;
 
@@ -1262,5 +1311,27 @@ void main() {
   float dist = length(vWorldPos.xz - uCameraPos.xz * 0.25);
   float fade = 1.0 - smoothstep(uGridFadeRadius * 0.45, uGridFadeRadius, dist);
   fragColor = vec4(vColor.rgb, vColor.a * fade);
+}
+`;
+
+/** Pick pass: draw call id, world normal and depth of the surface under one pixel, as RGBA8. */
+export const PICK_FRAG = `#version 300 es
+precision highp float;
+
+in vec3 vWorldNormal;
+flat in vec4 vStyleB;
+
+layout(location = 0) out vec4 outId;
+layout(location = 1) out vec4 outNormal;
+layout(location = 2) out vec4 outDepth;
+
+void main() {
+  uint id = uint(vStyleB.y + 0.5);
+  outId = vec4(float(id & 255u), float((id >> 8u) & 255u), float((id >> 16u) & 255u), 255.0) / 255.0;
+  vec3 n = normalize(vWorldNormal);
+  if (!gl_FrontFacing) n = -n;
+  outNormal = vec4(n * 0.5 + 0.5, 1.0);
+  vec4 enc = fract(gl_FragCoord.z * vec4(1.0, 255.0, 65025.0, 16581375.0));
+  outDepth = enc - enc.yzww * vec4(vec3(1.0 / 255.0), 0.0);
 }
 `;

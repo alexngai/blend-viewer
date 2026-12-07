@@ -348,6 +348,74 @@ def build_shadow_contacts_fixture(out_dir):
     save_fixture(out_dir, "33_shadow_contacts", export_glb=False)
 
 
+def build_instanced_lattice_fixture(out_dir):
+    """34: a lattice of ~1,600 linked-duplicate 120 mm sticks over 3 meshes (issues #5, #6, #9)."""
+    clear_scene()
+    timber = make_pbr_mat("Timber", (0.62, 0.43, 0.25, 1.0), roughness=0.7)
+    concrete = make_pbr_mat("Concrete", (0.7, 0.7, 0.68, 1.0), roughness=0.9)
+    glass = make_pbr_mat("Glass", (0.8, 0.9, 1.0, 1.0), roughness=0.05)
+    glass.node_tree.nodes.get("Principled BSDF").inputs["Alpha"].default_value = 0.3
+
+    def stick_mesh(name, size):
+        bpy.ops.mesh.primitive_cube_add(size=1.0)
+        ob = bpy.context.active_object
+        ob.scale = size
+        bpy.ops.object.transform_apply(scale=True)
+        mesh = ob.data
+        mesh.name = name
+        mesh.materials.append(timber)
+        bpy.data.objects.remove(ob)
+        return mesh
+
+    n, levels, step = 10, 6, 1.2
+    t = 0.12
+    meshes = {
+        "x": stick_mesh("StickX", (step, t, t)),
+        "y": stick_mesh("StickY", (t, step, t)),
+        "z": stick_mesh("StickZ", (t, t, step)),
+    }
+    col = bpy.context.collection
+    origin = -(n - 1) * step / 2
+    count = 0
+    for k in range(levels):
+        for j in range(n):
+            for i in range(n):
+                x, y, z = origin + i * step, origin + j * step, 0.06 + k * step
+                if i < n - 1:
+                    ob = bpy.data.objects.new(f"SX_{i}_{j}_{k}", meshes["x"])
+                    ob.location = (x + step / 2, y, z)
+                    col.objects.link(ob)
+                    count += 1
+                if j < n - 1:
+                    ob = bpy.data.objects.new(f"SY_{i}_{j}_{k}", meshes["y"])
+                    ob.location = (x, y + step / 2, z)
+                    col.objects.link(ob)
+                    count += 1
+                if k < levels - 1:
+                    ob = bpy.data.objects.new(f"SZ_{i}_{j}_{k}", meshes["z"])
+                    ob.location = (x, y, z + step / 2)
+                    col.objects.link(ob)
+                    count += 1
+
+    bpy.ops.mesh.primitive_plane_add(size=30.0)
+    bpy.context.active_object.name = "Ground"
+    bpy.context.active_object.data.materials.append(concrete)
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 0.0, 2.0))
+    core = bpy.context.active_object
+    core.name = "Core"
+    core.scale = (3.0, 3.0, 4.0)
+    core.data.materials.append(concrete)
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, -8.0, 1.5))
+    pane = bpy.context.active_object
+    pane.name = "GlassPane"
+    pane.scale = (4.0, 0.05, 3.0)
+    pane.data.materials.append(glass)
+
+    add_default_cam_and_light()
+    print(f"lattice sticks: {count}")
+    save_fixture(out_dir, "34_instanced_lattice", export_glb=False)
+
+
 def build_all_fixtures(out_dir):
     os.makedirs(out_dir, exist_ok=True)
     tmp_dir = os.path.join(out_dir, "_tmp_assets")
@@ -2011,13 +2079,14 @@ def build_all_fixtures(out_dir):
 
     build_custom_properties_fixture(out_dir)
     build_shadow_contacts_fixture(out_dir)
+    build_instanced_lattice_fixture(out_dir)
 
     shutil.rmtree(tmp_dir, ignore_errors=True)
     # Remove any .blend1 backup files
     for fname in os.listdir(out_dir):
         if fname.endswith(".blend1"):
             os.remove(os.path.join(out_dir, fname))
-    print(f"Generated 33 fixtures in {out_dir}")
+    print(f"Generated 34 fixtures in {out_dir}")
 
 
 if __name__ == "__main__":
