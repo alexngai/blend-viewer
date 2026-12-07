@@ -315,6 +315,39 @@ def build_custom_properties_fixture(out_dir):
     save_fixture(out_dir, "32_custom_properties", export_glb=False)
 
 
+def build_shadow_contacts_fixture(out_dir):
+    """33: sun shadows of thin members and close contacts on a 40 m ground (issue #4)."""
+    clear_scene()
+    grey = make_pbr_mat("Grey", (0.75, 0.75, 0.75, 1.0), roughness=0.8)
+
+    def box(name, size, loc):
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=loc)
+        ob = bpy.context.active_object
+        ob.name = name
+        ob.scale = size
+        bpy.ops.object.transform_apply(scale=True)
+        ob.data.materials.append(grey)
+        return ob
+
+    bpy.ops.mesh.primitive_plane_add(size=40.0)
+    bpy.context.active_object.name = "Ground"
+    bpy.context.active_object.data.materials.append(grey)
+    # A 120 mm stick 0.6 m in front of a wall: its shadow should read as a stripe on the wall.
+    box("Wall", (8.0, 0.2, 3.0), (0.0, 2.0, 1.5))
+    box("Stick", (0.12, 0.12, 2.5), (0.0, 1.9 - 0.6 - 0.06, 1.25))
+    # Two 300 mm courses, the upper one overhanging the lower by 150 mm toward the sun.
+    box("CourseLower", (1.0, 1.0, 0.3), (-3.0, 0.0, 0.15))
+    box("CourseUpper", (1.0, 1.0, 0.3), (-3.0, -0.15, 0.45))
+
+    bpy.ops.object.camera_add(location=(-1.5, -6.0, 2.2), rotation=(math.radians(82), 0.0, math.radians(-14)))
+    bpy.context.scene.camera = bpy.context.active_object
+    bpy.context.active_object.name = "DetailCamera"
+    # Sun at 45 degrees elevation, from the front and a little to the side.
+    bpy.ops.object.light_add(type="SUN", rotation=(math.radians(45), 0.0, math.radians(15)))
+    bpy.context.active_object.data.energy = 3.0
+    save_fixture(out_dir, "33_shadow_contacts", export_glb=False)
+
+
 def build_all_fixtures(out_dir):
     os.makedirs(out_dir, exist_ok=True)
     tmp_dir = os.path.join(out_dir, "_tmp_assets")
@@ -1977,13 +2010,14 @@ def build_all_fixtures(out_dir):
     save_fixture(out_dir, "31_m12_geonodes_instancing_physics", compress_zstd=True)
 
     build_custom_properties_fixture(out_dir)
+    build_shadow_contacts_fixture(out_dir)
 
     shutil.rmtree(tmp_dir, ignore_errors=True)
     # Remove any .blend1 backup files
     for fname in os.listdir(out_dir):
         if fname.endswith(".blend1"):
             os.remove(os.path.join(out_dir, fname))
-    print(f"Generated 32 fixtures in {out_dir}")
+    print(f"Generated 33 fixtures in {out_dir}")
 
 
 if __name__ == "__main__":
