@@ -2,6 +2,34 @@
 
 Clean-room, pure-Rust → WebAssembly `.blend` reader/evaluator and embeddable `<blend-viewer>` Web Component.
 
+## Gallery
+
+Each image is a `<blend-viewer>` screenshot of a `.blend` file from the [fixture corpus](fixtures/generate_corpus.py), parsed and rendered in the browser with no Blender or server involved. Run the demo (`packages/blend-viewer/demo/`) to open the same scenes.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/images/hdri.jpg" alt="Chrome and gold spheres and a glowing ring on a glossy floor, lit by an HDRI"><br><sub><b>HDRI lighting and post-processing</b>: packed Radiance <code>.hdr</code> skybox, mipmapped image-based lighting, HDR bloom and AgX tone mapping.</sub></td>
+    <td width="50%"><img src="docs/images/shading.jpg" alt="Red clearcoat sphere, glass sphere and vertex-painted cube on a procedural brick floor"><br><sub><b>Node materials and shadows</b>: a procedural Brick texture, clearcoat paint, glass through a Mix Shader and PCF sun shadows.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/geonodes.jpg" alt="Forest of instanced trees on a grid, a smooth sphere and a cloth banner"><br><sub><b>Geometry Nodes and baked physics</b>: points distributed on a grid with trees instanced on them, a subdivided sphere and a baked cloth banner.</sub></td>
+    <td><img src="docs/images/modifiers.jpg" alt="Cube carved by a boolean, lattice-deformed block, faceted sphere and wave surface"><br><sub><b>Modifiers</b>: Boolean difference, Lattice deform, Decimate, Ocean surface and a volume proxy.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/rigging.jpg" alt="Skinned arm bent by IK, shape-key stretched block and constrained objects"><br><sub><b>Animation and rigging</b>: 2-bone IK on a skinned arm, a shape key stretching a cube, Track To and Copy Location constraints, at frame 20.</sub></td>
+    <td><img src="docs/images/procedural.jpg" alt="Sphere with blue and cream noise pattern next to a teal cube"><br><sub><b>Procedural shader graphs</b>: Noise → Color Ramp → Bump and Voronoi node trees, transpiled to GLSL.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/shadows.jpg" alt="Subsurface-shaded head, cloudy volume sphere and patterned sphere on a floor"><br><sub><b>Lights and Cycles nodes</b>: sun and spot shadows, subsurface scattering, a noise-driven volume and Magic texture.</sub></td>
+    <td><img src="docs/images/geometry.jpg" alt="Fused metaball blob, a twisted box and an icosphere turned into a lattice of struts"><br><sub><b>More geometry</b>: fused metaballs, a SimpleDeform twist and the Wireframe modifier.</sub></td>
+  </tr>
+</table>
+
+<img src="docs/images/shading-modes.jpg" alt="The same flange model in material, clay and wireframe shading"><br>
+<sub>Shading modes on the same file: <code>material</code>, <code>clay</code> and <code>wireframe</code>.</sub>
+
+## Features
+
 - **Zero-import WASM binary:** `259.1 KB` gzipped — zero WASI, zero `wasm-bindgen`, zero image codecs in WASM.
 - **Total embed payload (JS + WASM gzipped):** `298.6 KB` (`39.5 KB` custom WebGL2 + Shadow DOM Web Component + `259.1 KB` WASM).
 - **Multi-version `.blend` support:** Uncompressed, Gzip, and seekable/concatenated Zstd; Format **v0** (Blender ≤ 4.5, `BHead4` / `SmallBHead8`, LE/BE) and **v1** (Blender 5.0+, 17-byte header + `LargeBHead8`); per-ID scoped `DATA` pointer resolution; all **3 mesh storage eras** (5.0+ `AttributeStorage`, 3.6–4.x `CustomData`, pre-3.6 `MVert`/`MPoly`/`MLoop`).

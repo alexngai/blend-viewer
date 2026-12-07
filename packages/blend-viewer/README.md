@@ -4,6 +4,19 @@ Embeddable, clean-room **pure-Rust → WebAssembly** `.blend` parser/evaluator a
 
 Drop any Blender `2.8 – 5.x` `.blend` file (uncompressed, Gzip, or Zstd) directly into the browser — **zero backend required**, **zero runtime npm dependencies**, **zero WASM imports**, and **< 300 KB gzipped** total (JS + WASM).
 
+<table>
+  <tr>
+    <td width="50%"><img src="https://raw.githubusercontent.com/alexngai/blend-viewer/main/docs/images/hdri.jpg" alt="Chrome and gold spheres and a glowing ring lit by an HDRI"><br><sub>HDRI image-based lighting, bloom and AgX tone mapping</sub></td>
+    <td width="50%"><img src="https://raw.githubusercontent.com/alexngai/blend-viewer/main/docs/images/shading.jpg" alt="Clearcoat and glass spheres on a procedural brick floor"><br><sub>Node materials and shadow maps</sub></td>
+  </tr>
+  <tr>
+    <td><img src="https://raw.githubusercontent.com/alexngai/blend-viewer/main/docs/images/geonodes.jpg" alt="Instanced trees from Geometry Nodes and a baked cloth banner"><br><sub>Geometry Nodes instancing and baked cloth</sub></td>
+    <td><img src="https://raw.githubusercontent.com/alexngai/blend-viewer/main/docs/images/rigging.jpg" alt="Skinned arm bent by IK next to constrained objects"><br><sub>Skinning, IK, shape keys and constraints</sub></td>
+  </tr>
+</table>
+
+Screenshots of `<blend-viewer>` rendering `.blend` files in the browser. More in the [gallery](https://github.com/alexngai/blend-viewer#gallery).
+
 ---
 
 ## Highlights
