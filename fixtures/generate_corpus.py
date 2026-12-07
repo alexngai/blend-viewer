@@ -348,8 +348,13 @@ def build_shadow_contacts_fixture(out_dir):
     save_fixture(out_dir, "33_shadow_contacts", export_glb=False)
 
 
-def build_instanced_lattice_fixture(out_dir):
-    """34: a lattice of ~1,600 linked-duplicate 120 mm sticks over 3 meshes (issues #5, #6, #9)."""
+def build_instanced_lattice_fixture(out_dir, gltf=False):
+    """34: a lattice of ~1,600 linked-duplicate 120 mm sticks over 3 meshes (issues #5, #6, #9).
+
+    gltf=True writes 36_gltf_instanced_lattice.glb instead (issue #11): the sticks of each
+    direction are children of an empty, which the exporter turns into one
+    EXT_mesh_gpu_instancing node, and custom properties become node extras.
+    """
     clear_scene()
     timber = make_pbr_mat("Timber", (0.62, 0.43, 0.25, 1.0), roughness=0.7)
     concrete = make_pbr_mat("Concrete", (0.7, 0.7, 0.68, 1.0), roughness=0.9)
@@ -375,6 +380,14 @@ def build_instanced_lattice_fixture(out_dir):
         "z": stick_mesh("StickZ", (t, t, step)),
     }
     col = bpy.context.collection
+    groups = {}
+    if gltf:
+        for axis in "xyz":
+            group = bpy.data.objects.new(f"Sticks{axis.upper()}", None)
+            group["member_kind"] = f"stick_{axis}"
+            group["section_mm"] = 120
+            col.objects.link(group)
+            groups[axis] = group
     origin = -(n - 1) * step / 2
     count = 0
     for k in range(levels):
@@ -383,16 +396,19 @@ def build_instanced_lattice_fixture(out_dir):
                 x, y, z = origin + i * step, origin + j * step, 0.06 + k * step
                 if i < n - 1:
                     ob = bpy.data.objects.new(f"SX_{i}_{j}_{k}", meshes["x"])
+                    ob.parent = groups.get("x")
                     ob.location = (x + step / 2, y, z)
                     col.objects.link(ob)
                     count += 1
                 if j < n - 1:
                     ob = bpy.data.objects.new(f"SY_{i}_{j}_{k}", meshes["y"])
+                    ob.parent = groups.get("y")
                     ob.location = (x, y + step / 2, z)
                     col.objects.link(ob)
                     count += 1
                 if k < levels - 1:
                     ob = bpy.data.objects.new(f"SZ_{i}_{j}_{k}", meshes["z"])
+                    ob.parent = groups.get("z")
                     ob.location = (x, y, z + step / 2)
                     col.objects.link(ob)
                     count += 1
@@ -413,7 +429,22 @@ def build_instanced_lattice_fixture(out_dir):
 
     add_default_cam_and_light()
     print(f"lattice sticks: {count}")
-    save_fixture(out_dir, "34_instanced_lattice", export_glb=False)
+    if not gltf:
+        save_fixture(out_dir, "34_instanced_lattice", export_glb=False)
+        return
+    core["element_id"] = "core-01"
+    core["fire_rating_min"] = 90
+    core["load_bearing"] = True
+    pane["element_id"] = "glazing-01"
+    bpy.context.view_layer.update()
+    bpy.ops.export_scene.gltf(
+        filepath=os.path.join(out_dir, "36_gltf_instanced_lattice.glb"),
+        export_format="GLB",
+        export_gpu_instances=True,
+        export_extras=True,
+        export_cameras=True,
+        export_lights=True,
+    )
 
 
 def build_section_house_fixture(out_dir):
@@ -2118,6 +2149,7 @@ def build_all_fixtures(out_dir):
     build_custom_properties_fixture(out_dir)
     build_shadow_contacts_fixture(out_dir)
     build_instanced_lattice_fixture(out_dir)
+    build_instanced_lattice_fixture(out_dir, gltf=True)
     build_section_house_fixture(out_dir)
 
     shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -2125,7 +2157,7 @@ def build_all_fixtures(out_dir):
     for fname in os.listdir(out_dir):
         if fname.endswith(".blend1"):
             os.remove(os.path.join(out_dir, fname))
-    print(f"Generated 35 fixtures in {out_dir}")
+    print(f"Generated 36 fixtures in {out_dir}")
 
 
 if __name__ == "__main__":

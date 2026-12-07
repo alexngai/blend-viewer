@@ -35,6 +35,8 @@ export interface SceneDiagnostics {
     ownerName: string;
     detail: string;
   }>;
+  /** glTF only: extensions the file uses that the loader ignores (drawn without them). */
+  unsupportedExtensions?: string[];
   truncatedByBudget: boolean;
   /** Custom properties left out by the untrusted-input limits (size, count per object, total). */
   skippedCustomProperties: number;

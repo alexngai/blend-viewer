@@ -9,3 +9,5 @@ fixtures/generated
 packages/blend-viewer/LICENSE-*
 .DS_Store
 
+.omc/
+.sessionlog/
