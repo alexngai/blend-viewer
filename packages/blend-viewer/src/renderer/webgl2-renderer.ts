@@ -190,6 +190,7 @@ export class WebGL2Renderer {
   private postH = 0;
   private toneMapping: ToneMappingMode = "agx";
   private bloomEnabled = true;
+  private gridVisible = true;
 
   private gridVao: WebGLVertexArrayObject | null = null;
   private gridVbo: WebGLBuffer | null = null;
@@ -768,6 +769,11 @@ export class WebGL2Renderer {
 
   setBloomEnabled(enabled: boolean): void {
     this.bloomEnabled = enabled;
+    this.dirty = true;
+  }
+
+  setGridVisible(visible: boolean): void {
+    this.gridVisible = visible;
     this.dirty = true;
   }
 
@@ -1489,7 +1495,7 @@ export class WebGL2Renderer {
     }
 
     // 2. Render transparent ground grid
-    if (this.gridVao) {
+    if (this.gridVisible && this.gridVao) {
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);

@@ -193,6 +193,7 @@ viewer.bakeProvider = new HttpBakeProvider({
 | `outliner` | — | `"collapsed" \| "open"` | `"collapsed"` | Initial state of the scene Outliner panel. |
 | `diagnostics` | — | `"badge" \| "open" \| "hidden"` | `"badge"` | Visibility of the fidelity badge and diagnostics drawer. |
 | `controls` | `controls` | `"visible" \| "hidden"` | `"visible"` | Hides the built-in HUD overlay when `"hidden"` (ideal for thumbnails or custom UI). |
+| `grid` | `grid` | `"visible" \| "hidden"` | `"visible"` | Hides the ground grid when `"hidden"`, in the viewport and in `screenshot()`. |
 | `auto-bake` | — | boolean attr | `false` | Automatically runs `bakeProvider.bake()` when `fidelity !== "full"`. |
 | — | `assetResolver` | `AssetResolver \| null` | `null` | Async hook to resolve unpacked external texture filepaths. |
 | — | `bakeProvider` | `BakeProvider` | `NoopBakeProvider` | Optional server-side `.glb` bake provider. |
