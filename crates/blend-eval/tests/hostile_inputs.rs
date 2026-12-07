@@ -220,7 +220,12 @@ fn era1_modifiers(loops: &[i32]) -> Vec<u8> {
 }
 
 /// Blender 5.0-style AttributeStorage triangle mesh with a Smooth modifier.
-fn era3_smooth(face_offsets: &[i32]) -> Vec<u8> {
+/// Color attribute for `era3_smooth`: name, `AttrType` (9 byte / 10 float), domain, payload.
+type Era3Color<'a> = (&'a str, i32, i32, Vec<u8>);
+
+/// Blender 5.x (`AttributeStorage`) triangle with a Smooth modifier, plus `colors`; `active`
+/// names `Mesh.active_color_attribute`.
+fn era3_smooth(face_offsets: &[i32], colors: &[Era3Color], active: Option<&str>) -> Vec<u8> {
     let mut b = SynthBlendBuilder::new_v0(8, Endianness::Little, 305);
     b.add_struct("ID", 64, vec![("char", "name[64]")]);
     b.add_struct("ListBase", 16, vec![("void", "*first"), ("void", "*last")]);
@@ -275,7 +280,7 @@ fn era3_smooth(face_offsets: &[i32]) -> Vec<u8> {
     );
     let mesh = b.add_struct(
         "Mesh",
-        100,
+        108,
         vec![
             ("ID", "id"),
             ("int", "verts_num"),
@@ -283,21 +288,28 @@ fn era3_smooth(face_offsets: &[i32]) -> Vec<u8> {
             ("int", "corners_num"),
             ("int", "*face_offset_indices"),
             ("AttributeStorage", "attribute_storage"),
+            ("char", "*active_color_attribute"),
         ],
     );
     b.add_block(*b"OB\0\0", object, 0x1000, 1, object_era3());
     b.add_block(*b"DATA", smooth, 0x10, 1, smooth_mod(0));
-    let mut me = vec![0u8; 100];
+    let mut me = vec![0u8; 108];
     me[..5].copy_from_slice(b"METri");
     w32(&mut me, 64, 3);
     w32(&mut me, 68, face_offsets.len() as i32 - 1);
     w32(&mut me, 72, 3);
     w64(&mut me, 76, 10);
     w64(&mut me, 84, 11);
-    w32(&mut me, 92, 2);
+    w32(&mut me, 92, 2 + colors.len() as i32);
+    if active.is_some() {
+        w64(&mut me, 100, 40);
+    }
     b.add_block(*b"ME\0\0", mesh, 0x3000, 1, me);
+    if let Some(name) = active {
+        b.add_block(*b"DATA", 0, 40, name.len() + 1, [name.as_bytes(), &[0]].concat());
+    }
     b.add_block(*b"DATA", 0, 10, face_offsets.len(), i32s(face_offsets));
-    let mut attrs = vec![0u8; 176];
+    let mut attrs = vec![0u8; 88 * (2 + colors.len())];
     attrs[0..8].copy_from_slice(b"position");
     w32(&mut attrs, 64, 11);
     w64(&mut attrs, 80, 20);
@@ -305,12 +317,20 @@ fn era3_smooth(face_offsets: &[i32]) -> Vec<u8> {
     w32(&mut attrs, 88 + 64, 12);
     w32(&mut attrs, 88 + 68, 3);
     w64(&mut attrs, 88 + 80, 21);
-    b.add_block(*b"DATA", attr, 11, 2, attrs);
-    for (ptr, data) in [(20u64, 30u64), (21, 31)] {
+    for (i, (name, ty, domain, payload)) in colors.iter().enumerate() {
+        let at = 88 * (2 + i);
+        attrs[at..at + name.len()].copy_from_slice(name.as_bytes());
+        w32(&mut attrs, at + 64, *ty);
+        w32(&mut attrs, at + 68, *domain);
+        w64(&mut attrs, at + 80, 22 + i as u64);
+        b.add_block(*b"DATA", 0, 32 + i as u64, payload.len(), payload.clone());
+    }
+    b.add_block(*b"DATA", attr, 11, 2 + colors.len(), attrs);
+    for i in 0..2 + colors.len() as u64 {
         let mut a = vec![0u8; 24];
-        w64(&mut a, 0, data);
+        w64(&mut a, 0, 30 + i);
         w64(&mut a, 8, 3);
-        b.add_block(*b"DATA", attr_arr, ptr, 1, a);
+        b.add_block(*b"DATA", attr_arr, 20 + i, 1, a);
     }
     b.add_block(*b"DATA", 0, 30, 9, f32s(&[0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0]));
     b.add_block(*b"DATA", 0, 31, 3, i32s(&[0, 1, 2]));
@@ -352,7 +372,7 @@ fn reviewed_crash_inputs_do_not_panic() {
     // Loop vertex 99 >= totvert 4, then Mirror indexes positions with it.
     run(&era1_modifiers(&[0, 1, 2, 99]));
     // Non-monotonic face offsets [0, 3, 1], then Smooth slices corners[3..1].
-    run(&era3_smooth(&[0, 3, 1]));
+    run(&era3_smooth(&[0, 3, 1], &[], None));
     // "O€": byte 2 of the ID name falls inside a multi-byte char.
     let (mut b, n) = base();
     b.add_block(*b"OB\0\0", n.object, 0x1000, 1, object("O\u{20AC}".as_bytes(), 0, 0, (0, 0)));
@@ -401,7 +421,8 @@ fn mutated_files_never_panic() {
     let iters = std::env::var("FUZZ_ITERS").ok().and_then(|s| s.parse().ok()).unwrap_or(1500);
     let seeds = [
         era1_modifiers(&[0, 1, 2, 3]),
-        era3_smooth(&[0, 3]),
+        era3_smooth(&[0, 3], &[], None),
+        era3_smooth(&[0, 3], &[("Col", 9, 3, vec![255; 12])], Some("Col")),
         curve_like(2, 2, 0),
         curve_like(3, 2, 2),
         props_file(1, 2, 64),
@@ -676,4 +697,27 @@ fn shared_property_group_stays_within_budget() {
     // walking all 256 entries: the work stays bounded however many objects share the group.
     let skipped = ev.manifest.diagnostics.skipped_custom_properties;
     assert!(skipped >= objects as usize - 10 && skipped <= objects as usize + 10, "{skipped}");
+}
+
+/// Blender 5.x keeps color attributes in `AttributeStorage` with `AttrType` data types.
+#[test]
+fn era3_color_attributes() {
+    let colors = |bytes: &[u8]| {
+        let file = BlendFile::parse(bytes, &ParseOptions::default()).expect("parse");
+        extract_scene(&file, 0.0).meshes[0].corner_colors.clone()
+    };
+    // Byte color on corners: sRGB to linear, alpha as is.
+    let byte = vec![255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 0, 255];
+    let c = colors(&era3_smooth(&[0, 3], &[("Col", 9, 3, byte.clone())], None)).unwrap();
+    assert_eq!(c, vec![[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 128.0 / 255.0], [0.0, 0.0, 0.0, 1.0]]);
+
+    // Float color on points, chosen by `active_color_attribute` over the first one.
+    let float = f32s(&[0.1, 0.2, 0.3, 1.0, 0.4, 0.5, 0.6, 1.0, 0.7, 0.8, 0.9, 1.0]);
+    let both = [("Col", 9, 3, byte), ("Paint", 10, 0, float)];
+    let c = colors(&era3_smooth(&[0, 3], &both, Some("Paint"))).unwrap();
+    assert_eq!(c[2], [0.7, 0.8, 0.9, 1.0]);
+
+    // A truncated payload pads with white instead of reading past the block.
+    let c = colors(&era3_smooth(&[0, 3], &[("Col", 9, 3, vec![0; 4])], None)).unwrap();
+    assert_eq!(c[1], [1.0; 4]);
 }
