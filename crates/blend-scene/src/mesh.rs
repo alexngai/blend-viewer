@@ -26,6 +26,10 @@ const ATTR_DOMAIN_CORNER: i32 = 3;
 const ATTR_STORAGE_ARRAY: i32 = 0;
 const ATTR_STORAGE_SINGLE: i32 = 1;
 
+// `Attribute.data_type` is `bke::AttrType`, not a CustomData type.
+const ATTR_TYPE_COLOR_BYTE: i32 = 9;
+const ATTR_TYPE_COLOR_FLOAT: i32 = 10;
+
 // Legacy MPoly.flag ME_SMOOTH bit
 const ME_SMOOTH: i32 = 1;
 
@@ -463,6 +467,8 @@ fn try_extract_era3_attribute_storage(
     let mut corner_uvs: Option<Vec<[f32; 2]>> = None;
     let mut face_sharp: Option<Vec<bool>> = None;
     let mut face_mat_idx: Option<Vec<u16>> = None;
+    // Color attributes as (name, CustomData type, domain, payload, is_single).
+    let mut colors: Vec<(String, i32, i32, BlockId, bool)> = Vec::new();
     let mut edges: Vec<[u32; 2]> = Vec::new();
     let edge_count = view
         .get_count("edges_num")
@@ -542,6 +548,10 @@ fn try_extract_era3_attribute_storage(
                         .collect(),
                 );
             }
+        } else if data_type == ATTR_TYPE_COLOR_BYTE || data_type == ATTR_TYPE_COLOR_FLOAT {
+            let cd_type =
+                if data_type == ATTR_TYPE_COLOR_BYTE { CD_PROP_BYTE_COLOR } else { CD_PROP_COLOR };
+            colors.push((attr_name, cd_type, domain, payload_bid, is_single));
         } else if corner_uvs.is_none()
             && domain == ATTR_DOMAIN_CORNER
             && (data_type == CD_PROP_FLOAT2 || attr_name.contains("UV"))
@@ -560,13 +570,37 @@ fn try_extract_era3_attribute_storage(
     let mut mats = face_mat_idx.unwrap_or_else(|| vec![0; actual_faces]);
     mats.resize(actual_faces, 0);
 
+    // The active color attribute (as in the viewport), else the first one.
+    let active = view.get_str("active_color_attribute");
+    let chosen = colors
+        .iter()
+        .find(|c| Some(&c.0) == active.as_ref())
+        .or_else(|| colors.first());
+    let corner_colors = chosen.and_then(|&(_, cd_type, domain, bid, single)| {
+        let n = match domain {
+            ATTR_DOMAIN_CORNER => corner_verts.len(),
+            ATTR_DOMAIN_POINT => vert_count,
+            _ => return None,
+        };
+        let cols = read_rgba_color_block(blend, bid, cd_type, if single { 1 } else { n });
+        let at = |i: usize| {
+            let c = if single { cols.first() } else { cols.get(i) };
+            c.copied().unwrap_or([1.0; 4])
+        };
+        Some(if domain == ATTR_DOMAIN_CORNER {
+            (0..corner_verts.len()).map(at).collect()
+        } else {
+            corner_verts.iter().map(|&v| at(v as usize)).collect()
+        })
+    });
+
     Some(MeshData {
         name: name.to_string(),
         positions,
         face_offsets,
         corner_verts,
         corner_uvs,
-        corner_colors: None,
+        corner_colors,
         face_sharp: sharp,
         face_material_indices: mats,
         materials: Vec::new(),
