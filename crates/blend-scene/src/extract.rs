@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use blend_dna::{BlendFile, BlockId, StructView};
 
@@ -16,7 +16,8 @@ use crate::extra_geo::{
 use crate::ir::{
     ArmatureData, CameraData, CameraProjection, CollectionNode, CurveData, Fidelity,
     FontData, GreasePencilData, HairCurvesData, InstancedCollectionData, LatticeData, LightData,
-    LightKind, MeshData, MetaBallData, ModifierSpec, ObjectKind, PointCloudData, SceneDiagnostics,
+    LightKind, MeshData, MetaBallData, ModifierSpec, ObjectKind, PointCloudData, PropertyValue,
+    SceneDiagnostics,
     SceneIR, SceneObject, SceneStats, SurfaceData, ThumbnailData, UnsupportedAnimation,
     UnsupportedModifier, UnsupportedObjectType, VolumeData,
 };
@@ -109,6 +110,8 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         nesting: 0,
         mesh_elements: 0,
         truncated: false,
+        prop_budget: PROP_BUDGET_BYTES,
+        skipped_props: 0,
         cameras: Vec::new(),
         lights: Vec::new(),
         active_camera_ob_bid,
@@ -242,6 +245,7 @@ pub fn extract_scene(blend: &BlendFile<'_>, parse_ms: f64) -> SceneIR {
         missing_external_files: ctx.mat_ctx.missing_external_files,
         unsupported_animation: ctx.unsupported_animation,
         truncated_by_budget: ctx.truncated,
+        skipped_custom_properties: ctx.skipped_props,
     };
 
     SceneIR {
@@ -309,6 +313,10 @@ struct ExtractContext<'a> {
     mesh_elements: usize,
     /// Something was dropped to stay within a budget; reported as `truncated_by_budget`.
     truncated: bool,
+    /// Bytes of custom properties left to read (see `PROP_BUDGET_BYTES`).
+    prop_budget: usize,
+    /// Custom properties left out by a limit; reported as `skipped_custom_properties`.
+    skipped_props: usize,
     cameras: Vec<CameraData>,
     lights: Vec<LightData>,
     active_camera_ob_bid: Option<BlockId>,
@@ -317,6 +325,99 @@ struct ExtractContext<'a> {
     unsupported_modifiers: Vec<UnsupportedModifier>,
     unsupported_object_types: Vec<UnsupportedObjectType>,
     unsupported_animation: Vec<UnsupportedAnimation>,
+}
+
+// `eIDPropertyType` (`DNA_ID.h`)
+const IDP_STRING: i64 = 0;
+const IDP_INT: i64 = 1;
+const IDP_FLOAT: i64 = 2;
+const IDP_ARRAY: i64 = 5;
+const IDP_GROUP: i64 = 6;
+const IDP_DOUBLE: i64 = 8;
+const IDP_BOOLEAN: i64 = 10;
+
+/// Custom-property limits for untrusted files. A property over a limit is skipped and counted.
+const MAX_PROPS_PER_OBJECT: usize = 256;
+const MAX_PROP_STRING_BYTES: usize = 4096;
+const MAX_PROP_ARRAY_LEN: usize = 1024;
+/// Key and value bytes read across the whole file, plus `PROP_ENTRY_COST` per property.
+const PROP_BUDGET_BYTES: usize = 4 << 20;
+const PROP_ENTRY_COST: usize = 32;
+/// `MAX_IDPROP_NAME`: keys are cut here, whatever size the file declares for `name`.
+const MAX_PROP_KEY_BYTES: usize = 64;
+
+enum PropSkip {
+    TooLarge,
+    Unsupported,
+}
+
+/// Reads one `IDProperty` value: string, int, float, double, boolean or a numeric array.
+fn read_id_property(prop: &StructView) -> Result<PropertyValue, PropSkip> {
+    let blend = prop.blend();
+    let h = blend.header();
+    let pointee = || {
+        prop.deref_block("data.pointer")
+            .map(|bid| blend.block_data(bid))
+            .unwrap_or(&[])
+    };
+    let val = || prop.get_i32("data.val").ok_or(PropSkip::Unsupported);
+    let value = match prop.get_int_any("type").ok_or(PropSkip::Unsupported)? {
+        IDP_INT => PropertyValue::Number(val()? as f64),
+        IDP_BOOLEAN => PropertyValue::Bool(val()? != 0),
+        IDP_FLOAT => PropertyValue::Number(f32::from_bits(val()? as u32) as f64),
+        IDP_DOUBLE => {
+            // Stored across `data.val` and `data.val2`.
+            let data = prop.sub_struct("data").ok_or(PropSkip::Unsupported)?;
+            let off = data.struct_def().field("val").ok_or(PropSkip::Unsupported)?.offset;
+            let b = data.raw_bytes().get(off..).and_then(|b| b.get(..8));
+            PropertyValue::Number(h.read_f64(b.ok_or(PropSkip::Unsupported)?))
+        }
+        // Subtype 1 is a byte string (`IDP_STRING_SUB_BYTE`), not text.
+        IDP_STRING if prop.get_int_any("subtype") == Some(1) => {
+            return Err(PropSkip::Unsupported);
+        }
+        IDP_STRING => {
+            let bytes = pointee();
+            let bytes = &bytes[..bytes.len().min(prop.get_count("len").unwrap_or(0))];
+            let end = bytes
+                .iter()
+                .take(MAX_PROP_STRING_BYTES + 1)
+                .position(|&b| b == 0)
+                .unwrap_or(bytes.len());
+            if end > MAX_PROP_STRING_BYTES {
+                return Err(PropSkip::TooLarge);
+            }
+            PropertyValue::String(String::from_utf8_lossy(&bytes[..end]).into_owned())
+        }
+        IDP_ARRAY => {
+            let len = prop.get_count("len").unwrap_or(0);
+            if len > MAX_PROP_ARRAY_LEN {
+                return Err(PropSkip::TooLarge);
+            }
+            let subtype = prop.get_int_any("subtype").unwrap_or(-1);
+            let size = match subtype {
+                IDP_INT | IDP_FLOAT => 4,
+                IDP_DOUBLE => 8,
+                IDP_BOOLEAN => 1, // int8_t
+                _ => return Err(PropSkip::Unsupported),
+            };
+            let values = pointee().chunks_exact(size).take(len).map(|b| match subtype {
+                IDP_INT => h.read_i32(b) as f64,
+                IDP_FLOAT => h.read_f32(b) as f64,
+                IDP_DOUBLE => h.read_f64(b),
+                _ => (b[0] != 0) as u8 as f64,
+            });
+            PropertyValue::Array(values.collect())
+        }
+        _ => return Err(PropSkip::Unsupported),
+    };
+    // JSON has no NaN or Infinity: serde would write `null` where callers expect a number.
+    let finite = match &value {
+        PropertyValue::Number(n) => n.is_finite(),
+        PropertyValue::Array(a) => a.iter().all(|n| n.is_finite()),
+        _ => true,
+    };
+    if finite { Ok(value) } else { Err(PropSkip::Unsupported) }
 }
 
 /// Max nesting of collections and collection instances. The renderer stops instancing at 8
@@ -409,16 +510,61 @@ impl<'a> ExtractContext<'a> {
             return Some(existing);
         }
 
-        let parent_bid = self
-            .blend
-            .block_view(ob_bid)
-            .and_then(|v| v.deref_block("parent"));
-        let obj = self.build_object(ob_bid, collection_visible, true)?;
+        let view = self.blend.block_view(ob_bid);
+        let parent_bid = view.and_then(|v| v.deref_block("parent"));
+        let mut obj = self.build_object(ob_bid, collection_visible, true)?;
+        if let Some(view) = view {
+            obj.properties = self.custom_properties(&view);
+        }
         let idx = self.objects.len();
         self.objects.push(obj);
         self.object_parent_bids.push(parent_bid);
         self.object_map.insert(ob_bid, idx);
         Some(idx)
+    }
+
+    /// Reads an object's custom properties (`obj["key"]`) within the limits below.
+    fn custom_properties(&mut self, ob: &StructView<'a>) -> BTreeMap<String, PropertyValue> {
+        let mut out = BTreeMap::new();
+        let Some(root) = ob.deref_struct_as("id.properties", "IDProperty") else {
+            return out;
+        };
+        if root.get_int_any("type") != Some(IDP_GROUP) {
+            return out;
+        }
+        for (i, (_, prop)) in root.iter_listbase_as("data.group", "IDProperty").enumerate() {
+            if i == MAX_PROPS_PER_OBJECT {
+                self.skipped_props += 1; // the rest of the list, counted once
+                break;
+            }
+            let raw = prop.get_bytes("name").unwrap_or(&[]);
+            let raw = &raw[..raw.len().min(MAX_PROP_KEY_BYTES)];
+            let key = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())];
+            let key = String::from_utf8_lossy(key).into_owned();
+            // A hostile file can point every object at one group: once the budget is spent,
+            // stop walking lists (the rest of each counts as one skip), or the work is unbounded.
+            if self.prop_budget < key.len() + PROP_ENTRY_COST {
+                self.skipped_props += 1;
+                break;
+            }
+            let value = read_id_property(&prop);
+            let cost = match &value {
+                Ok(PropertyValue::String(s)) => s.len(),
+                Ok(PropertyValue::Array(a)) => a.len() * 8,
+                Err(PropSkip::TooLarge) => MAX_PROP_STRING_BYTES,
+                _ => 8,
+            };
+            let spent = key.len() + PROP_ENTRY_COST + cost;
+            self.prop_budget = self.prop_budget.saturating_sub(spent);
+            match value {
+                Ok(v) if !key.is_empty() => {
+                    out.insert(key, v);
+                }
+                Err(PropSkip::TooLarge) => self.skipped_props += 1,
+                _ => {}
+            }
+        }
+        out
     }
 
     fn build_object(
@@ -693,6 +839,7 @@ impl<'a> ExtractContext<'a> {
             nla_strips,
             drivers: Vec::new(),
             armature_preserve_volume,
+            properties: BTreeMap::new(),
         })
     }
 

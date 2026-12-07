@@ -36,7 +36,12 @@ export interface SceneDiagnostics {
     detail: string;
   }>;
   truncatedByBudget: boolean;
+  /** Custom properties left out by the untrusted-input limits (size, count per object, total). */
+  skippedCustomProperties: number;
 }
+
+/** A Blender custom property value. Boolean arrays hold 0 and 1. */
+export type CustomPropertyValue = string | number | boolean | number[];
 
 export interface Aabb {
   min: [number, number, number];
@@ -288,6 +293,11 @@ export interface ManifestObject {
   nlaStrips?: NlaStripData[];
   drivers?: DriverData[];
   armaturePreserveVolume?: boolean;
+  /**
+   * The object's custom properties (`obj["key"]` in Blender; node `extras` after a glTF
+   * import). Absent when it has none. Nested groups and datablock pointers are left out.
+   */
+  properties?: Record<string, CustomPropertyValue>;
 }
 
 export interface MorphTargetDesc {

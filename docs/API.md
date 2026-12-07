@@ -59,6 +59,9 @@ viewer.frameBounds();
 // Object visibility by index into viewer.manifest.objects
 viewer.setObjectVisibility(2, false);
 
+// Custom properties (obj["key"] in Blender, or glTF node extras) map objects to your own ids
+const screens = viewer.manifest?.objects.filter((o) => o.properties?.term === "Screen");
+
 // HDR Post-Processing
 viewer.setToneMapping("agx"); // "agx" | "aces" | "filmic" | "standard"
 viewer.setBloomEnabled(true);
@@ -174,6 +177,7 @@ interface SceneDiagnostics {
   missingExternalFiles: string[];
   unsupportedAnimation?: Array<{ ownerName: string; detail: string }>;
   truncatedByBudget: boolean;
+  skippedCustomProperties: number; // over 4 KB strings, 1,024-element arrays, 256 per object or 4 MB in all
 }
 ```
 

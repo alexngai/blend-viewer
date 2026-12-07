@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 use blend_scene::{
     ActionData, ArmatureData, CameraProjection, CollectionNode, ConstraintData, DriverData,
     Fidelity, LightKind, MaterialData, MeshData, ModifierSpec, NlaStripData, ObjectKind,
-    PackedImageData, PoseChannelData, SceneDiagnostics, SceneIR, SceneObject, Timeline,
-    TransformChannels, UnsupportedModifier, WorldData,
+    PackedImageData, PoseChannelData, PropertyValue, SceneDiagnostics, SceneIR, SceneObject,
+    Timeline, TransformChannels, UnsupportedModifier, WorldData,
 };
 use serde::Serialize;
 
@@ -123,6 +123,8 @@ pub struct ManifestObject {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub drivers: Vec<DriverData>,
     pub armature_preserve_volume: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub properties: BTreeMap<String, PropertyValue>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -608,6 +610,7 @@ pub fn evaluate_scene(mut scene: SceneIR, options: &EvalOptions) -> EvaluatedSce
             nla_strips: obj.nla_strips.clone(),
             drivers: obj.drivers.clone(),
             armature_preserve_volume: obj.armature_preserve_volume,
+            properties: obj.properties.clone(),
         });
     }
 

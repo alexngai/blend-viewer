@@ -285,6 +285,36 @@ def make_pbr_mat(name, color, metallic=0.0, roughness=0.4):
     return mat
 
 
+def build_custom_properties_fixture(out_dir):
+    """32: custom (ID) properties on objects, as Blender's glTF importer writes node extras."""
+    clear_scene()
+    bpy.ops.mesh.primitive_cube_add(size=0.12, location=(0.0, 0.0, 0.5))
+    stick = bpy.context.active_object
+    stick.name = "Stick"
+    stick["id"] = "stick-0"
+    stick["level"] = 0
+    for i in range(1, 4):  # linked duplicates (Alt+D) share the mesh, not the properties
+        dup = stick.copy()
+        dup.location.x = 0.3 * i
+        dup["id"] = f"stick-{i}"
+        dup["level"] = i
+        bpy.context.collection.objects.link(dup)
+
+    bpy.ops.mesh.primitive_cube_add(size=0.5, location=(0.0, 1.0, 0.25))
+    tagged = bpy.context.active_object
+    tagged.name = "Tagged"
+    tagged["ratio"] = 0.25
+    tagged["ok"] = True
+    tagged["color"] = [0.1, 0.2, 0.3]
+    tagged["counts"] = [1, 2, 3]
+    tagged["flags"] = [True, False]
+    tagged["meta"] = {"a": 1}  # nested group: left out
+    tagged["huge"] = "x" * 5000  # over the 4096-byte limit: skipped and counted
+
+    add_default_cam_and_light()
+    save_fixture(out_dir, "32_custom_properties", export_glb=False)
+
+
 def build_all_fixtures(out_dir):
     os.makedirs(out_dir, exist_ok=True)
     tmp_dir = os.path.join(out_dir, "_tmp_assets")
@@ -1946,12 +1976,14 @@ def build_all_fixtures(out_dir):
     add_default_cam_and_light()
     save_fixture(out_dir, "31_m12_geonodes_instancing_physics", compress_zstd=True)
 
+    build_custom_properties_fixture(out_dir)
+
     shutil.rmtree(tmp_dir, ignore_errors=True)
     # Remove any .blend1 backup files
     for fname in os.listdir(out_dir):
         if fname.endswith(".blend1"):
             os.remove(os.path.join(out_dir, fname))
-    print(f"Generated 31 fixtures in {out_dir}")
+    print(f"Generated 32 fixtures in {out_dir}")
 
 
 if __name__ == "__main__":

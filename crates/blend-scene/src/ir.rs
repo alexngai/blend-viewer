@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use blend_dna::Compression;
 use serde::Serialize;
 
@@ -60,6 +62,8 @@ pub struct SceneDiagnostics {
     pub missing_external_files: Vec<String>,
     pub unsupported_animation: Vec<UnsupportedAnimation>,
     pub truncated_by_budget: bool,
+    /// Custom properties left out by the untrusted-input limits in `extract.rs`.
+    pub skipped_custom_properties: usize,
 }
 
 /// Outliner collection tree node.
@@ -738,6 +742,20 @@ pub struct SceneObject {
     pub drivers: Vec<DriverData>,
     /// True when the object's Armature modifier has `ARM_DEF_QUATERNION` (Preserve Volume).
     pub armature_preserve_volume: bool,
+    /// Custom properties (`obj["key"]`) of top-level scene objects. Nested groups,
+    /// datablock pointers and arrays of groups are left out.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub properties: BTreeMap<String, PropertyValue>,
+}
+
+/// A custom (ID) property value. Ints and floats are numbers; boolean arrays hold 0 and 1.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+pub enum PropertyValue {
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<f64>),
 }
 
 /// Extracted collection targeted by one or more `OB_EMPTY` collection instances.
