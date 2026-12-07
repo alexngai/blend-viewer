@@ -1,3 +1,4 @@
+import { isGlb, loadGlb } from "./gltf-session.js";
 import { NoopBakeProvider, type BakeProvider, type BakeResult } from "./bake-provider.js";
 import { normalizeClipPlanes, WebGL2Renderer, type CameraPreset } from "./renderer/webgl2-renderer.js";
 import type {
@@ -35,7 +36,7 @@ export interface BlendViewerEventMap {
  * Embeddable `<blend-viewer>` Web Component.
  *
  * Attributes:
- * - `src`: URL to a `.blend` file (uncompressed, gzip, or seekable zstd)
+ * - `src`: URL to a `.blend` file (uncompressed, gzip, or seekable zstd) or a binary glTF (`.glb`)
  * - `wasm-src`: optional override URL for `blend_wasm.wasm`
  * - `shading`: `"auto"` (default) | `"wireframe"` | `"clay"` | `"material"`
  * - `outliner`: `"collapsed"` (default) | `"open"`
@@ -280,29 +281,31 @@ export class BlendViewerElement extends BaseElement {
     }
   }
 
-  /** Loads a `.blend` file from a URL. */
+  /** Loads a `.blend` or binary glTF (`.glb`) file from a URL. */
   loadUrl(url: string, options?: LoadOptions): Promise<ViewerManifest> {
+    // Fetch the WASM engine alongside the file, unless the file is a .glb (pure JS).
+    const prefetchEngine = !/\.glb(?:[?#]|$)/i.test(url);
     return this.load(async (signal) => {
-      this.setStatus("Fetching .blend…");
+      this.setStatus("Fetching…");
       const resp = await fetch(url, { signal });
       if (!resp.ok) throw new Error(`Failed to fetch ${url} (${resp.status})`);
       return { bytes: new Uint8Array(await resp.arrayBuffer()), source: url };
-    }, options);
+    }, options, true, prefetchEngine);
   }
 
-  /** Loads a `.blend` file directly from an `ArrayBuffer` or `Uint8Array`. */
+  /** Loads a `.blend` or `.glb` file directly from an `ArrayBuffer` or `Uint8Array`. */
   loadBuffer(data: ArrayBuffer | Uint8Array, options?: LoadOptions): Promise<ViewerManifest> {
     // Own copy: the caller may reuse its buffer, and a later bake re-sends it.
     const bytes = (data instanceof Uint8Array ? data : new Uint8Array(data)).slice();
-    return this.load(async () => ({ bytes, source: bytes.buffer }), options);
+    return this.load(async () => ({ bytes, source: bytes.buffer }), options, true, !isGlb(bytes));
   }
 
-  /** Loads a `.blend` file from a browser `File` or `Blob` (e.g. from `<input type="file">`). */
+  /** Loads a `.blend` or `.glb` file from a browser `File` or `Blob` (e.g. from `<input type="file">`). */
   loadFile(file: File | Blob, options?: LoadOptions): Promise<ViewerManifest> {
     return this.load(async () => {
       const buf = await file.arrayBuffer();
       return { bytes: new Uint8Array(buf), source: buf };
-    }, options);
+    }, options, true, !(file instanceof File && /\.glb$/i.test(file.name)));
   }
 
   /**
@@ -312,22 +315,33 @@ export class BlendViewerElement extends BaseElement {
   private async load(
     read: (signal: AbortSignal) => Promise<{ bytes: Uint8Array; source: ArrayBuffer | string }>,
     options?: LoadOptions,
-    autoBakeAllowed = true
+    autoBakeAllowed = true,
+    prefetchEngine = true
   ): Promise<ViewerManifest> {
     this.loadAbort?.abort();
     const ctl = (this.loadAbort = new AbortController());
     try {
-      const [{ bytes, source }, engine] = await Promise.all([read(ctl.signal), this.getEngine()]);
+      // A failed prefetch is handled in getEngine; a .blend load awaits it again below.
+      if (prefetchEngine) void this.getEngine();
+      const { bytes, source } = await read(ctl.signal);
       ctl.signal.throwIfAborted();
 
-      this.setStatus("Parsing .blend…");
       let session: LoadedBlendSession;
-      try {
-        session = engine.load(bytes, options);
-      } catch (err) {
-        // A Rust panic traps the instance and leaks its memory: start a fresh one next time.
-        if (err instanceof WebAssembly.RuntimeError) this.enginePromise = null;
-        throw err;
+      const gltf = isGlb(bytes);
+      if (gltf) {
+        this.setStatus("Parsing .glb…");
+        session = loadGlb(bytes, options);
+      } else {
+        const engine = await this.getEngine();
+        ctl.signal.throwIfAborted();
+        this.setStatus("Parsing .blend…");
+        try {
+          session = engine.load(bytes, options);
+        } catch (err) {
+          // A Rust panic traps the instance and leaks its memory: start a fresh one next time.
+          if (err instanceof WebAssembly.RuntimeError) this.enginePromise = null;
+          throw err;
+        }
       }
 
       // Immediately surface embedded TEST thumbnail poster if present
@@ -336,7 +350,8 @@ export class BlendViewerElement extends BaseElement {
       this.bakeAbort?.abort();
       this.currentSession?.dispose();
       this.currentSession = session;
-      this.currentSource = source;
+      // Only a .blend goes to the bake provider: null keeps triggerBake and Upgrade off for glTF.
+      this.currentSource = gltf ? null : source;
       this.autoBakeAllowed = autoBakeAllowed;
       this.isBaked = false;
       this.bakedGlb = null;
@@ -796,10 +811,10 @@ export class BlendViewerElement extends BaseElement {
       <canvas class="bv-canvas"></canvas>
       <canvas class="bv-poster"></canvas>
       <div class="bv-empty-hint">
-        <strong>Drop a .blend file here</strong>
+        <strong>Drop a .blend or .glb file here</strong>
         <span>Raw, Gzip, or Zstd · Blender 2.8 – 5.x · 100% client-side WASM</span>
       </div>
-      <div class="bv-drop-overlay">Drop .blend file to inspect</div>
+      <div class="bv-drop-overlay">Drop .blend or .glb file to inspect</div>
 
       <div class="bv-topbar">
         <div class="bv-group">
@@ -970,7 +985,7 @@ export class BlendViewerElement extends BaseElement {
         return { bytes: new Uint8Array(buf), source: buf };
       };
       // autoBakeAllowed=false: never upload a user's local file without an explicit click.
-      this.load(read, undefined, false).catch(() => {}); // reported via status + `blend-error`
+      this.load(read, undefined, false, !/\.glb$/i.test(file.name)).catch(() => {}); // reported via status + `blend-error`
     });
   }
 
@@ -1167,7 +1182,8 @@ export class BlendViewerElement extends BaseElement {
       d.unsupportedModifiers.length +
       d.unsupportedObjectTypes.length +
       d.unsupportedShaderNodes.length +
-      d.missingExternalFiles.length;
+      d.missingExternalFiles.length +
+      (d.unsupportedExtensions?.length ?? 0);
 
     this.diagBtnEl.style.display = "inline-flex";
     this.diagBtnEl.innerHTML = `<span class="bv-dot ${dotClass}"></span><span>${fidelityLabel}${
@@ -1175,7 +1191,9 @@ export class BlendViewerElement extends BaseElement {
     }</span>`;
 
     const sections: string[] = [
-      `<div class="bv-diag-row"><span>Blender Version</span><strong>${escapeHtml(d.blenderVersion)} (v${d.fileFormatVersion})</strong></div>`,
+      this.currentSource
+        ? `<div class="bv-diag-row"><span>Blender Version</span><strong>${escapeHtml(d.blenderVersion)} (v${d.fileFormatVersion})</strong></div>`
+        : `<div class="bv-diag-row"><span>Format</span><strong>${escapeHtml(d.blenderVersion)}</strong></div>`,
       `<div class="bv-diag-row"><span>Compression</span><strong>${escapeHtml(d.compression)}</strong></div>`,
       `<div class="bv-diag-row"><span>Materials / Packed Images</span><strong>${d.stats.materials} / ${d.stats.packedImages}</strong></div>`,
       `<div class="bv-diag-row"><span>Client Parse Time</span><strong>${d.stats.parseMs.toFixed(1)} ms</strong></div>`,
@@ -1219,15 +1237,21 @@ export class BlendViewerElement extends BaseElement {
         `<div class="bv-diag-section"><h4>Unpacked / External Files</h4><ul class="bv-diag-list">${items}</ul></div>`
       );
     }
+    if (d.unsupportedExtensions?.length) {
+      const items = d.unsupportedExtensions.map((e) => `<li><code>${escapeHtml(e)}</code></li>`).join("");
+      sections.push(
+        `<div class="bv-diag-section"><h4>Ignored glTF Extensions</h4><ul class="bv-diag-list">${items}</ul></div>`
+      );
+    }
     if (d.truncatedByBudget) {
       sections.push(
-        `<div class="bv-diag-section"><h4>Budget Cap</h4><ul class="bv-diag-list"><li>Mesh geometry truncated by triangle budget.</li></ul></div>`
+        `<div class="bv-diag-section"><h4>Budget Cap</h4><ul class="bv-diag-list"><li>Some geometry was left out by a load budget (triangles, size, draw calls or objects).</li></ul></div>`
       );
     }
 
     this.diagDrawerEl.innerHTML = sections.join("");
 
-    if (!this.isBaked && d.fidelity !== "full" && this._bakeProvider.shouldBake(d)) {
+    if (this.currentSource && !this.isBaked && d.fidelity !== "full" && this._bakeProvider.shouldBake(d)) {
       const btn = document.createElement("button");
       btn.className = "bv-upgrade-btn";
       btn.textContent = `Upgrade fidelity (${this._bakeProvider.name})`;

@@ -11,7 +11,7 @@ This document covers the complete public TypeScript API, data structures, entry 
 | Subpath | Description | DOM Required? |
 |---|---|---|
 | `blend-viewer` | Registers the `<blend-viewer>` custom element and exports all classes, helpers, and TypeScript types. | Yes (safe no-op if `customElements` is undefined) |
-| `blend-viewer/engine` | Side-effect-free headless WASM engine, animation evaluator, driver evaluator, Radiance `.hdr` decoder, and `.glb` parser. | No (Node.js, Deno, Bun, Web Workers, SSR) |
+| `blend-viewer/engine` | Side-effect-free headless WASM engine, glTF session loader (`loadGlb`), animation evaluator, driver evaluator, Radiance `.hdr` decoder, and `.glb` parser. | No (Node.js, Deno, Bun, Web Workers, SSR) |
 | `blend-viewer/bake-http` | `HttpBakeProvider` for optional server-side headless-Blender `.glb` fallback. | No |
 | `blend-viewer/wasm` | Direct path to `wasm/blend_wasm.wasm` (`259 KB` gzipped, zero imports). | — |
 
@@ -44,6 +44,18 @@ await viewer.loadFile(file);
 // 3. From ArrayBuffer or Uint8Array
 await viewer.loadBuffer(uint8Array);
 ```
+
+### Loading glTF (`.glb`)
+
+All three methods also take binary glTF 2.0, recognised by its `glTF` magic bytes. A glb loads in plain JavaScript without fetching the WASM engine (`loadUrl` and `loadFile` skip the prefetch when the name ends in `.glb`). The result is the same `ViewerManifest`, so picking, styles, visibility, cameras and section planes work as for a `.blend`. Positions in the API are Z-up, as Blender's glTF importer sees the file: Blender (x, y, z) = glTF (x, −z, y).
+
+- **Nodes** become `manifest.objects`, with names and `parentIndex`; `extras` become `properties` under the same limits as Blender custom properties (nested objects are left out). Cameras and lights get the importer's 90° turn about X in `restMatrixZup`.
+- **`EXT_mesh_gpu_instancing`** (TRANSLATION, ROTATION, SCALE): each instance becomes an object named `Node[i]`, a child of the instancing node (kind `EMPTY`), and carries the node's `properties`. Each instancing node also gets a collection in `rootCollection.children`. Instances share one geometry and draw instanced. Each instance's properties count against the 4 MB property budget, as separate Blender objects would.
+- **Materials**: core `pbrMetallicRoughness` factors, base colour and normal textures (`TEXCOORD_0`), `emissiveFactor` with `KHR_materials_emissive_strength`. `BLEND` and `MASK` draw blended (no alpha cutoff). Metallic-roughness, emissive and occlusion textures are ignored and listed in `unsupportedShaderNodes`; `COLOR_0` is ignored.
+- **Cameras and `KHR_lights_punctual`** convert as Blender's importer does (light units ÷ 683 lm/W).
+- **Not supported**: Draco/meshopt compression or any other *required* extension (the load throws), external `.bin` buffers, sparse accessors and accessors without a buffer view, non-triangle primitives, and animation, skins and morph targets (drawn at rest and reported). Images given by `uri` go through `assetResolver`. Extensions the file uses but the loader ignores are listed in `diagnostics.unsupportedExtensions`.
+- **Limits**: `maxTriangles` caps the unique triangles (default 2,000,000) and drawn triangles at 8× that; `maxDecompressedBytes` caps the unpacked geometry (default 256 MiB); 100,000 draw calls and 200,000 objects. Budgets are checked from the declared sizes before anything is read. Anything over a cap is left out and sets `truncatedByBudget`.
+- **Bake**: a glb is never sent to the `BakeProvider`.
 
 ### Controlling Viewport, Camera & Post-Processing
 
@@ -186,12 +198,12 @@ Each entry in `manifest.drawCalls` references byte offsets into `session.getGeom
 
 ## 4. `SceneDiagnostics` & Fidelity Levels
 
-Every parsed `.blend` returns `manifest.diagnostics: SceneDiagnostics`:
+Every parsed `.blend` or `.glb` returns `manifest.diagnostics: SceneDiagnostics`:
 
 ```ts
 interface SceneDiagnostics {
-  blenderVersion: string;          // e.g. "4.0.2" or "5.0.0"
-  fileFormatVersion: 0 | 1;        // 0 = Blender <= 4.5, 1 = Blender 5.0+
+  blenderVersion: string;          // e.g. "4.0.2" or "5.0.0"; "glTF 2.0" for a .glb
+  fileFormatVersion: 0 | 1;        // 0 = Blender <= 4.5 (and any .glb), 1 = Blender 5.0+
   compression: "none" | "gzip" | "zstd";
   fidelity: "full" | "partial" | "base-only";
   stats: {
@@ -212,6 +224,7 @@ interface SceneDiagnostics {
   unsupportedShaderNodes: Array<{ materialName: string; nodeIdname: string }>;
   missingExternalFiles: string[];
   unsupportedAnimation?: Array<{ ownerName: string; detail: string }>;
+  unsupportedExtensions?: string[]; // glTF only: extensions used but ignored
   truncatedByBudget: boolean;
   skippedCustomProperties: number; // over 4 KB strings, 1,024-element arrays, 256 per object or 4 MB in all
 }
@@ -263,6 +276,7 @@ A reference stateless headless-Blender HTTP bake worker + `Dockerfile` is includ
 | `evaluateFCurve(fcurve, frame)` | Evaluates a single Bezier/Linear/Constant F-Curve (including `CYCLES` extrapolation). |
 | `evaluateDriverExpression(expr, vars)` | 100% sandboxed recursive-descent arithmetic/trig expression evaluator (zero `eval` or `Function`). |
 | `decodeRadianceHdr(bytes)` | Clean-room Radiance `.hdr` (RGBE / adaptive RLE) decoder returning `Float32Array` RGBA data. |
+| `isGlb(bytes)` / `loadGlb(bytes, options?)` | Detects binary glTF and loads it as a `LoadedBlendSession` (manifest plus geometry arena), as the element does. Pure JS. |
 | `parseGlb(buffer)` | Minimal binary glTF 2.0 (`.glb`) parser used for `BakeProvider` hot-swaps. |
 | `WebGL2Renderer` | Standalone WebGL2 PBR/HDR/Shadow/Skinning renderer if you want to drive a `<canvas>` directly without the Shadow DOM HUD. |
 

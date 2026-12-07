@@ -60,6 +60,7 @@ Each image is a `<blend-viewer>` screenshot of a `.blend` file from the [fixture
 - **Geometry Nodes & Baked Physics PointCache (Milestone 12):**
   - **Geometry Nodes DAG Compiler & Evaluator:** Clean-room evaluation of 17 ops (`GroupInput`, `MeshCube`, `MeshUvSphere`, `MeshIcoSphere`, `MeshCone`, `MeshCylinder`, `MeshGrid`, `Transform`, multi-material `JoinGeometry`, `SubdivisionSurface`, `SetShadeSmooth`, `SetMaterial`, `SetPosition`, `ExtrudeMesh`, `MeshToPoints`, `DistributePointsOnFaces`, `InstanceOnPoints`).
   - **Baked Physics Caches:** `PTCacheMem` (`BPHYS_DATA_LOCATION`) extraction & object-local deformation for baked **Cloth** and **Soft Body** modifiers.
+- **Binary glTF (`.glb`):** loads through the same element API without the WASM engine: nodes become objects, `extras` become `properties`, `EXT_mesh_gpu_instancing` instances draw instanced, plus cameras, `KHR_lights_punctual` and `KHR_materials_emissive_strength`, with the same untrusted-input limits as `.blend`.
 - **Permissively licensed:** Clean-room implementation (`MIT OR Apache-2.0`).
 - **Roadmap:** See [ROADMAP.md](./ROADMAP.md) for all completed milestones (M0–M12).
 

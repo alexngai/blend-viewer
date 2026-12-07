@@ -26,6 +26,7 @@ Screenshots of `<blend-viewer>` rendering `.blend` files in the browser. More in
 - **Rich Geometry & 30+ Modifiers:** Meshes (N-gon ear-clipping), Collection Instances, Bezier/Poly/NURBS Curves & 3D Text, MetaBalls, NURBS Surfaces, Point Clouds, Hair Curves, Grease Pencil (legacy & v3), Volumes, Lattices, 30 clean-room modifiers, a 17-op **Geometry Nodes** evaluator, and baked **Cloth / Soft Body** `PointCache` playback.
 - **PBR Shading, Lighting & Post-Processing:** `bNodeTree` → GLSL ES 3.0 transpiler (Principled BSDF, Clearcoat, Glass/Transmission, SSS, Sheen, Volumes, Nishita Sky, procedural Noise/Voronoi/Wave/Brick/Magic/Checker/Gradient, Bump/NormalMap), Dual `1024×1024` PCF Shadow Maps, clean-room Radiance `.hdr` (RGBE) mipmapped IBL & Skybox, quarter-res HDR Bloom, and **AgX / ACES / Filmic / Standard** tone mapping.
 - **Animation & Rigging:** Classic & Blender 4.4+ layered Actions, Bezier/Linear/Constant F-Curves, `FMod_Cycles`, multi-track NLA blending, GPU Linear Blend & **Dual-Quaternion Skinning** (`Preserve Volume`), Shape Keys with live normal recomputation, Constraints + 2-Bone/CCD IK with Pole Targets, and a 100% sandboxed arithmetic Driver evaluator (zero `eval`).
+- **glTF too:** `loadUrl`, `loadBuffer` and `loadFile` also load binary glTF (`.glb`) in plain JS, with `EXT_mesh_gpu_instancing` (drawn instanced), node `extras` as `properties`, cameras and `KHR_lights_punctual`; picking, styles and section planes work the same. See [API.md](../../docs/API.md#loading-gltf-glb).
 - **Honest Diagnostics & Optional Bake Seam:** Surfaces exact fidelity status (`full` / `partial` / `base-only`) and supports an optional `BakeProvider` (including built-in `HttpBakeProvider`) to hot-swap a server-baked `.glb` while preserving camera state.
 
 ---
@@ -213,9 +214,9 @@ viewer.bakeProvider = new HttpBakeProvider({
 
 | Method | Signature | Description |
 |---|---|---|
-| `loadUrl` | `(url: string, options?: LoadOptions) => Promise<ViewerManifest>` | Fetches and loads a `.blend` from a URL. |
-| `loadBuffer` | `(data: ArrayBuffer \| Uint8Array, options?: LoadOptions) => Promise<ViewerManifest>` | Loads a `.blend` directly from memory. |
-| `loadFile` | `(file: File \| Blob, options?: LoadOptions) => Promise<ViewerManifest>` | Loads a `.blend` from a browser `File` or `Blob`. |
+| `loadUrl` | `(url: string, options?: LoadOptions) => Promise<ViewerManifest>` | Fetches and loads a `.blend` or `.glb` from a URL. |
+| `loadBuffer` | `(data: ArrayBuffer \| Uint8Array, options?: LoadOptions) => Promise<ViewerManifest>` | Loads a `.blend` or `.glb` directly from memory. |
+| `loadFile` | `(file: File \| Blob, options?: LoadOptions) => Promise<ViewerManifest>` | Loads a `.blend` or `.glb` from a browser `File` or `Blob`. |
 | `setShading` | `(mode: ShadingMode) => void` | Changes viewport shading mode. |
 | `setCamera` | `(target: CameraPreset \| "active" \| "orbit" \| number) => void` | Switches to a preset, `"orbit"`, `"active"`, or scene camera index. |
 | `frameBounds` | `() => void` | Frames the orbit camera to fit the visible objects. |
