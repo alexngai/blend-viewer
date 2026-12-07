@@ -443,6 +443,28 @@ for (const [file, expectedTris] of [
   session.dispose();
 }
 
+// 17b. Custom properties (obj["key"]) reach the manifest, linked duplicates included
+{
+  const data = fs.readFileSync(path.join(fixturesDir, "32_custom_properties.blend"));
+  const session = engine.load(data);
+  const { objects, diagnostics } = session.manifest;
+  const byName = Object.fromEntries(objects.map((o) => [o.name, o]));
+  for (let i = 0; i < 4; i++) {
+    const o = byName[i === 0 ? "Stick" : `Stick.00${i}`];
+    assert.deepEqual(o.properties, { id: `stick-${i}`, level: i });
+  }
+  assert.deepEqual(byName.Tagged.properties, {
+    ratio: 0.25,
+    ok: true,
+    color: [0.1, 0.2, 0.3],
+    counts: [1, 2, 3],
+    flags: [1, 0],
+  });
+  assert.equal(byName.MainCamera.properties, undefined);
+  assert.equal(diagnostics.skippedCustomProperties, 1); // the 5,000-character "huge"
+  session.dispose();
+}
+
 // 18. Verify error handling on corrupted input
 {
   assert.throws(() => engine.load(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])));

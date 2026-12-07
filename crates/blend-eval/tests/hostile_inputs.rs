@@ -404,6 +404,7 @@ fn mutated_files_never_panic() {
         era3_smooth(&[0, 3]),
         curve_like(2, 2, 0),
         curve_like(3, 2, 2),
+        props_file(1, 2, 64),
     ];
     const INTERESTING: [i32; 10] = [0, 1, -1, 2, 3, 99, 0x7FFF_FFFF, i32::MIN, 0x1_0000, 0xFF_FFFF];
     let mut seed: u64 = 0x5EED_B1E7_D00D_F00D;
@@ -522,4 +523,157 @@ fn deep_instance_chain_fits_wasm_default_stack() {
         .unwrap()
         .join()
         .expect("stack overflow or panic");
+}
+
+/// `objects` Empties whose `id.properties` all point at one group: `id`, `level`, `ratio`,
+/// `vec`, a 5000-byte string, a nested group, then `fill` 4000-byte strings. `IDProperty.name`
+/// is declared `char name[name_len]`; past 64, `level` is named with 100 `k`s and no NUL.
+fn props_file(objects: u64, fill: u64, name_len: usize) -> Vec<u8> {
+    // IDProperty (v0, 64-bit): next 0, type 16, subtype 17, name 20, then data.pointer,
+    // data.group first/last, data.val/val2, len, totallen.
+    let data = 24 + name_len;
+    let (group, val, len, size) = (data + 8, data + 24, data + 32, data + 40);
+    let idprop = |next: u64, ty: u8, name: &str| {
+        let mut p = vec![0u8; size];
+        w64(&mut p, 0, next);
+        p[16] = ty;
+        p[20..20 + name.len()].copy_from_slice(name.as_bytes());
+        p
+    };
+
+    let mut b = SynthBlendBuilder::new_v0(8, Endianness::Little, 405);
+    b.add_struct("ID", 72, vec![("char", "name[64]"), ("IDProperty", "*properties")]);
+    b.add_struct("ListBase", 16, vec![("void", "*first"), ("void", "*last")]);
+    b.add_struct(
+        "IDPropertyData",
+        32,
+        vec![("void", "*pointer"), ("ListBase", "group"), ("int", "val"), ("int", "val2")],
+    );
+    let name_decl = format!("name[{name_len}]");
+    let idp = b.add_struct(
+        "IDProperty",
+        size as u16,
+        vec![
+            ("IDProperty", "*next"),
+            ("IDProperty", "*prev"),
+            ("char", "type"),
+            ("char", "subtype"),
+            ("short", "flag"),
+            ("char", &name_decl),
+            ("int", "_pad0"),
+            ("IDPropertyData", "data"),
+            ("int", "len"),
+            ("int", "totallen"),
+        ],
+    );
+    let ob = b.add_struct(
+        "Object",
+        140,
+        vec![("ID", "id"), ("short", "type"), ("short", "_pad"), ("float", "obmat[4][4]")],
+    );
+    let object = || {
+        let mut o = vec![0u8; 140];
+        o[..3].copy_from_slice(b"OBE");
+        w64(&mut o, 64, 0x2000);
+        for k in 0..4 {
+            wf(&mut o, 76 + k * 20, 1.0);
+        }
+        o
+    };
+    b.add_block(*b"OB\0\0", ob, 0x1000, 1, object());
+
+    let count = 6 + fill;
+    let next = |i: u64| if i + 1 < count { 0x2101 + i } else { 0 };
+    let mut root = idprop(0, 6, "");
+    w64(&mut root, group, 0x2100);
+    w64(&mut root, group + 8, 0x2100 + count - 1);
+    b.add_block(*b"DATA", idp, 0x2000, 1, root);
+
+    let string = |b: &mut SynthBlendBuilder, i: u64, name: &str, ptr: u64, n: i32| {
+        let mut p = idprop(next(i), 0, name);
+        w64(&mut p, data, ptr);
+        w32(&mut p, len, n);
+        b.add_block(*b"DATA", idp, 0x2100 + i, 1, p);
+    };
+    string(&mut b, 0, "id", 0x3000, 7);
+    b.add_block(*b"DATA", 0, 0x3000, 7, b"tile-7\0".to_vec());
+    let level = if name_len > 64 { "k".repeat(100) } else { "level".into() };
+    let mut p = idprop(next(1), 1, &level);
+    w32(&mut p, val, 3);
+    b.add_block(*b"DATA", idp, 0x2101, 1, p);
+    let mut p = idprop(next(2), 8, "ratio");
+    p[val..val + 8].copy_from_slice(&0.5f64.to_le_bytes());
+    b.add_block(*b"DATA", idp, 0x2102, 1, p);
+    let mut p = idprop(next(3), 5, "vec");
+    p[17] = 2; // IDP_FLOAT elements
+    w64(&mut p, data, 0x3001);
+    w32(&mut p, len, 3);
+    b.add_block(*b"DATA", idp, 0x2103, 1, p);
+    b.add_block(*b"DATA", 0, 0x3001, 12, f32s(&[1.0, 2.0, 3.0]));
+    string(&mut b, 4, "huge", 0x3002, 5001);
+    b.add_block(*b"DATA", 0, 0x3002, 5001, [vec![b'x'; 5000], vec![0]].concat());
+    b.add_block(*b"DATA", idp, 0x2105, 1, idprop(next(5), 6, "meta"));
+    for i in 6..count {
+        string(&mut b, i, &format!("f{i}"), 0x3003, 4001);
+    }
+    b.add_block(*b"DATA", 0, 0x3003, 4001, [vec![b'y'; 4000], vec![0]].concat());
+
+    for i in 1..objects {
+        b.add_block(*b"OB\0\0", ob, 0x1000 + i, 1, object());
+    }
+    b.build()
+}
+
+#[test]
+fn custom_properties_reach_the_manifest() {
+    use blend_scene::PropertyValue::*;
+    let ev = eval(&props_file(1, 0, 64));
+    let props = &ev.manifest.objects[0].properties;
+    assert_eq!(props.get("id"), Some(&String("tile-7".into())));
+    assert_eq!(props.get("level"), Some(&Number(3.0)));
+    assert_eq!(props.get("ratio"), Some(&Number(0.5)));
+    assert_eq!(props.get("vec"), Some(&Array(vec![1.0, 2.0, 3.0])));
+    assert_eq!(props.len(), 4, "nested group and oversized string are left out");
+    assert_eq!(ev.manifest.diagnostics.skipped_custom_properties, 1);
+    let json = serde_json::to_value(&ev.manifest.objects[0]).unwrap();
+    assert_eq!(json["properties"]["id"], "tile-7");
+
+    // Past 256 properties the rest of the list is not read, and counts as one skip.
+    let ev = eval(&props_file(1, 300, 64));
+    assert_eq!(ev.manifest.objects[0].properties.len(), 4 + 250);
+    assert_eq!(ev.manifest.diagnostics.skipped_custom_properties, 2);
+
+    // NaN would serialize as `null`: left out.
+    let mut bytes = props_file(1, 0, 64);
+    let at = bytes.windows(8).position(|w| w == 0.5f64.to_le_bytes()).unwrap();
+    bytes[at..at + 8].copy_from_slice(&f64::NAN.to_le_bytes());
+    assert_eq!(eval(&bytes).manifest.objects[0].properties.get("ratio"), None);
+
+    // A hostile 60,000-byte `name` field: keys are cut to Blender's 64 bytes.
+    let ev = eval(&props_file(1, 0, 60_000));
+    let props = &ev.manifest.objects[0].properties;
+    assert_eq!(props.get(&"k".repeat(64)), Some(&Number(3.0)));
+    assert_eq!(props.get("id"), Some(&String("tile-7".into())));
+}
+
+#[test]
+fn shared_property_group_stays_within_budget() {
+    // 2,000 objects share one group of 250 x 4 KB strings: ~2 GB if each copied its own.
+    let objects = 2000;
+    let ev = eval(&props_file(objects, 250, 64));
+    let bytes: usize = ev
+        .manifest
+        .objects
+        .iter()
+        .flat_map(|o| o.properties.values())
+        .map(|v| match v {
+            blend_scene::PropertyValue::String(s) => s.len(),
+            _ => 8,
+        })
+        .sum();
+    assert!(bytes <= 4 << 20, "{bytes} bytes of properties");
+    // Once the budget is spent, each object's list stops at once (one skip), instead of
+    // walking all 256 entries: the work stays bounded however many objects share the group.
+    let skipped = ev.manifest.diagnostics.skipped_custom_properties;
+    assert!(skipped >= objects as usize - 10 && skipped <= objects as usize + 10, "{skipped}");
 }
