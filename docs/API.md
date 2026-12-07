@@ -54,7 +54,16 @@ viewer.setShading("material");
 // Camera: "orbit" | "active" | "iso" | "front" | "right" | "top" | cameraIndex
 viewer.setCamera("active");
 viewer.setCamera(0);
-viewer.frameBounds();
+viewer.frameBounds(); // fits the visible objects
+viewer.frameObjects([3, 4], { padding: 0.2 });
+
+// Camera poses are in Blender's Z-up world space; fovY is vertical, in degrees.
+// From a three.js (Y-up) camera: Blender (x, y, z) = three.js (x, -z, y).
+viewer.setCameraPose({ position: [12, -18, 9], target: [0, 0, 3], projection: "perspective", fovY: 45 });
+viewer.setCameraPose({ position: [0, 0, 50], target: [0, 0, 0], projection: "orthographic", orthoScale: 40 });
+
+// Keep two viewers on the same view (setCameraPose itself fires no event, so they don't echo)
+a.addEventListener("blend-camera-change", (ev) => b.setCameraPose(ev.detail));
 
 // Object visibility by index into viewer.manifest.objects
 viewer.setObjectVisibility(2, false);

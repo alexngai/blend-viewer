@@ -1,5 +1,6 @@
 import type {
   Aabb,
+  CameraPose,
   ManifestCamera,
   ManifestLight,
   MaterialData,
@@ -41,6 +42,10 @@ import {
 } from "./shaders.js";
 
 export type CameraPreset = "orbit" | "front" | "right" | "top" | "iso";
+
+const zupToYup = (v: ArrayLike<number>): Vec3 => [v[0], v[2], -v[1]];
+const yupToZup = (v: ArrayLike<number>): Vec3 => [v[0], -v[2], v[1]];
+const MAX_PITCH = Math.PI * 0.495;
 
 interface GpuDrawCall {
   objectIndex: number;
@@ -203,6 +208,8 @@ export class WebGL2Renderer {
   private cameras: ManifestCamera[] = [];
   private world: WorldData | null = null;
   private sceneBounds: Aabb | null = null;
+  /** Bounds of visible draw calls; `undefined` until recomputed after a change. */
+  private visibleBoundsCache: Aabb | null | undefined = undefined;
 
   private animator: SceneAnimator | null = null;
   private isPlaying = false;
@@ -237,6 +244,14 @@ export class WebGL2Renderer {
   private near = 0.05;
   private far = 500;
   private fovY = (45 * Math.PI) / 180;
+  private projection: "perspective" | "orthographic" = "perspective";
+  /** Orthographic view width over `distance`, so zooming scales the view. */
+  private orthoRatio = 1;
+  /** Called after a rendered frame whose view or projection changed. */
+  onCameraChange: (() => void) | null = null;
+  private lastViewProj = new Float32Array(32);
+  /** `setCameraPose` changes are not reported, so two synced viewers don't echo. */
+  private quietCameraChange = false;
 
   private dirty = true;
   private rafId = 0;
@@ -529,6 +544,7 @@ export class WebGL2Renderer {
     const evalFrame: EvaluatedFrame = this.animator.evaluate(frame);
     const paletteCache = new Map<string, Float32Array | null>();
     const gl = this.gl;
+    this.visibleBoundsCache = undefined;
 
     for (const dc of this.drawCalls) {
       const m = evalFrame.objectWorldYup[dc.objectIndex];
@@ -677,17 +693,83 @@ export class WebGL2Renderer {
         dc.visible = visible;
       }
     }
+    this.visibleBoundsCache = undefined;
     this.dirty = true;
   }
 
   focusObject(objectIndex: number): void {
-    const matching = this.drawCalls.filter((dc) => dc.objectIndex === objectIndex);
-    if (matching.length === 0) return;
-    const first = matching[0];
+    this.frameObjects([objectIndex]);
+  }
+
+  /** Frames the given objects (indices into `manifest.objects`), keeping the view direction. */
+  frameObjects(objectIndices: number[], padding = 0.15): void {
+    const set = new Set(objectIndices);
+    const bounds = this.session ? this.boundsOf((dc) => set.has(dc.objectIndex)) : null;
+    if (bounds) this.frameAabb(bounds, padding);
+  }
+
+  /** Places the orbit camera; position and target are in Blender Z-up world space. */
+  setCameraPose(pose: CameraPose): void {
+    const eye = zupToYup(pose.position);
+    const target = zupToYup(pose.target);
+    const d = [eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]];
+    const dist = Math.hypot(d[0], d[1], d[2]);
+    if (![...eye, ...target].every(Number.isFinite) || dist < 1e-6) return;
     this.activeSceneCamera = null;
-    this.target = [...first.worldCenter];
-    this.distance = Math.max(first.worldRadius * 2.6, 1.2);
+    this.target = target;
+    this.distance = dist;
+    this.yaw = Math.atan2(d[0], d[2]);
+    this.pitch = Math.max(-MAX_PITCH, Math.min(MAX_PITCH, Math.asin(d[1] / dist)));
+    this.projection = pose.projection === "orthographic" ? "orthographic" : "perspective";
+    const pos = (v: number | undefined) => v !== undefined && Number.isFinite(v) && v > 0;
+    if (pos(pose.fovY)) this.fovY = Math.min(pose.fovY!, 179) * (Math.PI / 180);
+    if (pos(pose.orthoScale)) this.orthoRatio = pose.orthoScale! / dist;
+    if (pos(pose.near)) this.near = pose.near!;
+    if (pos(pose.far)) this.far = Math.max(pose.far!, this.near * 2);
+    this.quietCameraChange = true;
     this.dirty = true;
+  }
+
+  /** The current view, scene cameras included, in Blender Z-up world space. */
+  getCameraPose(): CameraPose {
+    const aspect = this.canvas.width / Math.max(this.canvas.height, 1);
+    const cam = this.activeSceneCamera !== null ? this.cameras[this.activeSceneCamera] : undefined;
+    if (cam) {
+      const m = cam.matrixWorld;
+      const eye: Vec3 = [m[12], m[13], m[14]];
+      const len = Math.hypot(m[8], m[9], m[10]) || 1;
+      const fwd: Vec3 = [-m[8] / len, -m[9] / len, -m[10] / len];
+      // Orbit pivot: the visible scene's center, projected onto the view axis.
+      const b = this.visibleBounds();
+      let reach = 1;
+      if (b) {
+        const c = [0, 1, 2].map((i) => (b.min[i] + b.max[i]) * 0.5 - eye[i]);
+        reach = Math.max(c[0] * fwd[0] + c[1] * fwd[1] + c[2] * fwd[2], 1);
+      }
+      const ortho = cam.projection === "orthographic";
+      return {
+        position: yupToZup(eye),
+        target: yupToZup([eye[0] + fwd[0] * reach, eye[1] + fwd[1] * reach, eye[2] + fwd[2] * reach]),
+        projection: ortho ? "orthographic" : "perspective",
+        ...(ortho
+          ? { orthoScale: cam.orthoScale }
+          : { fovY: (sceneCameraFovY(cam, aspect) * 180) / Math.PI }),
+        near: cam.clipStart,
+        far: cam.clipEnd,
+      };
+    }
+    const { eye } = this.orbitEye();
+    const ortho = this.projection === "orthographic";
+    return {
+      position: yupToZup(eye),
+      target: yupToZup(this.target),
+      projection: this.projection,
+      ...(ortho
+        ? { orthoScale: this.distance * this.orthoRatio }
+        : { fovY: (this.fovY * 180) / Math.PI }),
+      near: this.near,
+      far: this.far,
+    };
   }
 
   setCameraPreset(preset: CameraPreset): void {
@@ -724,23 +806,13 @@ export class WebGL2Renderer {
     this.dirty = true;
   }
 
+  /** Frames the visible objects (the whole scene when none are hidden). */
   frameBounds(resetAngles = true): void {
-    this.activeSceneCamera = null;
-    if (!this.sceneBounds) {
-      this.target = [0, 0.5, 0];
-      this.distance = 5.0;
-    } else {
-      const { min, max } = this.sceneBounds;
-      this.target = [
-        (min[0] + max[0]) * 0.5,
-        (min[1] + max[1]) * 0.5,
-        (min[2] + max[2]) * 0.5,
-      ];
-      const dx = max[0] - min[0];
-      const dy = max[1] - min[1];
-      const dz = max[2] - min[2];
-      const radius = Math.max(Math.hypot(dx, dy, dz) * 0.5, 0.35);
-      this.distance = Math.max(radius / Math.sin(this.fovY * 0.5) * 1.15, 1.2);
+    const bounds = this.visibleBounds();
+    this.frameAabb(bounds, 0.15);
+    if (bounds) {
+      const { min, max } = bounds;
+      const radius = Math.max(Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]) * 0.5, 0.35);
       this.near = Math.max(radius * 0.005, 0.01);
       this.far = Math.max(radius * 80, 200);
     }
@@ -748,7 +820,54 @@ export class WebGL2Renderer {
       this.yaw = 0.78;
       this.pitch = 0.42;
     }
+  }
+
+  private frameAabb(bounds: Aabb | null, padding: number): void {
+    this.activeSceneCamera = null;
+    if (!bounds) {
+      this.target = [0, 0.5, 0];
+      this.distance = 5.0;
+    } else {
+      const { min, max } = bounds;
+      this.target = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, (min[2] + max[2]) * 0.5];
+      const radius = Math.max(Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]) * 0.5, 0.35);
+      const aspect = this.canvas.width / Math.max(this.canvas.height, 1);
+      // Fit the narrower of the vertical and horizontal fields of view.
+      const half = Math.min(this.fovY * 0.5, Math.atan(Math.tan(this.fovY * 0.5) * aspect));
+      this.distance = Math.max((radius / Math.sin(half)) * (1 + padding), 1.2);
+      this.orthoRatio = (2 * radius * (1 + padding) * Math.max(1, aspect)) / this.distance;
+    }
     this.dirty = true;
+  }
+
+  /** Bounds of the visible draw calls (Y-up), cached until visibility or transforms change. */
+  private visibleBounds(): Aabb | null {
+    if (this.visibleBoundsCache === undefined) {
+      // A baked `.glb` carries no per-draw bounds: fall back to the file's.
+      this.visibleBoundsCache = this.session ? this.boundsOf((dc) => dc.visible) : this.sceneBounds;
+    }
+    return this.visibleBoundsCache;
+  }
+
+  /** World AABB (Y-up) of the matching draw calls' transformed local boxes. */
+  private boundsOf(keep: (dc: GpuDrawCall) => boolean): Aabb | null {
+    const min: Vec3 = [Infinity, Infinity, Infinity];
+    const max: Vec3 = [-Infinity, -Infinity, -Infinity];
+    for (const dc of this.drawCalls) {
+      if (!keep(dc)) continue;
+      const m = dc.matrixWorld;
+      for (let c = 0; c < 8; c++) {
+        const x = dc.localMin[0] + (c & 1 ? dc.localSize[0] : 0);
+        const y = dc.localMin[1] + (c & 2 ? dc.localSize[1] : 0);
+        const z = dc.localMin[2] + (c & 4 ? dc.localSize[2] : 0);
+        for (let i = 0; i < 3; i++) {
+          const v = m[i] * x + m[4 + i] * y + m[8 + i] * z + m[12 + i];
+          if (v < min[i]) min[i] = v;
+          if (v > max[i]) max[i] = v;
+        }
+      }
+    }
+    return min[0] <= max[0] ? { min, max } : null;
   }
 
   resize(): void {
@@ -1063,6 +1182,7 @@ export class WebGL2Renderer {
 
   private clearGpuScene(): void {
     const gl = this.gl;
+    this.visibleBoundsCache = undefined;
     for (const dc of this.drawCalls) {
       gl.deleteVertexArray(dc.vao);
       gl.deleteVertexArray(dc.wireVao);
@@ -1279,13 +1399,25 @@ export class WebGL2Renderer {
         const halfH = halfW / Math.max(aspect, 1e-4);
         proj = mat4Ortho(-halfW, halfW, -halfH, halfH, cam.clipStart, cam.clipEnd);
       } else {
-        const fovX = 2 * Math.atan(cam.sensorWidthMm / (2 * cam.lensMm));
-        const fovY = 2 * Math.atan(Math.tan(fovX * 0.5) / Math.max(aspect, 1e-4));
-        proj = mat4Perspective(fovY, aspect, cam.clipStart, cam.clipEnd);
+        proj = mat4Perspective(sceneCameraFovY(cam, aspect), aspect, cam.clipStart, cam.clipEnd);
       }
       return { view, proj, eye };
     }
 
+    const { eye } = this.orbitEye();
+    const view = mat4LookAt(eye, this.target, [0, 1, 0]);
+    let proj: Float32Array;
+    if (this.projection === "orthographic") {
+      const halfW = this.distance * this.orthoRatio * 0.5;
+      const halfH = halfW / Math.max(aspect, 1e-4);
+      proj = mat4Ortho(-halfW, halfW, -halfH, halfH, this.near, this.far);
+    } else {
+      proj = mat4Perspective(this.fovY, aspect, this.near, this.far);
+    }
+    return { view, proj, eye };
+  }
+
+  private orbitEye(): { eye: Vec3 } {
     const cp = Math.cos(this.pitch);
     const sp = Math.sin(this.pitch);
     const cy = Math.cos(this.yaw);
@@ -1295,9 +1427,7 @@ export class WebGL2Renderer {
       this.target[1] + this.distance * sp,
       this.target[2] + this.distance * cp * cy,
     ];
-    const view = mat4LookAt(eye, this.target, [0, 1, 0]);
-    const proj = mat4Perspective(this.fovY, aspect, this.near, this.far);
-    return { view, proj, eye };
+    return { eye };
   }
 
   private renderShadowMap(): void {
@@ -1306,8 +1436,9 @@ export class WebGL2Renderer {
     const gl = this.gl;
 
     let cx = 0, cy = 0.5, cz = 0, radius = 4.0;
-    if (this.sceneBounds) {
-      const { min, max } = this.sceneBounds;
+    const bounds = this.visibleBounds();
+    if (bounds) {
+      const { min, max } = bounds;
       cx = (min[0] + max[0]) * 0.5;
       cy = (min[1] + max[1]) * 0.5;
       cz = (min[2] + max[2]) * 0.5;
@@ -1400,6 +1531,19 @@ export class WebGL2Renderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
+  private noteCameraChange(view: Float32Array, proj: Float32Array): void {
+    const last = this.lastViewProj;
+    let changed = false;
+    for (let i = 0; i < 16; i++) {
+      if (last[i] !== view[i] || last[16 + i] !== proj[i]) changed = true;
+      last[i] = view[i];
+      last[16 + i] = proj[i];
+    }
+    const quiet = this.quietCameraChange;
+    this.quietCameraChange = false;
+    if (changed && !quiet) this.onCameraChange?.();
+  }
+
   /** Synchronously renders a frame (useful right before `canvas.toBlob()` screenshots). */
   renderNow(): void {
     this.render();
@@ -1445,6 +1589,7 @@ export class WebGL2Renderer {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
     const { view, proj, eye } = this.computeViewProj();
+    this.noteCameraChange(view, proj);
 
     // 0. Render Equirectangular HDRI Skybox or Procedural Nishita Sky Dome backdrop
     const envId = this.world?.envTexture ?? null;
@@ -2023,6 +2168,12 @@ export class WebGL2Renderer {
       this.frameBounds(false);
     });
   }
+}
+
+/** Vertical field of view (radians) of a perspective scene camera at this aspect ratio. */
+function sceneCameraFovY(cam: ManifestCamera, aspect: number): number {
+  const fovX = 2 * Math.atan(cam.sensorWidthMm / (2 * cam.lensMm));
+  return 2 * Math.atan(Math.tan(fovX * 0.5) / Math.max(aspect, 1e-4));
 }
 
 function compileProgram(

@@ -217,7 +217,11 @@ viewer.bakeProvider = new HttpBakeProvider({
 | `loadFile` | `(file: File \| Blob, options?: LoadOptions) => Promise<ViewerManifest>` | Loads a `.blend` from a browser `File` or `Blob`. |
 | `setShading` | `(mode: ShadingMode) => void` | Changes viewport shading mode. |
 | `setCamera` | `(target: CameraPreset \| "active" \| "orbit" \| number) => void` | Switches to a preset, `"orbit"`, `"active"`, or scene camera index. |
-| `frameBounds` | `() => void` | Frames the orbit camera to fit the scene bounding box. |
+| `frameBounds` | `() => void` | Frames the orbit camera to fit the visible objects. |
+| `frameObjects` | `(indices: number[], options?: { padding?: number }) => void` | Frames the given objects (indices into `manifest.objects`), keeping the view direction. |
+| `focusObject` | `(index: number) => void` | Frames one object. |
+| `setCameraPose` | `(pose: CameraPose) => void` | Places the orbit camera: `{ position, target, projection, fovY?, orthoScale?, near?, far? }` in Blender Z-up world space, `fovY` in degrees. |
+| `getCameraPose` | `() => CameraPose \| null` | The current view (scene cameras included) as a `CameraPose`. |
 | `setObjectVisibility` | `(objectIndex: number, visible: boolean) => void` | Shows or hides an object by its index in `manifest.objects`. |
 | `setToneMapping` | `(mode: ToneMappingMode) => void` | Sets HDR tone-mapping curve. |
 | `setBloomEnabled` | `(enabled: boolean) => void` | Toggles HDR Bloom post-processing. |
@@ -233,6 +237,7 @@ viewer.bakeProvider = new HttpBakeProvider({
 | `blend-load` | `{ manifest: ViewerManifest }` | Fired after a `.blend` file is parsed and uploaded to WebGL2. |
 | `blend-error` | `Error` | Fired if fetching or parsing fails. |
 | `blend-baked` | `BakeResult` | Fired after a `BakeProvider` `.glb` has been hot-swapped. |
+| `blend-camera-change` | `CameraPose` | The view changed (orbit, zoom, presets, framing, resize), at most once a frame. Not fired for `setCameraPose`, so two viewers can follow each other. |
 
 ### CSS Custom Properties
 
