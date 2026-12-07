@@ -2,9 +2,14 @@ import { NoopBakeProvider, type BakeProvider, type BakeResult } from "./bake-pro
 import { WebGL2Renderer, type CameraPreset } from "./renderer/webgl2-renderer.js";
 import type {
   AssetResolver,
+  BlendPickDetail,
   CameraPose,
   CollectionNode,
   LoadOptions,
+  ObjectStyle,
+  PickOptions,
+  PickResult,
+  RenderStats,
   ResolvedShadingMode,
   SceneDiagnostics,
   ShadingMode,
@@ -21,6 +26,8 @@ export interface BlendViewerEventMap {
   "blend-baked": CustomEvent<BakeResult>;
   /** The view changed (orbit, zoom, presets, resize), at most once a frame. Not fired for `setCameraPose`. */
   "blend-camera-change": CustomEvent<CameraPose>;
+  /** A left click that didn't drag: the object under it (or `null`) and the modifier keys. */
+  "blend-pick": CustomEvent<BlendPickDetail>;
 }
 
 /**
@@ -103,6 +110,9 @@ export class BlendViewerElement extends BaseElement {
 
   private shadingAttr: ShadingMode = "auto";
   private objectVisibility = new Map<number, boolean>();
+  private objectStyles = new Map<number, ObjectStyle>();
+  /** `pickThrough` for clicks (see `pick`): objects less opaque than this are clicked through. */
+  pickThrough = 0;
 
   constructor() {
     super();
@@ -327,6 +337,7 @@ export class BlendViewerElement extends BaseElement {
       this.autoBakeAllowed = autoBakeAllowed;
       this.isBaked = false;
       this.bakedGlb = null;
+      this.objectStyles.clear();
       this.emptyHintEl.style.display = "none";
 
       if (options?.assetResolver) this._assetResolver = options.assetResolver;
@@ -446,6 +457,16 @@ export class BlendViewerElement extends BaseElement {
       r.onCameraChange = () =>
         this.dispatchEvent(new CustomEvent("blend-camera-change", { detail: r.getCameraPose() }));
       r.onContextRestored = () => this.remountAfterContextLoss();
+      r.onClick = (e) => {
+        const detail: BlendPickDetail = {
+          result: r.pick(e.clientX, e.clientY, { pickThrough: this.pickThrough }),
+          shiftKey: e.shiftKey,
+          ctrlKey: e.ctrlKey,
+          altKey: e.altKey,
+          metaKey: e.metaKey,
+        };
+        this.dispatchEvent(new CustomEvent("blend-pick", { detail }));
+      };
       this.renderer = r;
     } catch (err) {
       this.reportError(err); // e.g. WebGL2 unavailable: parsing/manifest still work
@@ -461,6 +482,7 @@ export class BlendViewerElement extends BaseElement {
     r.resize();
     if (this.currentSession) this.showInRenderer(this.currentSession);
     for (const [idx, visible] of this.objectVisibility) r.setObjectVisibility(idx, visible);
+    r.setObjectStyles(this.objectStyles);
     if (this.bakedGlb) r.hotSwapGlb(this.bakedGlb);
     if (post) {
       r.setToneMapping(post.toneMapping);
@@ -575,6 +597,44 @@ export class BlendViewerElement extends BaseElement {
   setObjectVisibility(objectIndex: number, visible: boolean): void {
     this.objectVisibility.set(objectIndex, visible);
     this.renderer?.setObjectVisibility(objectIndex, visible);
+  }
+
+  /**
+   * Overrides an object's look (index into `manifest.objects`): `color` (sRGB), `opacity` and
+   * `highlight`. `null` restores the file's material. Styles survive camera and shading changes
+   * and are cleared when a new file loads.
+   */
+  setObjectStyle(objectIndex: number, style: ObjectStyle | null): void {
+    this.setObjectStyles([[objectIndex, style]]);
+  }
+
+  /** Several styles in one call and one redraw, e.g. `viewer.setObjectStyles(map)`. */
+  setObjectStyles(entries: Iterable<readonly [number, ObjectStyle | null]>): void {
+    const list = [...entries];
+    for (const [idx, style] of list) {
+      if (style) this.objectStyles.set(idx, style);
+      else this.objectStyles.delete(idx);
+    }
+    this.renderer?.setObjectStyles(list);
+  }
+
+  /** Removes every style set with `setObjectStyle(s)`. */
+  clearObjectStyles(): void {
+    this.objectStyles.clear();
+    this.renderer?.clearObjectStyles();
+  }
+
+  /**
+   * The visible object under a point in client (CSS) pixels, as from a `PointerEvent`, or
+   * `null`. Hidden objects are never hit. `point` and `normal` are in Blender's Z-up space.
+   */
+  pick(clientX: number, clientY: number, options?: PickOptions): PickResult | null {
+    return this.renderer?.pick(clientX, clientY, options) ?? null;
+  }
+
+  /** Draw calls in the last frame (objects that share a mesh and material draw as one). */
+  getRenderStats(): RenderStats | null {
+    return this.renderer?.getRenderStats() ?? null;
   }
 
   /** Sets the HDR post-processing tone mapping curve (`agx`, `aces`, `filmic`, or `standard`). */

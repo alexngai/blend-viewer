@@ -34,7 +34,7 @@ Each image is a `<blend-viewer>` screenshot of a `.blend` file from the [fixture
 - **Total embed payload (JS + WASM gzipped):** `298.6 KB` (`39.5 KB` custom WebGL2 + Shadow DOM Web Component + `259.1 KB` WASM).
 - **Multi-version `.blend` support:** Uncompressed, Gzip, and seekable/concatenated Zstd; Format **v0** (Blender ≤ 4.5, `BHead4` / `SmallBHead8`, LE/BE) and **v1** (Blender 5.0+, 17-byte header + `LargeBHead8`); per-ID scoped `DATA` pointer resolution; all **3 mesh storage eras** (5.0+ `AttributeStorage`, 3.6–4.x `CustomData`, pre-3.6 `MVert`/`MPoly`/`MLoop`).
 - **Progressive Fidelity Wave 1 (Milestone 3):**
-  - **Collection Instances** (`OB_EMPTY` with `instance_collection` / `dup_group` + `instance_offset`) with zero-copy GPU buffer sharing.
+  - **Collection Instances** (`OB_EMPTY` with `instance_collection` / `dup_group` + `instance_offset`) with zero-copy GPU buffer sharing; objects that share a mesh and material draw as one instanced call.
   - **Curves & 3D Text** (`OB_CURVES_LEGACY` Bezier / Poly / NURBS splines with Bishop-frame tube bevel sweep, extrusion, and 2D filled caps; `OB_FONT` clean-room extruded 3D vector typography).
   - **Top 5 Clean-Room Modifiers:** `Mirror`, `Array`, `Solidify`, `Subsurf` (Catmull-Clark & Simple), and `Bevel` with **Graceful Modifier Stack Stop** at the first unsupported modifier.
 - **Progressive Fidelity Wave 2 (Milestone 4):**

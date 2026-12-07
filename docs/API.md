@@ -71,6 +71,25 @@ viewer.setObjectVisibility(2, false);
 // Custom properties (obj["key"] in Blender, or glTF node extras) map objects to your own ids
 const screens = viewer.manifest?.objects.filter((o) => o.properties?.term === "Screen");
 
+// Per-object styles (colour in sRGB 0–1), e.g. colour by phase, ghost context, highlight a selection.
+viewer.setObjectStyles(new Map([
+  [3, { color: [0.85, 0.2, 0.2] }],
+  [4, { opacity: 0.25 }],
+  [5, { highlight: true }],          // or a colour: { highlight: [0.2, 0.6, 1] }
+]));
+viewer.setObjectStyle(4, null);      // back to the file's material
+viewer.clearObjectStyles();
+
+// Picking: the object, point and normal (Z-up) under a client-pixel position
+const hit = viewer.pick(ev.clientX, ev.clientY, { pickThrough: 0.5 }); // skip glass and ghosted objects
+viewer.pickThrough = 0.5; // the same, for blend-pick clicks
+viewer.addEventListener("blend-pick", (ev) => {
+  const { result, shiftKey } = ev.detail; // result: { objectIndex, objectName, drawCallIndex, point, normal, distance } | null
+});
+
+// Objects sharing a mesh and material (linked duplicates, collection instances) draw as one instanced call
+console.log(viewer.getRenderStats()); // { drawCalls, shadowDrawCalls }
+
 // HDR Post-Processing
 viewer.setToneMapping("agx"); // "agx" | "aces" | "filmic" | "standard"
 viewer.setBloomEnabled(true);

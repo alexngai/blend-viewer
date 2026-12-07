@@ -4,6 +4,10 @@ import type {
   ManifestCamera,
   ManifestLight,
   MaterialData,
+  ObjectStyle,
+  PickOptions,
+  PickResult,
+  RenderStats,
   ResolvedShadingMode,
   ToneMappingMode,
   ViewerManifest,
@@ -14,7 +18,6 @@ import { type EvaluatedFrame, mat4Mul, SceneAnimator } from "./animation.js";
 import { parseGlb } from "./glb-loader.js";
 import { buildHdrHalfFloatMips, decodeRadianceHdr, type HalfFloatMipLevel } from "./hdr-decoder.js";
 import {
-  mat3NormalFromMat4,
   mat4InvertRigidOrAffine,
   mat4LookAt,
   mat4Ortho,
@@ -30,6 +33,7 @@ import {
   GRID_VERT,
   MESH_VERT,
   PBR_FRAG,
+  PICK_FRAG,
   POST_FRAG,
   POST_VERT,
   SHADOW_FRAG,
@@ -47,18 +51,9 @@ const zupToYup = (v: ArrayLike<number>): Vec3 => [v[0], v[2], -v[1]];
 const yupToZup = (v: ArrayLike<number>): Vec3 => [v[0], -v[2], v[1]];
 const MAX_PITCH = Math.PI * 0.495;
 
-interface GpuDrawCall {
-  objectIndex: number;
-  objectName: string;
-  visible: boolean;
-  matrixWorld: Float32Array;
-  normalMatrix: Float32Array;
-  negativeScale: boolean;
-  materialIndex: number | null;
-  skinArmatureObjectIndex: number | null;
-  bonePalette: Float32Array | null;
-  localMin: [number, number, number];
-  localSize: [number, number, number];
+/** GPU buffers of one primitive, shared by every object that uses the same mesh. */
+interface GpuGeometry {
+  id: number;
   vao: WebGLVertexArrayObject;
   wireVao: WebGLVertexArrayObject;
   vboPos: WebGLBuffer;
@@ -71,6 +66,24 @@ interface GpuDrawCall {
   eboWire: WebGLBuffer;
   idxCount: number;
   wireIdxCount: number;
+}
+
+interface GpuDrawCall {
+  /** Index in `drawCalls`; the pick pass writes `id + 1`. */
+  id: number;
+  /** Index in `manifest.drawCalls` (or the baked `.glb`'s primitives). */
+  drawCallIndex: number;
+  objectIndex: number;
+  objectName: string;
+  visible: boolean;
+  matrixWorld: Float32Array;
+  negativeScale: boolean;
+  materialIndex: number | null;
+  skinArmatureObjectIndex: number | null;
+  bonePalette: Float32Array | null;
+  localMin: [number, number, number];
+  localSize: [number, number, number];
+  geom: GpuGeometry;
   worldCenter: Vec3;
   worldRadius: number;
   basePos?: Float32Array;
@@ -79,6 +92,46 @@ interface GpuDrawCall {
   triIndices?: Uint32Array;
   preserveVolume?: boolean;
   morphTargets?: Array<{ name: string; defaultValue: number; delta: Float32Array }>;
+}
+
+/** A draw call in one pass's draw order; `blend` puts it in the alpha-blended part. */
+interface DrawItem {
+  dc: GpuDrawCall;
+  mat: MaterialData;
+  /** Material index for grouping (-1 when the pass ignores materials). */
+  matKey: number;
+  blend: boolean;
+}
+
+/** Consecutive items drawn with one instanced call: instances `first .. first + count - 1`. */
+interface DrawBatch extends DrawItem {
+  first: number;
+  count: number;
+}
+
+/** Orders items so that ones that can share an instanced draw end up next to each other. */
+const byBatchKey = (a: DrawItem, b: DrawItem): number =>
+  a.matKey - b.matKey || a.dc.geom.id - b.dc.geom.id || Number(a.dc.negativeScale) - Number(b.dc.negativeScale);
+
+interface ResolvedStyle {
+  color: Vec3 | null; // linear
+  opacity: number;
+  highlight: Vec3 | null; // linear
+}
+
+/** Per-instance floats: model matrix (16), style colour (4), opacity + pick id (4), highlight (4). */
+const INSTANCE_FLOATS = 28;
+const INSTANCE_BYTES = INSTANCE_FLOATS * 4;
+const DEFAULT_HIGHLIGHT: Vec3 = [1.0, 0.55, 0.1]; // sRGB
+
+const srgbToLinear = (c: number): number =>
+  c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+
+/** sRGB [r, g, b] in 0..1 to linear, or null if it isn't three finite numbers. */
+function linearColor(c: unknown): Vec3 | null {
+  if (!Array.isArray(c) || c.length < 3) return null;
+  const out = c.slice(0, 3).map((v) => (typeof v === "number" && Number.isFinite(v) ? srgbToLinear(Math.min(Math.max(v, 0), 1)) : NaN));
+  return out.every((v) => !Number.isNaN(v)) ? (out as Vec3) : null;
 }
 
 interface ProgramBundle {
@@ -105,10 +158,8 @@ const DEFAULT_MAT: MaterialData = {
 const SHADOW_SIZE = 2048;
 
 const PBR_UNIFORMS = [
-  "uModel",
   "uView",
   "uProj",
-  "uNormalMat",
   "uLightSpaceMat0",
   "uLightSpaceMat1",
   "uShadowParams0",
@@ -146,6 +197,7 @@ const PBR_UNIFORMS = [
   "uEnvMaxMip",
   "uEnvMap",
   "uOutputLinear",
+  "uMatBlended",
   "uHasBaseColorTex",
   "uBaseColorTex",
   "uHasMetallicTex",
@@ -176,6 +228,16 @@ export class WebGL2Renderer {
   private readonly silhouetteProg: ProgramBundle;
   private readonly wireProg: ProgramBundle;
   private readonly gridProg: ProgramBundle;
+  private readonly pickProg: ProgramBundle;
+  /** Per-instance data for the pass being drawn (see INSTANCE_FLOATS); refilled each pass. */
+  private readonly instanceVbo: WebGLBuffer;
+  private instanceData = new Float32Array(INSTANCE_FLOATS * 256);
+  private nextGeomId = 0;
+  private pickFbo: WebGLFramebuffer | null = null;
+  private pickRbos: WebGLRenderbuffer[] = [];
+  private styles = new Map<number, ResolvedStyle>();
+  private drawCount = 0;
+  private stats: RenderStats = { drawCalls: 0, shadowDrawCalls: 0 };
   private readonly graphProgs = new Map<string, ProgramBundle | null>();
 
   private shadowFbos: [WebGLFramebuffer | null, WebGLFramebuffer | null] = [null, null];
@@ -267,6 +329,10 @@ export class WebGL2Renderer {
   private lastX = 0;
   private lastY = 0;
   private lastPinchDist = 0;
+  /** Where a left-button press started, until the pointer moves more than 4 px (then it's a drag). */
+  private clickStart: { id: number; x: number; y: number } | null = null;
+  /** Called for a left click that didn't drag. */
+  onClick: ((e: PointerEvent) => void) | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -282,10 +348,8 @@ export class WebGL2Renderer {
     this.hasHdrFboSupport = Boolean(gl.getExtension("EXT_color_buffer_float"));
 
     this.clayProg = compileProgram(gl, MESH_VERT, CLAY_FRAG, [
-      "uModel",
       "uView",
       "uProj",
-      "uNormalMat",
       "uLocalMin",
       "uLocalSize",
       "uSkinned",
@@ -295,7 +359,6 @@ export class WebGL2Renderer {
     ]);
     this.pbrProg = compileProgram(gl, MESH_VERT, PBR_FRAG, PBR_UNIFORMS);
     this.shadowProg = compileProgram(gl, SHADOW_VERT, SHADOW_FRAG, [
-      "uModel",
       "uLightSpaceMat",
       "uSkinned",
       "uBoneMatrices",
@@ -324,23 +387,29 @@ export class WebGL2Renderer {
     ]);
     this.initShadowMap();
     this.silhouetteProg = compileProgram(gl, MESH_VERT, SILHOUETTE_FRAG, [
-      "uModel",
       "uView",
       "uProj",
-      "uNormalMat",
       "uLocalMin",
       "uLocalSize",
       "uSkinned",
       "uBoneMatrices",
     ]);
     this.wireProg = compileProgram(gl, WIRE_VERT, WIRE_FRAG, [
-      "uModel",
       "uView",
       "uProj",
       "uSkinned",
       "uBoneMatrices",
       "uWireColor",
     ]);
+    this.pickProg = compileProgram(gl, MESH_VERT, PICK_FRAG, [
+      "uView",
+      "uProj",
+      "uLocalMin",
+      "uLocalSize",
+      "uSkinned",
+      "uBoneMatrices",
+    ]);
+    this.instanceVbo = gl.createBuffer()!;
     this.gridProg = compileProgram(gl, GRID_VERT, GRID_FRAG, [
       "uView",
       "uProj",
@@ -380,9 +449,12 @@ export class WebGL2Renderer {
           : "agx";
 
     const arena = session.getGeometryArena();
-    const gl = this.gl;
+    // Linked duplicates point at the same packed buffers: upload them once and draw them instanced.
+    const geomCache = new Map<string, GpuGeometry>();
+    this.styles.clear();
 
-    for (const dc of manifest.drawCalls) {
+    for (let dcIndex = 0; dcIndex < manifest.drawCalls.length; dcIndex++) {
+      const dc = manifest.drawCalls[dcIndex];
       const p = dc.primitive;
       if (p.vertCount === 0 || p.idxCount === 0) continue;
 
@@ -430,28 +502,31 @@ export class WebGL2Renderer {
         Math.max(p.localAabb.max[2] - p.localAabb.min[2], 1e-4),
       ];
 
-      const gpuDc = this.uploadPrimitive(
-        gl,
-        dc.objectIndex,
-        dc.objectName,
-        dc.visible,
-        matWorld,
-        dc.negativeScale,
-        dc.materialIndex,
-        dc.skinArmatureObjectIndex ?? null,
+      // Shape keys rewrite the position buffer per object, so those never share.
+      const hasMorphs = Boolean(p.morphTargets && p.morphTargets.length > 0);
+      const key = [p.posOffset, p.normOffset, p.uvOffset, p.colorOffset, p.jointsOffset, p.weightsOffset, p.idxOffset, p.wireIdxOffset].join(":");
+      let geom = hasMorphs ? undefined : geomCache.get(key);
+      if (!geom) {
+        geom = this.uploadGeometry(posView, normView, uvView, colorView, jointsView, weightsView, idxView, wireView);
+        if (!hasMorphs) geomCache.set(key, geom);
+      }
+      const gpuDc: GpuDrawCall = {
+        id: this.drawCalls.length,
+        drawCallIndex: dcIndex,
+        objectIndex: dc.objectIndex,
+        objectName: dc.objectName,
+        visible: dc.visible,
+        matrixWorld: matWorld,
+        negativeScale: dc.negativeScale,
+        materialIndex: dc.materialIndex,
+        skinArmatureObjectIndex: dc.skinArmatureObjectIndex ?? null,
+        bonePalette: null,
         localMin,
         localSize,
-        posView,
-        normView,
-        uvView,
-        colorView,
-        jointsView,
-        weightsView,
-        idxView,
-        wireView,
-        center.center,
-        center.radius
-      );
+        geom,
+        worldCenter: center.center,
+        worldRadius: center.radius,
+      };
       gpuDc.preserveVolume = Boolean(manifest.objects[dc.objectIndex]?.armaturePreserveVolume);
       if (p.morphTargets && p.morphTargets.length > 0) {
         gpuDc.basePos = new Float32Array(posView);
@@ -552,11 +627,7 @@ export class WebGL2Renderer {
 
     for (const dc of this.drawCalls) {
       const m = evalFrame.objectWorldYup[dc.objectIndex];
-      const n = evalFrame.objectNormalMat[dc.objectIndex];
-      if (m && n) {
-        dc.matrixWorld = m;
-        dc.normalMatrix = n;
-      }
+      if (m) dc.matrixWorld = m;
       if (dc.skinArmatureObjectIndex !== null) {
         const key = `${dc.objectIndex}:${dc.skinArmatureObjectIndex}`;
         let pal = paletteCache.get(key);
@@ -583,7 +654,7 @@ export class WebGL2Renderer {
             }
           }
         }
-        gl.bindBuffer(gl.ARRAY_BUFFER, dc.vboPos);
+        gl.bindBuffer(gl.ARRAY_BUFFER, dc.geom.vboPos);
         gl.bufferSubData(gl.ARRAY_BUFFER, 0, dc.blendedPos);
 
         // Recompute smooth area-weighted vertex normals for accurate lighting on morphed meshes
@@ -613,7 +684,7 @@ export class WebGL2Renderer {
               nrm[v] = 0; nrm[v + 1] = 1; nrm[v + 2] = 0;
             }
           }
-          gl.bindBuffer(gl.ARRAY_BUFFER, dc.vboNorm);
+          gl.bindBuffer(gl.ARRAY_BUFFER, dc.geom.vboNorm);
           gl.bufferSubData(gl.ARRAY_BUFFER, 0, nrm);
         }
       }
@@ -637,6 +708,8 @@ export class WebGL2Renderer {
    */
   hotSwapGlb(glbBuffer: ArrayBuffer): { triangles: number; materials: number } {
     const parsed = parseGlb(glbBuffer);
+    // Keep styles and picks keyed by manifest.objects index: map baked primitives back by name.
+    const indexByName = new Map(this.session?.manifest.objects.map((o) => [o.name, o.index]) ?? []);
     // Preserve camera state (target, yaw, pitch, distance, activeSceneCamera)
     this.clearGpuScene();
     this.session = null;
@@ -645,7 +718,6 @@ export class WebGL2Renderer {
     this.glbImageBlobs = parsed.imageBlobs;
     this.materials = parsed.materials;
 
-    const gl = this.gl;
     let totalTris = 0;
     for (let i = 0; i < parsed.primitives.length; i++) {
       const prim = parsed.primitives[i];
@@ -662,30 +734,23 @@ export class WebGL2Renderer {
         lo.fill(0);
         hi.fill(0);
       }
-      this.drawCalls.push(
-        this.uploadPrimitive(
-          gl,
-          i,
-          prim.objectName,
-          true,
-          prim.matrixWorld,
-          prim.negativeScale,
-          prim.materialIndex,
-          null,
-          lo,
-          [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]],
-          prim.positions,
-          prim.normals,
-          prim.uvs,
-          null,
-          null,
-          null,
-          prim.indices,
-          prim.wireIndices,
-          [0, 0, 0],
-          1.0
-        )
-      );
+      this.drawCalls.push({
+        id: this.drawCalls.length,
+        drawCallIndex: -1,
+        objectIndex: indexByName.get(prim.objectName) ?? -1,
+        objectName: prim.objectName,
+        visible: true,
+        matrixWorld: prim.matrixWorld,
+        negativeScale: prim.negativeScale,
+        materialIndex: prim.materialIndex,
+        skinArmatureObjectIndex: null,
+        bonePalette: null,
+        localMin: lo,
+        localSize: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]],
+        geom: this.uploadGeometry(prim.positions, prim.normals, prim.uvs, null, null, null, prim.indices, prim.wireIndices),
+        worldCenter: [0, 0, 0],
+        worldRadius: 1.0,
+      });
     }
 
     if (this.shading === "material") {
@@ -1021,6 +1086,10 @@ export class WebGL2Renderer {
     gl.deleteProgram(this.silhouetteProg.program);
     gl.deleteProgram(this.wireProg.program);
     gl.deleteProgram(this.gridProg.program);
+    gl.deleteProgram(this.pickProg.program);
+    gl.deleteBuffer(this.instanceVbo);
+    if (this.pickFbo) gl.deleteFramebuffer(this.pickFbo);
+    for (const rb of this.pickRbos) gl.deleteRenderbuffer(rb);
     if (this.whiteTex) gl.deleteTexture(this.whiteTex);
     // Free the context now rather than at GC: browsers cap live WebGL contexts (~16).
     gl.getExtension("WEBGL_lose_context")?.loseContext();
@@ -1068,17 +1137,7 @@ export class WebGL2Renderer {
     gl.bindTexture(gl.TEXTURE_2D, null);
   }
 
-  private uploadPrimitive(
-    gl: WebGL2RenderingContext,
-    objectIndex: number,
-    objectName: string,
-    visible: boolean,
-    matrixWorld: Float32Array,
-    negativeScale: boolean,
-    materialIndex: number | null,
-    skinArmatureObjectIndex: number | null,
-    localMin: [number, number, number],
-    localSize: [number, number, number],
+  private uploadGeometry(
     pos: Float32Array,
     norm: Float32Array,
     uv: Float32Array,
@@ -1086,10 +1145,9 @@ export class WebGL2Renderer {
     joints: Float32Array | null,
     weights: Float32Array | null,
     idx: Uint32Array,
-    wireIdx: Uint32Array,
-    worldCenter: Vec3,
-    worldRadius: number
-  ): GpuDrawCall {
+    wireIdx: Uint32Array
+  ): GpuGeometry {
+    const gl = this.gl;
     const vao = gl.createVertexArray()!;
     gl.bindVertexArray(vao);
 
@@ -1147,6 +1205,7 @@ export class WebGL2Renderer {
     const eboTri = gl.createBuffer()!;
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, eboTri);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
+    this.enableInstanceAttribs();
 
     gl.bindVertexArray(null);
 
@@ -1167,20 +1226,11 @@ export class WebGL2Renderer {
     const eboWire = gl.createBuffer()!;
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, eboWire);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, wireIdx, gl.STATIC_DRAW);
+    this.enableInstanceAttribs();
     gl.bindVertexArray(null);
 
     return {
-      objectIndex,
-      objectName,
-      visible,
-      matrixWorld,
-      normalMatrix: mat3NormalFromMat4(matrixWorld),
-      negativeScale,
-      materialIndex,
-      skinArmatureObjectIndex,
-      bonePalette: null,
-      localMin,
-      localSize,
+      id: this.nextGeomId++,
       vao,
       wireVao,
       vboPos,
@@ -1193,25 +1243,34 @@ export class WebGL2Renderer {
       eboWire,
       idxCount: idx.length,
       wireIdxCount: wireIdx.length,
-      worldCenter,
-      worldRadius,
     };
+  }
+
+  /** Enables the per-instance attributes (locations 6-12) on the bound VAO. */
+  private enableInstanceAttribs(): void {
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceVbo);
+    for (let i = 0; i < 7; i++) {
+      gl.enableVertexAttribArray(6 + i);
+      gl.vertexAttribDivisor(6 + i, 1);
+      gl.vertexAttribPointer(6 + i, 4, gl.FLOAT, false, INSTANCE_BYTES, i * 16);
+    }
   }
 
   private clearGpuScene(): void {
     const gl = this.gl;
     this.visibleBoundsCache = undefined;
-    for (const dc of this.drawCalls) {
-      gl.deleteVertexArray(dc.vao);
-      gl.deleteVertexArray(dc.wireVao);
-      gl.deleteBuffer(dc.vboPos);
-      gl.deleteBuffer(dc.vboNorm);
-      gl.deleteBuffer(dc.vboUv);
-      if (dc.vboColor) gl.deleteBuffer(dc.vboColor);
-      if (dc.vboJoints) gl.deleteBuffer(dc.vboJoints);
-      if (dc.vboWeights) gl.deleteBuffer(dc.vboWeights);
-      gl.deleteBuffer(dc.eboTri);
-      gl.deleteBuffer(dc.eboWire);
+    for (const g of new Set(this.drawCalls.map((dc) => dc.geom))) {
+      gl.deleteVertexArray(g.vao);
+      gl.deleteVertexArray(g.wireVao);
+      gl.deleteBuffer(g.vboPos);
+      gl.deleteBuffer(g.vboNorm);
+      gl.deleteBuffer(g.vboUv);
+      if (g.vboColor) gl.deleteBuffer(g.vboColor);
+      if (g.vboJoints) gl.deleteBuffer(g.vboJoints);
+      if (g.vboWeights) gl.deleteBuffer(g.vboWeights);
+      gl.deleteBuffer(g.eboTri);
+      gl.deleteBuffer(g.eboWire);
     }
     this.drawCalls = [];
     for (const tex of this.textures.values()) {
@@ -1508,6 +1567,17 @@ export class WebGL2Renderer {
       }
     }
 
+    // Casters: materials at least 15% opaque, minus objects ghosted below half opacity. Materials
+    // don't matter here, so every object that shares a mesh goes in one instanced draw.
+    const casters: DrawItem[] = [];
+    for (const dc of this.drawCalls) {
+      if (!dc.visible) continue;
+      const mat = this.materialOf(dc);
+      if (mat.isVolume || mat.alpha < 0.15 || this.opacityOf(dc) < 0.5) continue;
+      casters.push({ dc, mat: DEFAULT_MAT, matKey: -1, blend: false });
+    }
+    const batches = this.uploadBatches(casters.sort(byBatchKey));
+
     gl.enable(gl.DEPTH_TEST);
     gl.depthMask(true);
     gl.disable(gl.BLEND);
@@ -1528,17 +1598,9 @@ export class WebGL2Renderer {
       gl.clear(gl.DEPTH_BUFFER_BIT);
       gl.uniformMatrix4fv(this.shadowProg.uniforms["uLightSpaceMat"], false, this.lightSpaceMats[slot]);
 
-      for (const dc of this.drawCalls) {
-        if (!dc.visible) continue;
-        const mat =
-          dc.materialIndex !== null && this.materials[dc.materialIndex]
-            ? this.materials[dc.materialIndex]
-            : DEFAULT_MAT;
-        if (mat.alpha < 0.15 || mat.isVolume) continue;
-        gl.uniformMatrix4fv(this.shadowProg.uniforms["uModel"], false, dc.matrixWorld);
-        this.uploadSkinUniforms(this.shadowProg, dc);
-        gl.bindVertexArray(dc.vao);
-        gl.drawElements(gl.TRIANGLES, dc.idxCount, gl.UNSIGNED_INT, 0);
+      for (const b of batches) {
+        this.uploadSkinUniforms(this.shadowProg, b.dc);
+        this.drawBatch(b);
       }
     }
 
@@ -1570,11 +1632,14 @@ export class WebGL2Renderer {
 
     const useHdrPost = this.shading === "material" && this.ensurePostFbos();
 
+    this.drawCount = 0;
     if (this.shading === "material") {
       this.renderShadowMap();
     } else {
       this.shadowLightIdxs = [-1, -1];
     }
+    const shadowDrawCalls = this.drawCount;
+    this.drawCount = 0;
 
     if (useHdrPost && this.hdrFbo) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.hdrFbo);
@@ -1604,7 +1669,6 @@ export class WebGL2Renderer {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
     const { view, proj, eye } = this.computeViewProj();
-    this.noteCameraChange(view, proj);
 
     // 0. Render Equirectangular HDRI Skybox or Procedural Nishita Sky Dome backdrop
     const envId = this.world?.envTexture ?? null;
@@ -1653,6 +1717,10 @@ export class WebGL2Renderer {
     } else {
       this.renderPbr(view, proj, eye, useHdrPost);
     }
+
+    this.stats = { drawCalls: this.drawCount, shadowDrawCalls };
+    // After the passes: a handler may call pick(), which rebinds the framebuffer and viewport.
+    this.noteCameraChange(view, proj);
 
     // 2. Render transparent ground grid
     if (this.gridVisible && this.gridVao) {
@@ -1771,12 +1839,285 @@ export class WebGL2Renderer {
 
   private uploadSkinUniforms(prog: ProgramBundle, dc: GpuDrawCall): void {
     const gl = this.gl;
-    if (dc.bonePalette && dc.vboJoints && dc.vboWeights) {
+    if (dc.bonePalette && dc.geom.vboJoints && dc.geom.vboWeights) {
       gl.uniform1i(prog.uniforms["uSkinned"], dc.preserveVolume ? 2 : 1);
       gl.uniformMatrix4fv(prog.uniforms["uBoneMatrices"], false, dc.bonePalette);
     } else {
       gl.uniform1i(prog.uniforms["uSkinned"], 0);
     }
+  }
+
+  private materialOf(dc: GpuDrawCall): MaterialData {
+    return (dc.materialIndex !== null && this.materials[dc.materialIndex]) || DEFAULT_MAT;
+  }
+
+  private opacityOf(dc: GpuDrawCall): number {
+    return this.styles.get(dc.objectIndex)?.opacity ?? 1;
+  }
+
+  /** Whether the material itself draws blended (glass, alpha, volumes), styles aside. */
+  private static materialBlended(mat: MaterialData): boolean {
+    return (
+      Boolean(mat.isTransparent) ||
+      Boolean(mat.isVolume) ||
+      mat.alpha < 0.999 ||
+      (mat.transmission ?? 0) > 0.01
+    );
+  }
+
+  /**
+   * How opaque an object looks in the current shading: style opacity, and in material shading
+   * also material alpha and glass transmission (volumes count as fully see-through).
+   */
+  private seeThroughAlpha(dc: GpuDrawCall): number {
+    const opacity = this.opacityOf(dc);
+    if (this.shading !== "material") return opacity;
+    const mat = this.materialOf(dc);
+    return mat.isVolume ? 0 : mat.alpha * (1 - (mat.transmission ?? 0)) * opacity;
+  }
+
+  /** Visible draw calls: opaque ones grouped for instancing, then blended ones back to front. */
+  private sortedItems(
+    eye: Vec3,
+    matOf: (dc: GpuDrawCall) => MaterialData,
+    isBlended: (dc: GpuDrawCall, mat: MaterialData) => boolean
+  ): DrawItem[] {
+    const opaque: DrawItem[] = [];
+    const blended: Array<DrawItem & { dist2: number }> = [];
+    for (const dc of this.drawCalls) {
+      if (!dc.visible) continue;
+      const mat = matOf(dc);
+      const matKey = mat === DEFAULT_MAT ? -1 : dc.materialIndex ?? -1;
+      if (isBlended(dc, mat)) {
+        const d = [0, 1, 2].map((i) => dc.worldCenter[i] - eye[i]);
+        blended.push({ dc, mat, matKey, blend: true, dist2: d[0] * d[0] + d[1] * d[1] + d[2] * d[2] });
+      } else {
+        opaque.push({ dc, mat, matKey, blend: false });
+      }
+    }
+    opaque.sort(byBatchKey);
+    blended.sort((a, b) => b.dist2 - a.dist2);
+    return [...opaque, ...blended];
+  }
+
+  /**
+   * Writes the items' instance data, in order, to the instance buffer and merges runs of items
+   * that can share one instanced draw (same geometry, material, winding and blending; skinned
+   * meshes draw alone because their bones are uniforms).
+   */
+  private uploadBatches(items: DrawItem[]): DrawBatch[] {
+    const gl = this.gl;
+    const need = items.length * INSTANCE_FLOATS;
+    if (this.instanceData.length < need) {
+      this.instanceData = new Float32Array(Math.max(need, this.instanceData.length * 2));
+    }
+    const data = this.instanceData;
+    const batches: DrawBatch[] = [];
+    let last: DrawBatch | undefined;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const dc = it.dc;
+      const st = this.styles.get(dc.objectIndex);
+      const o = i * INSTANCE_FLOATS;
+      data.set(dc.matrixWorld, o);
+      const c = st?.color;
+      const h = st?.highlight;
+      data[o + 16] = c ? c[0] : 0;
+      data[o + 17] = c ? c[1] : 0;
+      data[o + 18] = c ? c[2] : 0;
+      data[o + 19] = c ? 1 : 0;
+      data[o + 20] = st?.opacity ?? 1;
+      data[o + 21] = dc.id + 1;
+      data[o + 22] = 0;
+      data[o + 23] = 0;
+      data[o + 24] = h ? h[0] : 0;
+      data[o + 25] = h ? h[1] : 0;
+      data[o + 26] = h ? h[2] : 0;
+      data[o + 27] = h ? 1 : 0;
+      if (
+        last &&
+        last.dc.geom === dc.geom &&
+        last.mat === it.mat &&
+        last.blend === it.blend &&
+        last.dc.negativeScale === dc.negativeScale &&
+        last.dc.skinArmatureObjectIndex === null &&
+        dc.skinArmatureObjectIndex === null
+      ) {
+        last.count++;
+      } else {
+        last = { ...it, first: i, count: 1 };
+        batches.push(last);
+      }
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, data.subarray(0, need), gl.DYNAMIC_DRAW);
+    return batches;
+  }
+
+  /** One instanced draw of a batch, with the current program and uniforms. */
+  private drawBatch(b: DrawBatch, wire = false): void {
+    const gl = this.gl;
+    const g = b.dc.geom;
+    const count = wire ? g.wireIdxCount : g.idxCount;
+    if (count === 0) return;
+    gl.bindVertexArray(wire ? g.wireVao : g.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceVbo);
+    for (let i = 0; i < 7; i++) {
+      gl.vertexAttribPointer(6 + i, 4, gl.FLOAT, false, INSTANCE_BYTES, b.first * INSTANCE_BYTES + i * 16);
+    }
+    gl.drawElementsInstanced(wire ? gl.LINES : gl.TRIANGLES, count, gl.UNSIGNED_INT, 0, b.count);
+    this.drawCount++;
+  }
+
+  private setBlend(on: boolean): void {
+    const gl = this.gl;
+    if (on) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    } else {
+      gl.disable(gl.BLEND);
+    }
+    gl.depthMask(!on);
+  }
+
+  /**
+   * Sets per-object styles, keyed by index into `manifest.objects`; `null` restores the file's
+   * look. Colours are sRGB in 0..1. One redraw however many entries.
+   */
+  setObjectStyles(entries: Iterable<readonly [number, ObjectStyle | null]>): void {
+    for (const [index, style] of entries) {
+      const opacity =
+        typeof style?.opacity === "number" && Number.isFinite(style.opacity)
+          ? Math.min(Math.max(style.opacity, 0), 1)
+          : 1;
+      const color = linearColor(style?.color);
+      const highlight = linearColor(style?.highlight === true ? DEFAULT_HIGHLIGHT : style?.highlight);
+      if (!color && !highlight && opacity === 1) this.styles.delete(index);
+      else this.styles.set(index, { color, opacity, highlight });
+    }
+    this.dirty = true;
+  }
+
+  clearObjectStyles(): void {
+    this.styles.clear();
+    this.dirty = true;
+  }
+
+  /** Draw calls issued for the last frame: the main pass, and the shadow maps. */
+  getRenderStats(): RenderStats {
+    return { ...this.stats };
+  }
+
+  /**
+   * The visible surface under a point in client (CSS) pixels, or `null` for empty space. The
+   * scene is drawn into a 1x1 target through a projection zoomed onto that pixel, so the answer
+   * matches the picture (skinning, shape keys, instancing). Objects less opaque than
+   * `pickThrough` are skipped.
+   */
+  pick(clientX: number, clientY: number, options: PickOptions = {}): PickResult | null {
+    if (this.contextLost || this.drawCalls.length === 0 || !this.ensurePickFbo()) return null;
+    const gl = this.gl;
+    this.resize();
+    const rect = this.canvas.getBoundingClientRect();
+    const W = this.canvas.width;
+    const H = this.canvas.height;
+    const px = ((clientX - rect.left) / Math.max(rect.width, 1)) * W;
+    const py = ((clientY - rect.top) / Math.max(rect.height, 1)) * H;
+    if (!(px >= 0 && px < W && py >= 0 && py < H)) return null;
+    const nx = ((Math.floor(px) + 0.5) / W) * 2 - 1;
+    const ny = 1 - ((Math.floor(py) + 0.5) / H) * 2;
+    const { view, proj, eye } = this.computeViewProj();
+    const zoom = new Float32Array([W, 0, 0, 0, 0, H, 0, 0, 0, 0, 1, 0, -W * nx, -H * ny, 0, 1]);
+
+    const through = options.pickThrough ?? 0;
+    const items: DrawItem[] = [];
+    for (const dc of this.drawCalls) {
+      const alpha = this.seeThroughAlpha(dc);
+      if (dc.visible && alpha > 0 && !(alpha < through)) {
+        items.push({ dc, mat: DEFAULT_MAT, matKey: -1, blend: false });
+      }
+    }
+    const batches = this.uploadBatches(items.sort(byBatchKey));
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.pickFbo);
+    gl.viewport(0, 0, 1, 1);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.CULL_FACE);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LESS);
+    gl.depthMask(true);
+    for (let i = 0; i < 3; i++) gl.clearBufferfv(gl.COLOR, i, [0, 0, 0, 0]);
+    gl.clearBufferfv(gl.DEPTH, 0, [1]);
+    gl.useProgram(this.pickProg.program);
+    gl.uniformMatrix4fv(this.pickProg.uniforms["uView"], false, view);
+    gl.uniformMatrix4fv(this.pickProg.uniforms["uProj"], false, mat4Mul(zoom, proj));
+    for (const b of batches) {
+      gl.frontFace(b.dc.negativeScale ? gl.CW : gl.CCW);
+      this.uploadSkinUniforms(this.pickProg, b.dc);
+      this.drawBatch(b);
+    }
+    const out = new Uint8Array(12);
+    for (let i = 0; i < 3; i++) {
+      gl.readBuffer(gl.COLOR_ATTACHMENT0 + i);
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, out.subarray(i * 4, i * 4 + 4));
+    }
+    gl.bindVertexArray(null);
+    gl.frontFace(gl.CCW);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    const dc = this.drawCalls[(out[0] | (out[1] << 8) | (out[2] << 16)) - 1];
+    if (!dc) return null;
+    const depth = out[8] / 255 + out[9] / 65025 + out[10] / 16581375 + out[11] / 4228250625;
+    // eps 0: proj·view of a huge orthographic view has a tiny determinant but inverts fine.
+    const inv = mat4InvertRigidOrAffine(mat4Mul(proj, view), 0);
+    const ndc = [nx, ny, depth * 2 - 1, 1];
+    const w = [0, 1, 2, 3].map((r) => inv[r] * ndc[0] + inv[4 + r] * ndc[1] + inv[8 + r] * ndc[2] + inv[12 + r]);
+    const p: Vec3 = [w[0] / w[3], w[1] / w[3], w[2] / w[3]];
+    const n = [4, 5, 6].map((i) => (out[i] / 255) * 2 - 1);
+    const nl = Math.hypot(n[0], n[1], n[2]) || 1;
+    return {
+      objectIndex: dc.objectIndex,
+      objectName: this.session?.manifest.objects[dc.objectIndex]?.name ?? dc.objectName,
+      drawCallIndex: dc.drawCallIndex,
+      point: yupToZup(p),
+      normal: yupToZup(n.map((v) => v / nl)),
+      distance: Math.hypot(p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]),
+    };
+  }
+
+  /** 1x1 target for `pick`: draw call id, normal and packed depth (RGBA8 each) plus depth. */
+  private ensurePickFbo(): boolean {
+    if (this.pickFbo) return true;
+    const gl = this.gl;
+    const fbo = gl.createFramebuffer();
+    if (!fbo) return false;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    const parts: Array<[number, number]> = [
+      [gl.RGBA8, gl.COLOR_ATTACHMENT0],
+      [gl.RGBA8, gl.COLOR_ATTACHMENT1],
+      [gl.RGBA8, gl.COLOR_ATTACHMENT2],
+      [gl.DEPTH_COMPONENT24, gl.DEPTH_ATTACHMENT],
+    ];
+    for (const [format, attachment] of parts) {
+      const rb = gl.createRenderbuffer();
+      if (!rb) continue;
+      gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+      gl.renderbufferStorage(gl.RENDERBUFFER, format, 1, 1);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, attachment, gl.RENDERBUFFER, rb);
+      this.pickRbos.push(rb);
+    }
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2]);
+    const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+    if (ok) {
+      this.pickFbo = fbo;
+    } else {
+      gl.deleteFramebuffer(fbo);
+      for (const rb of this.pickRbos) gl.deleteRenderbuffer(rb);
+      this.pickRbos = [];
+    }
+    return ok;
   }
 
   private renderClay(view: Float32Array, proj: Float32Array, eye: Vec3): void {
@@ -1789,15 +2130,14 @@ export class WebGL2Renderer {
     gl.uniform3fv(this.clayProg.uniforms["uCameraPos"], eye);
     gl.uniform3f(this.clayProg.uniforms["uBaseTint"], 0.84, 0.80, 0.76);
 
-    for (const dc of this.drawCalls) {
-      if (!dc.visible) continue;
-      gl.frontFace(dc.negativeScale ? gl.CW : gl.CCW);
-      gl.uniformMatrix4fv(this.clayProg.uniforms["uModel"], false, dc.matrixWorld);
-      gl.uniformMatrix3fv(this.clayProg.uniforms["uNormalMat"], false, dc.normalMatrix);
-      this.uploadSkinUniforms(this.clayProg, dc);
-      gl.bindVertexArray(dc.vao);
-      gl.drawElements(gl.TRIANGLES, dc.idxCount, gl.UNSIGNED_INT, 0);
+    const batches = this.uploadBatches(this.sortedItems(eye, () => DEFAULT_MAT, (dc) => this.opacityOf(dc) < 0.999));
+    for (const b of batches) {
+      this.setBlend(b.blend);
+      gl.frontFace(b.dc.negativeScale ? gl.CW : gl.CCW);
+      this.uploadSkinUniforms(this.clayProg, b.dc);
+      this.drawBatch(b);
     }
+    this.setBlend(false);
     gl.bindVertexArray(null);
     gl.frontFace(gl.CCW);
   }
@@ -1893,34 +2233,16 @@ export class WebGL2Renderer {
       }
     };
 
-    const opaqueList: Array<{ dc: GpuDrawCall; mat: MaterialData }> = [];
-    const transparentList: Array<{ dc: GpuDrawCall; mat: MaterialData; dist2: number }> = [];
+    const batches = this.uploadBatches(
+      this.sortedItems(
+        eye,
+        (dc) => this.materialOf(dc),
+        (dc, mat) => WebGL2Renderer.materialBlended(mat) || this.opacityOf(dc) < 0.999
+      )
+    );
 
-    for (const dc of this.drawCalls) {
-      if (!dc.visible) continue;
-      const mat =
-        dc.materialIndex !== null && this.materials[dc.materialIndex]
-          ? this.materials[dc.materialIndex]
-          : DEFAULT_MAT;
-      const isTrans =
-        Boolean(mat.isTransparent) ||
-        Boolean(mat.isVolume) ||
-        mat.alpha < 0.999 ||
-        (mat.transmission ?? 0) > 0.01;
-      if (isTrans) {
-        const dx = dc.worldCenter[0] - eye[0];
-        const dy = dc.worldCenter[1] - eye[1];
-        const dz = dc.worldCenter[2] - eye[2];
-        transparentList.push({ dc, mat, dist2: dx * dx + dy * dy + dz * dz });
-      } else {
-        opaqueList.push({ dc, mat });
-      }
-    }
-
-    // Back-to-front sorting for transparent/transmissive/volumetric objects
-    transparentList.sort((a, b) => b.dist2 - a.dist2);
-
-    const drawOne = (dc: GpuDrawCall, mat: MaterialData) => {
+    const drawOne = (b: DrawBatch) => {
+      const { dc, mat } = b;
       const prog = this.getGraphProgram(mat);
       if (prog !== activeProg) {
         activeProg = prog;
@@ -1951,12 +2273,11 @@ export class WebGL2Renderer {
       }
 
       gl.frontFace(dc.negativeScale ? gl.CW : gl.CCW);
-      gl.uniformMatrix4fv(prog.uniforms["uModel"], false, dc.matrixWorld);
-      gl.uniformMatrix3fv(prog.uniforms["uNormalMat"], false, dc.normalMatrix);
       gl.uniform3fv(prog.uniforms["uLocalMin"], dc.localMin);
       gl.uniform3fv(prog.uniforms["uLocalSize"], dc.localSize);
       this.uploadSkinUniforms(prog, dc);
       gl.uniform4fv(prog.uniforms["uBaseColor"], mat.baseColor);
+      gl.uniform1i(prog.uniforms["uMatBlended"], WebGL2Renderer.materialBlended(mat) ? 1 : 0);
       gl.uniform1f(prog.uniforms["uMetallic"], mat.metallic);
       gl.uniform1f(prog.uniforms["uRoughness"], mat.roughness);
       gl.uniform3fv(prog.uniforms["uEmissive"], mat.emissive);
@@ -1991,30 +2312,16 @@ export class WebGL2Renderer {
         }
       }
 
-      gl.bindVertexArray(dc.vao);
-      gl.drawElements(gl.TRIANGLES, dc.idxCount, gl.UNSIGNED_INT, 0);
+      this.drawBatch(b);
     };
 
-    // Pass 1: opaque draw calls
-    gl.disable(gl.BLEND);
-    gl.depthMask(true);
-    for (const item of opaqueList) {
-      drawOne(item.dc, item.mat);
+    // Opaque batches first, then transparent ones back to front
+    for (const b of batches) {
+      this.setBlend(b.blend);
+      drawOne(b);
     }
-
-    // Pass 2: back-to-front transparent & transmissive draw calls
-    if (transparentList.length > 0) {
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      gl.depthMask(false);
-      for (const item of transparentList) {
-        drawOne(item.dc, item.mat);
-      }
-      gl.depthMask(true);
-    }
-
+    this.setBlend(false);
     gl.bindVertexArray(null);
-    gl.disable(gl.BLEND);
     gl.frontFace(gl.CCW);
   }
 
@@ -2027,14 +2334,17 @@ export class WebGL2Renderer {
     gl.uniformMatrix4fv(this.silhouetteProg.uniforms["uView"], false, view);
     gl.uniformMatrix4fv(this.silhouetteProg.uniforms["uProj"], false, proj);
 
+    // Ghosted objects (style opacity < 1) draw faded wires and no silhouette, so they hide nothing.
+    const items: DrawItem[] = [];
     for (const dc of this.drawCalls) {
-      if (!dc.visible) continue;
-      gl.frontFace(dc.negativeScale ? gl.CW : gl.CCW);
-      gl.uniformMatrix4fv(this.silhouetteProg.uniforms["uModel"], false, dc.matrixWorld);
-      gl.uniformMatrix3fv(this.silhouetteProg.uniforms["uNormalMat"], false, dc.normalMatrix);
-      this.uploadSkinUniforms(this.silhouetteProg, dc);
-      gl.bindVertexArray(dc.vao);
-      gl.drawElements(gl.TRIANGLES, dc.idxCount, gl.UNSIGNED_INT, 0);
+      if (dc.visible) items.push({ dc, mat: DEFAULT_MAT, matKey: -1, blend: this.opacityOf(dc) < 0.999 });
+    }
+    const batches = this.uploadBatches(items.sort(byBatchKey));
+    for (const b of batches) {
+      if (b.blend) continue;
+      gl.frontFace(b.dc.negativeScale ? gl.CW : gl.CCW);
+      this.uploadSkinUniforms(this.silhouetteProg, b.dc);
+      this.drawBatch(b);
     }
 
     // Pass 2: crisp polygon-boundary wireframe lines
@@ -2045,12 +2355,9 @@ export class WebGL2Renderer {
     gl.uniformMatrix4fv(this.wireProg.uniforms["uProj"], false, proj);
     gl.uniform4f(this.wireProg.uniforms["uWireColor"], 0.96, 0.62, 0.24, 0.92);
 
-    for (const dc of this.drawCalls) {
-      if (!dc.visible || dc.wireIdxCount === 0) continue;
-      gl.uniformMatrix4fv(this.wireProg.uniforms["uModel"], false, dc.matrixWorld);
-      this.uploadSkinUniforms(this.wireProg, dc);
-      gl.bindVertexArray(dc.wireVao);
-      gl.drawElements(gl.LINES, dc.wireIdxCount, gl.UNSIGNED_INT, 0);
+    for (const b of batches) {
+      this.uploadSkinUniforms(this.wireProg, b.dc);
+      this.drawBatch(b, true);
     }
 
     gl.bindVertexArray(null);
@@ -2110,6 +2417,8 @@ export class WebGL2Renderer {
     c.addEventListener("pointerdown", (e) => {
       c.setPointerCapture(e.pointerId);
       this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      this.clickStart =
+        this.activePointers.size === 1 && e.button === 0 ? { id: e.pointerId, x: e.clientX, y: e.clientY } : null;
       if (this.activePointers.size === 1) {
         this.dragMode = e.button === 2 || e.shiftKey ? "pan" : "orbit";
         this.lastX = e.clientX;
@@ -2123,6 +2432,8 @@ export class WebGL2Renderer {
     c.addEventListener("pointermove", (e) => {
       if (!this.activePointers.has(e.pointerId)) return;
       this.activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const cs = this.clickStart;
+      if (cs && Math.hypot(e.clientX - cs.x, e.clientY - cs.y) > 4) this.clickStart = null;
 
       if (this.activePointers.size === 2) {
         const pts = [...this.activePointers.values()];
@@ -2166,8 +2477,16 @@ export class WebGL2Renderer {
         this.dragMode = "none";
       }
     };
-    c.addEventListener("pointerup", endPointer);
-    c.addEventListener("pointercancel", endPointer);
+    c.addEventListener("pointerup", (e) => {
+      endPointer(e);
+      const click = this.clickStart?.id === e.pointerId && this.activePointers.size === 0;
+      this.clickStart = null;
+      if (click) this.onClick?.(e);
+    });
+    c.addEventListener("pointercancel", (e) => {
+      endPointer(e);
+      this.clickStart = null;
+    });
 
     c.addEventListener(
       "wheel",

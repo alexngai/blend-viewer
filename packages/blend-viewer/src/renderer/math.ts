@@ -113,7 +113,8 @@ export function mat4LookAt(eye: Vec3, target: Vec3, up: Vec3): Float32Array {
   return out;
 }
 
-export function mat4InvertRigidOrAffine(m: ArrayLike<number>): Float32Array {
+/** Inverse of `m`, or the identity when |det| <= `eps`. */
+export function mat4InvertRigidOrAffine(m: ArrayLike<number>, eps = 1e-12): Float32Array {
   // General 4x4 Gauss-Jordan / cofactor inversion
   const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3];
   const a10 = m[4], a11 = m[5], a12 = m[6], a13 = m[7];
@@ -134,7 +135,7 @@ export function mat4InvertRigidOrAffine(m: ArrayLike<number>): Float32Array {
   const b11 = a22 * a33 - a23 * a32;
 
   let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
-  if (Math.abs(det) < 1e-12) return mat4Identity();
+  if (!(Math.abs(det) > eps)) return mat4Identity();
   det = 1.0 / det;
 
   const out = new Float32Array(16);
