@@ -1,9 +1,10 @@
 import { NoopBakeProvider, type BakeProvider, type BakeResult } from "./bake-provider.js";
-import { WebGL2Renderer, type CameraPreset } from "./renderer/webgl2-renderer.js";
+import { normalizeClipPlanes, WebGL2Renderer, type CameraPreset } from "./renderer/webgl2-renderer.js";
 import type {
   AssetResolver,
   BlendPickDetail,
   CameraPose,
+  ClipPlane,
   CollectionNode,
   LoadOptions,
   ObjectStyle,
@@ -111,6 +112,8 @@ export class BlendViewerElement extends BaseElement {
   private shadingAttr: ShadingMode = "auto";
   private objectVisibility = new Map<number, boolean>();
   private objectStyles = new Map<number, ObjectStyle>();
+  private clipPlanes: ClipPlane[] = [];
+  private sectionFill: [number, number, number] | null = null;
   /** `pickThrough` for clicks (see `pick`): objects less opaque than this are clicked through. */
   pickThrough = 0;
 
@@ -467,6 +470,8 @@ export class BlendViewerElement extends BaseElement {
         };
         this.dispatchEvent(new CustomEvent("blend-pick", { detail }));
       };
+      r.setClipPlanes(this.clipPlanes);
+      r.setSectionFill(this.sectionFill);
       this.renderer = r;
     } catch (err) {
       this.reportError(err); // e.g. WebGL2 unavailable: parsing/manifest still work
@@ -630,6 +635,51 @@ export class BlendViewerElement extends BaseElement {
    */
   pick(clientX: number, clientY: number, options?: PickOptions): PickResult | null {
     return this.renderer?.pick(clientX, clientY, options) ?? null;
+  }
+
+  /**
+   * Cuts the scene with up to 6 planes in Blender's Z-up world space (see `ClipPlane`), in every
+   * shading mode, in shadows and in `pick`. Only what all planes keep is drawn. `null` or `[]`
+   * removes the cut. Planes stay set when a new file loads.
+   */
+  setClipPlanes(planes: readonly ClipPlane[] | null): void {
+    const list = (planes ?? []).map((p): ClipPlane => ({
+      normal: [p.normal[0], p.normal[1], p.normal[2]],
+      offset: p.offset,
+    }));
+    normalizeClipPlanes(list); // throws on a bad plane, before anything is stored
+    this.clipPlanes = list;
+    this.renderer?.setClipPlanes(list);
+  }
+
+  /** Keeps only what is inside a Z-up box: a cut-away view (6 planes). */
+  setClipBox(min: [number, number, number], max: [number, number, number]): void {
+    this.setClipPlanes([
+      { normal: [-1, 0, 0], offset: -min[0] },
+      { normal: [0, -1, 0], offset: -min[1] },
+      { normal: [0, 0, -1], offset: -min[2] },
+      { normal: [1, 0, 0], offset: max[0] },
+      { normal: [0, 1, 0], offset: max[1] },
+      { normal: [0, 0, 1], offset: max[2] },
+    ]);
+  }
+
+  /** Removes the clip planes or box. */
+  clearClipPlanes(): void {
+    this.setClipPlanes(null);
+  }
+
+  /**
+   * Fills the faces cut by the clip planes in a flat sRGB colour (0..1), so solid walls read as
+   * solid (poché); `null` leaves cuts hollow (the default). It works on closed meshes: the fill
+   * is drawn where the inside of a solid shows through the cut, so an open surface seen from
+   * behind through the cut also takes it, and solids that overlap (walls lapped at a corner)
+   * show the faces inside each other. Glass, volumes and faded objects stay hollow. In
+   * material shading the colour goes through tone mapping like the rest of the frame.
+   */
+  setSectionFill(color: [number, number, number] | null): void {
+    this.sectionFill = color ? [color[0], color[1], color[2]] : null;
+    this.renderer?.setSectionFill(this.sectionFill);
   }
 
   /** Draw calls in the last frame (objects that share a mesh and material draw as one). */
