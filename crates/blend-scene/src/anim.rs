@@ -38,7 +38,7 @@ fn finite4(v: [f32; 4], d: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-fn read_mat4_or_identity(view: &StructView<'_>, field: &str) -> [f32; 16] {
+pub(crate) fn read_mat4_or_identity(view: &StructView<'_>, field: &str) -> [f32; 16] {
     let Some(m) = view.get_f32_array::<16>(field) else {
         return IDENTITY_MAT4;
     };
@@ -99,6 +99,78 @@ pub fn extract_object_transform(view: &StructView<'_>) -> TransformChannels {
 /// Reads `Object.parentinv` (defaulting to identity if absent or all-zero).
 pub fn extract_parent_inverse(view: &StructView<'_>) -> [f32; 16] {
     read_mat4_or_identity(view, "parentinv")
+}
+
+/// Composes an object's local matrix (column-major) from its transform channels, matching
+/// Blender's `BKE_object_to_mat4` and the viewer's `composeBlenderMatrix`.
+pub(crate) fn compose_local_matrix(t: &TransformChannels) -> [f32; 16] {
+    let euler = |e: [f32; 3], mode: i16| -> [f32; 9] {
+        let (sx, cx) = e[0].sin_cos();
+        let (sy, cy) = e[1].sin_cos();
+        let (sz, cz) = e[2].sin_cos();
+        let rx = [1.0, 0.0, 0.0, 0.0, cx, sx, 0.0, -sx, cx];
+        let ry = [cy, 0.0, -sy, 0.0, 1.0, 0.0, sy, 0.0, cy];
+        let rz = [cz, sz, 0.0, -sz, cz, 0.0, 0.0, 0.0, 1.0];
+        let (a, b, c) = match mode {
+            2 => (ry, rz, rx),
+            3 => (rz, rx, ry),
+            4 => (rx, rz, ry),
+            5 => (ry, rx, rz),
+            6 => (rx, ry, rz),
+            _ => (rz, ry, rx),
+        };
+        mul3(&mul3(&a, &b), &c)
+    };
+    let quat = |q: [f32; 4]| -> [f32; 9] {
+        let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+        if len < 1e-8 {
+            return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        }
+        let (w, x, y, z) = (q[0] / len, q[1] / len, q[2] / len, q[3] / len);
+        [
+            1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y),
+            2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x),
+            2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y),
+        ]
+    };
+    let mut rot = match t.rotation_mode {
+        0 => quat(t.rotation_quaternion),
+        -1 => {
+            let [angle, ax, ay, az] = t.rotation_axis_angle;
+            let len = (ax * ax + ay * ay + az * az).sqrt();
+            if len < 1e-6 {
+                quat([1.0, 0.0, 0.0, 0.0])
+            } else {
+                let (s, c) = (angle * 0.5).sin_cos();
+                quat([c, ax / len * s, ay / len * s, az / len * s])
+            }
+        }
+        mode => euler(t.rotation_euler, mode),
+    };
+    // ponytail: delta rotation is applied as XYZ Euler for every mode (Blender uses a delta quat/axis
+    // for quaternion/axis-angle objects); matches the JS animator.
+    if t.delta_rotation_euler != [0.0; 3] {
+        rot = mul3(&euler(t.delta_rotation_euler, 1), &rot);
+    }
+    let mut m = IDENTITY_MAT4;
+    for col in 0..3 {
+        let s = t.scale[col] * t.delta_scale[col];
+        for row in 0..3 {
+            m[col * 4 + row] = rot[col * 3 + row] * s;
+        }
+        m[12 + col] = t.location[col] + t.delta_location[col];
+    }
+    m
+}
+
+fn mul3(a: &[f32; 9], b: &[f32; 9]) -> [f32; 9] {
+    let mut out = [0.0f32; 9];
+    for col in 0..3 {
+        for row in 0..3 {
+            out[col * 3 + row] = (0..3).map(|k| a[k * 3 + row] * b[col * 3 + k]).sum();
+        }
+    }
+    out
 }
 
 /// Extracts a `bArmature` datablock into a parent-before-child [`ArmatureData`].

@@ -5,8 +5,9 @@ use blend_dna::{BlendFile, BlockId, StructView};
 use crate::anim::{
     attach_pose_constraints, extract_armature, extract_constraints, extract_object_action, ActionCache,
     extract_object_drivers, extract_object_nla_strips, extract_object_transform,
-    extract_parent_inverse, extract_pose, extract_timeline,
+    extract_parent_inverse, extract_pose, extract_timeline, compose_local_matrix, read_mat4_or_identity,
 };
+use crate::modifier::mul_mat4;
 use crate::curve::{extract_curve, extract_font};
 use crate::extra_geo::{
     extract_gpencil, extract_gpencil_v3, extract_hair_curves, extract_lattice, extract_metaball,
@@ -24,6 +25,10 @@ use crate::mesh::{extract_material_slots, extract_mesh};
 use crate::modifier::extract_object_modifiers;
 
 // Blender `Object.type` constants (`DNA_object_types.h`)
+// `Object.partype` (`DNA_object_types.h`)
+const PARTYPE_MASK: i64 = 15;
+const PARBONE: i64 = 7;
+
 const OB_EMPTY: i32 = 0;
 const OB_MESH: i32 = 1;
 const OB_CURVES_LEGACY: i32 = 2;
@@ -959,7 +964,14 @@ impl<'a> ExtractContext<'a> {
     }
 }
 
+/// World matrix of an object (column-major, Blender Z-up). Files before Blender 5.0 store it
+/// (`obmat` / `object_to_world`); newer ones keep it only at runtime, so it is rebuilt from the
+/// transform channels and the parent chain.
 pub(crate) fn read_object_matrix(view: &StructView<'_>) -> [f32; 16] {
+    object_world(view, 0)
+}
+
+fn object_world(view: &StructView<'_>, depth: u32) -> [f32; 16] {
     if let Some(m) = view
         .get_f32_array::<16>("object_to_world")
         .or_else(|| view.get_f32_array::<16>("obmat"))
@@ -978,19 +990,47 @@ pub(crate) fn read_object_matrix(view: &StructView<'_>) -> [f32; 16] {
         }
     }
 
-    let loc = view.get_f32_array::<3>("loc").unwrap_or([0.0, 0.0, 0.0]);
-    let scale = view
-        .get_f32_array::<3>("scale")
-        .or_else(|| view.get_f32_array::<3>("size"))
-        .unwrap_or([1.0, 1.0, 1.0]);
-    let mut m = IDENTITY_MAT4;
-    m[0] = if scale[0].is_finite() { scale[0] } else { 1.0 };
-    m[5] = if scale[1].is_finite() { scale[1] } else { 1.0 };
-    m[10] = if scale[2].is_finite() { scale[2] } else { 1.0 };
-    m[12] = if loc[0].is_finite() { loc[0] } else { 0.0 };
-    m[13] = if loc[1].is_finite() { loc[1] } else { 0.0 };
-    m[14] = if loc[2].is_finite() { loc[2] } else { 0.0 };
-    m
+    // ponytail: constraints and drivers are not evaluated here; a constrained object in a 5.x file
+    // sits at its channel transform.
+    let local = compose_local_matrix(&extract_object_transform(view));
+    if depth >= 64 {
+        return local; // parent cycle in a hostile file
+    }
+    let Some(parent) = view.deref_struct("parent") else {
+        return local;
+    };
+    let mut parent_world = object_world(&parent, depth + 1);
+    if view.get_int_any("partype").map(|t| t & PARTYPE_MASK) == Some(PARBONE) {
+        if let Some(tail) = view.get_str("parsubstr").and_then(|b| rest_bone_tail(&parent, &b)) {
+            // ponytail: rest pose; a static pose on the armature is ignored for the parent.
+            parent_world = mul_mat4(&parent_world, &tail);
+        }
+    }
+    mul_mat4(&mul_mat4(&parent_world, &extract_parent_inverse(view)), &local)
+}
+
+/// Armature-space matrix at the tail of a rest-pose bone (`arm_mat` moved `length` along +Y).
+fn rest_bone_tail(armature_ob: &StructView<'_>, bone: &str) -> Option<[f32; 16]> {
+    fn find(bones: blend_dna::view::ListBaseIter<'_>, bone: &str, depth: u32) -> Option<[f32; 16]> {
+        if depth > 64 {
+            return None;
+        }
+        for (_, b) in bones {
+            if b.get_str("name").as_deref() == Some(bone) {
+                let mut m = read_mat4_or_identity(&b, "arm_mat");
+                let len = b.get_f32("length").filter(|l| l.is_finite()).unwrap_or(0.0);
+                for i in 0..3 {
+                    m[12 + i] += m[4 + i] * len;
+                }
+                return Some(m);
+            }
+            if let Some(m) = find(b.iter_listbase("childbase"), bone, depth + 1) {
+                return Some(m);
+            }
+        }
+        None
+    }
+    find(armature_ob.deref_struct("data")?.iter_listbase("bonebase"), bone, 0)
 }
 
 fn extract_camera(

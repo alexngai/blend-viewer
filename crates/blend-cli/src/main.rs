@@ -191,6 +191,9 @@ struct RefModifier {
 struct RefObject {
     name: String,
     modifiers: Vec<RefModifier>,
+    /// Depsgraph-evaluated bounds (Y-up world), when the fixture generator recorded them.
+    #[serde(default)]
+    evaluated_bbox_yup: Option<RefBbox>,
 }
 
 #[derive(Deserialize)]
@@ -261,7 +264,28 @@ fn expected_skipped_modifiers(meta: &RefMetadata) -> Vec<(&str, &str, &str, usiz
     out
 }
 
-fn check_bbox(actual: &Option<blend_eval::Aabb>, expected: &Option<RefBbox>, tol: f32) -> Option<String> {
+/// World (Y-up) bounds of one object's evaluated draw calls.
+fn object_world_aabb(eval: &blend_eval::EvaluatedScene, name: &str) -> Option<blend_eval::Aabb> {
+    let mut out: Option<blend_eval::Aabb> = None;
+    for dc in eval.manifest.draw_calls.iter().filter(|d| d.object_name == name) {
+        let p = &dc.primitive;
+        let Some(bytes) = eval.geometry_arena.get(p.pos_offset..p.pos_offset + p.vert_count * 12) else {
+            continue;
+        };
+        for c in bytes.chunks_exact(12) {
+            let f = |i: usize| f32::from_le_bytes([c[i], c[i + 1], c[i + 2], c[i + 3]]);
+            let w = blend_eval::math::mat4_transform_point(&dc.matrix_world, [f(0), f(4), f(8)]);
+            let b = out.get_or_insert(blend_eval::Aabb { min: w, max: w });
+            for i in 0..3 {
+                b.min[i] = b.min[i].min(w[i]);
+                b.max[i] = b.max[i].max(w[i]);
+            }
+        }
+    }
+    out
+}
+
+fn check_bbox(actual: &Option<blend_eval::Aabb>, expected: Option<&RefBbox>, tol: f32) -> Option<String> {
     match (actual, expected) {
         (Some(a), Some(e)) => {
             for i in 0..3 {
@@ -348,7 +372,7 @@ fn cmd_corpus_test(dir: &Path) -> Result<(), String> {
                         diag.stats.triangles, meta.total_evaluated_triangles
                     ));
                 }
-                if let Some(msg) = check_bbox(&eval.manifest.world_aabb, &meta.evaluated_bbox_yup, 2e-2) {
+                if let Some(msg) = check_bbox(&eval.manifest.world_aabb, meta.evaluated_bbox_yup.as_ref(), 2e-2) {
                     errs.push(msg);
                 }
                 if diag.fidelity != blend_scene::Fidelity::Full {
@@ -372,6 +396,15 @@ fn cmd_corpus_test(dir: &Path) -> Result<(), String> {
                         "expected rich evaluated curve/text mesh (>=500 tris), got {}",
                         diag.stats.triangles
                     ));
+                }
+                // Curve bevel/extrude shape must match Blender (text is skipped: different font).
+                for name in ["BezierTube", "ExtrudedDisc", "NurbsPipe"] {
+                    let expected = meta.objects.iter().find(|o| o.name == name).and_then(|o| o.evaluated_bbox_yup.as_ref());
+                    if expected.is_none() {
+                        errs.push(format!("{name}: no evaluated_bbox_yup in ref.json (regenerate fixtures)"));
+                    } else if let Some(msg) = check_bbox(&object_world_aabb(&eval, name), expected, 2e-2) {
+                        errs.push(format!("{name}: {msg}"));
+                    }
                 }
             }
             // 06: Subsurf(2) evaluated (12 -> 192 tris), then stops cleanly at GeoNodes(#1)
@@ -562,7 +595,7 @@ fn cmd_corpus_test(dir: &Path) -> Result<(), String> {
                         diag.stats.triangles, meta.total_base_triangles
                     ));
                 }
-                if let Some(msg) = check_bbox(&eval.manifest.world_aabb, &meta.world_bbox_yup, 1e-4) {
+                if let Some(msg) = check_bbox(&eval.manifest.world_aabb, meta.world_bbox_yup.as_ref(), 1e-4) {
                     errs.push(msg);
                 }
             }

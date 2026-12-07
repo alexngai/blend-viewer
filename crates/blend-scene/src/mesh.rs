@@ -19,6 +19,7 @@ const CD_PROP_BOOL: i32 = 50;
 
 // Blender 5.0+ AttributeStorage enums (`DNA_attribute_types.h` / `BKE_attribute_storage.hh`)
 const ATTR_DOMAIN_POINT: i32 = 0;
+const ATTR_DOMAIN_EDGE: i32 = 1;
 const ATTR_DOMAIN_FACE: i32 = 2;
 const ATTR_DOMAIN_CORNER: i32 = 3;
 
@@ -82,7 +83,7 @@ fn attach_deform_data(blend: &BlendFile<'_>, view: &StructView<'_>, mesh: &mut M
     }
 
     // Also extract loose/profile edges for faceless meshes (e.g., Screw modifier profiles)
-    if mesh.face_count() == 0 && !mesh.positions.is_empty() {
+    if mesh.face_count() == 0 && !mesh.positions.is_empty() && mesh.edges.is_empty() {
         let elayers = read_customdata_layers(blend, view, "edge_data", "edata");
         let edge_count = view
             .get_int_any("edges_num")
@@ -462,6 +463,12 @@ fn try_extract_era3_attribute_storage(
     let mut corner_uvs: Option<Vec<[f32; 2]>> = None;
     let mut face_sharp: Option<Vec<bool>> = None;
     let mut face_mat_idx: Option<Vec<u16>> = None;
+    let mut edges: Vec<[u32; 2]> = Vec::new();
+    let edge_count = view
+        .get_count("edges_num")
+        .or_else(|| view.get_count("totedge"))
+        .unwrap_or(0)
+        .min(200_000);
 
     for i in 0..attr_num {
         let Some(attr) = blend
@@ -506,6 +513,15 @@ fn try_extract_era3_attribute_storage(
             positions = Some(read_vec3_block(blend, payload_bid, vert_count));
         } else if attr_name == ".corner_vert" && (domain == ATTR_DOMAIN_CORNER || domain < 0) {
             corner_verts = Some(read_u32_block(blend, payload_bid, corner_count));
+        } else if attr_name == ".edge_verts" && actual_faces == 0 && (domain == ATTR_DOMAIN_EDGE || domain < 0) {
+            // Loose/profile edges of faceless meshes (Skin, Screw); same rule as the CustomData path.
+            let ints = blend.block_i32s(payload_bid);
+            edges = ints
+                .chunks_exact(2)
+                .take(edge_count)
+                .filter(|p| p[0] >= 0 && p[1] >= 0)
+                .map(|p| [p[0] as u32, p[1] as u32])
+                .collect();
         } else if attr_name == "sharp_face" && (domain == ATTR_DOMAIN_FACE || domain < 0) {
             if is_single {
                 let val = blend.block_data(payload_bid).first().copied().unwrap_or(0) != 0;
@@ -557,7 +573,7 @@ fn try_extract_era3_attribute_storage(
         mesh_era: 3,
         vertex_group_names: Vec::new(),
         deform_weights: Vec::new(),
-        edges: Vec::new(),
+        edges,
         shape_keys: Vec::new(),
     })
 }

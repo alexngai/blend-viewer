@@ -45,8 +45,9 @@ pub fn extract_curve(
     let fill_back = (flag & CU_BACK) != 0;
     let fill_caps = (flag & CU_FILL_CAPS) != 0;
 
-    let bevel_depth = sanitize(view.get_f32("ext1").unwrap_or(0.0), 0.0).max(0.0);
-    let extrude = sanitize(view.get_f32("ext2").unwrap_or(0.0), 0.0).max(0.0);
+    // RNA `extrude` is stored in `ext1`, `bevel_depth` in `ext2` (`rna_curve.cc`).
+    let extrude = sanitize(view.get_f32("ext1").unwrap_or(0.0), 0.0).max(0.0);
+    let bevel_depth = sanitize(view.get_f32("ext2").unwrap_or(0.0), 0.0).max(0.0);
     let bevel_resolution = view
         .get_int_any("bevresol")
         .unwrap_or(4)
@@ -203,8 +204,8 @@ pub fn extract_font(
 
     let body = view.get_str("str").unwrap_or_else(|| "Text".to_string());
     let font_size = sanitize(view.get_f32("fsize").unwrap_or(1.0), 1.0).clamp(0.01, 1000.0);
-    let extrude = sanitize(view.get_f32("ext2").unwrap_or(0.0), 0.0).max(0.0);
-    let bevel_depth = sanitize(view.get_f32("ext1").unwrap_or(0.0), 0.0).max(0.0);
+    let extrude = sanitize(view.get_f32("ext1").unwrap_or(0.0), 0.0).max(0.0);
+    let bevel_depth = sanitize(view.get_f32("ext2").unwrap_or(0.0), 0.0).max(0.0);
     let spacing = sanitize(view.get_f32("spacing").unwrap_or(1.0), 1.0).clamp(0.2, 5.0);
     let line_dist = sanitize(view.get_f32("linedist").unwrap_or(1.0), 1.0).clamp(0.2, 5.0);
     let align_x = view.get_int_any("spacemode").unwrap_or(0).clamp(0, 2) as u8;

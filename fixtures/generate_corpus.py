@@ -132,6 +132,7 @@ def compute_scene_reference(scene):
         objects_meta.append(entry)
 
     # Also compute evaluated depsgraph stats (includes modifiers, curves, instances)
+    entries = {e["name"]: e for e in objects_meta}
     eval_tris = 0
     eval_min = [float("inf")] * 3
     eval_max = [float("-inf")] * 3
@@ -146,14 +147,23 @@ def compute_scene_reference(scene):
             me.calc_loop_triangles()
             eval_tris += len(me.loop_triangles)
             mat = inst.matrix_world
+            omin = [float("inf")] * 3
+            omax = [float("-inf")] * 3
             for v in me.vertices:
                 wp = mat @ v.co
                 yup = z_up_to_y_up(wp)
                 for i in range(3):
+                    omin[i] = min(omin[i], yup[i])
+                    omax[i] = max(omax[i], yup[i])
                     if yup[i] < eval_min[i]:
                         eval_min[i] = yup[i]
                     if yup[i] > eval_max[i]:
                         eval_max[i] = yup[i]
+            # Per-object evaluated bounds for scene objects (instances share the name of their source).
+            entry = entries.get(ob.name)
+            if entry is not None and not inst.is_instance and math.isfinite(omin[0]):
+                entry["evaluated_triangles"] = len(me.loop_triangles)
+                entry["evaluated_bbox_yup"] = {"min": omin, "max": omax}
         finally:
             ob.to_mesh_clear()
 
@@ -231,6 +241,23 @@ def save_fixture(out_dir, name, compress_zstd=False, also_gzip=False, export_glb
             )
         except Exception as e:
             print(f"[warn] glb export failed for {name}: {e}")
+
+
+def action_fcurves(action):
+    """F-curves of an action. Blender 5.0 moved them from Action.fcurves into layered channelbags."""
+    if hasattr(action, "fcurves"):
+        return list(action.fcurves)
+    return [fc for layer in action.layers for strip in layer.strips for bag in strip.channelbags for fc in bag.fcurves]
+
+
+def new_action_fcurve(action, data_path, index, id_type="OBJECT"):
+    """Adds an F-curve to an action that isn't assigned to anything yet (e.g. for an NLA strip)."""
+    if hasattr(action, "fcurves"):
+        return action.fcurves.new(data_path=data_path, index=index)
+    slot = action.slots[0] if action.slots else action.slots.new(id_type=id_type, name=action.name)
+    layer = action.layers[0] if action.layers else action.layers.new("Layer")
+    strip = layer.strips[0] if layer.strips else layer.strips.new(type="KEYFRAME")
+    return strip.channelbag(slot, ensure=True).fcurves.new(data_path, index=index)
 
 
 def add_default_cam_and_light():
@@ -819,7 +846,7 @@ def build_all_fixtures(out_dir):
     ob.keyframe_insert("rotation_euler", frame=60)
     ob.keyframe_insert("scale", frame=60)
     # Make the Z rotation linear to exercise mixed interpolation modes
-    for fc in ob.animation_data.action.fcurves:
+    for fc in action_fcurves(ob.animation_data.action):
         if fc.data_path == "rotation_euler" and fc.array_index == 2:
             for kp in fc.keyframe_points:
                 kp.interpolation = "LINEAR"
@@ -1231,7 +1258,7 @@ def build_all_fixtures(out_dir):
     cyc.location.z = 0.3
     cyc.keyframe_insert("location", index=2, frame=11)
     if cyc.animation_data and cyc.animation_data.action:
-        for fc in cyc.animation_data.action.fcurves:
+        for fc in action_fcurves(cyc.animation_data.action):
             mod = fc.modifiers.new("CYCLES")
             mod.mode_after = "REPEAT"
             mod.mode_before = "REPEAT"
@@ -1281,7 +1308,9 @@ def build_all_fixtures(out_dir):
     w_bg = w_nt.nodes.get("Background")
     if w_bg:
         sky = w_nt.nodes.new("ShaderNodeTexSky")
-        sky.sky_type = "NISHITA"
+        # Blender 5.0 renamed NISHITA to SINGLE_SCATTERING (same stored value)
+        sky_types = [e.identifier for e in sky.bl_rna.properties["sky_type"].enum_items]
+        sky.sky_type = "NISHITA" if "NISHITA" in sky_types else "SINGLE_SCATTERING"
         sky.sun_elevation = math.radians(28)
         sky.sun_rotation = math.radians(35)
         w_nt.links.new(sky.outputs["Color"], w_bg.inputs["Color"])
@@ -1749,12 +1778,12 @@ def build_all_fixtures(out_dir):
     nla_box.name = "NlaWalker"
     nla_box.data.materials.append(make_pbr_mat("NlaLime", (0.42, 0.88, 0.22, 1.0), 0.1, 0.3))
     act_x = bpy.data.actions.new("NlaMoveX")
-    fc_x = act_x.fcurves.new(data_path="location", index=0)
+    fc_x = new_action_fcurve(act_x, "location", 0)
     fc_x.keyframe_points.add(2)
     fc_x.keyframe_points[0].co = (1.0, 2.6)
     fc_x.keyframe_points[1].co = (20.0, 3.4)
     act_z = bpy.data.actions.new("NlaBobZ")
-    fc_z = act_z.fcurves.new(data_path="location", index=2)
+    fc_z = new_action_fcurve(act_z, "location", 2)
     fc_z.keyframe_points.add(2)
     fc_z.keyframe_points[0].co = (1.0, 0.0)
     fc_z.keyframe_points[1].co = (20.0, 0.8)
@@ -1909,7 +1938,8 @@ def build_all_fixtures(out_dir):
     cmod.settings.vertex_group_mass = "Pin"
     cmod.point_cache.frame_start = 1
     cmod.point_cache.frame_end = 20
-    cmod.point_cache.compression = "NO"
+    if hasattr(cmod.point_cache, "compression"):  # option removed in Blender 5.0
+        cmod.point_cache.compression = "NO"
     bpy.ops.ptcache.bake_all(bake=True)
     bpy.context.scene.frame_set(15)
 

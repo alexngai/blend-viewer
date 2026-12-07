@@ -813,7 +813,7 @@ fn relative_transform(ob_world: &[f32; 16], other_world: &[f32; 16]) -> [f32; 16
     mul_mat4(&inv, other_world)
 }
 
-fn mul_mat4(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+pub(crate) fn mul_mat4(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     let mut out = [0.0f32; 16];
     for col in 0..4 {
         for row in 0..4 {
