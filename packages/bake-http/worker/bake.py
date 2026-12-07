@@ -1,7 +1,12 @@
 """Stateless headless-Blender .blend -> .glb bake script.
 
 Usage:
-    blender --background --factory-startup --python bake.py -- <input.blend> <output.glb>
+    blender --background --factory-startup --disable-autoexec --python-exit-code 1 \
+        --python bake.py -- <input.blend> <output.glb>
+
+The input is untrusted: it is opened with scripts disabled, so Python embedded in the file
+(text blocks, Python drivers, app handlers) never runs. Python drivers then evaluate to their
+stored value, which may differ from what Blender shows with scripts enabled.
 """
 
 import os
@@ -22,7 +27,8 @@ def main():
     in_path = os.path.abspath(args[0])
     out_path = os.path.abspath(args[1])
 
-    bpy.ops.wm.open_mainfile(filepath=in_path, load_ui=False)
+    # use_scripts=False on top of --disable-autoexec: never trust the uploaded file.
+    bpy.ops.wm.open_mainfile(filepath=in_path, load_ui=False, use_scripts=False)
     bpy.context.view_layer.update()
 
     bpy.ops.export_scene.gltf(

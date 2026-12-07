@@ -115,11 +115,20 @@ export function parseGlb(buffer: ArrayBuffer): ParsedGlbScene {
   const bvs = jsonChunk.bufferViews ?? [];
   const accs = jsonChunk.accessors ?? [];
 
+  /** Throws unless `count` elements of `elemBytes` at `stride` fit in the BIN chunk (checked before allocating). */
+  const checkRange = (base: number, count: number, stride: number, elemBytes: number) => {
+    if (!(Number.isInteger(count) && count >= 0 && base >= 0)) throw new Error("GLB accessor out of range");
+    if (count > 0 && base + (count - 1) * stride + elemBytes > bin.byteLength) {
+      throw new Error("GLB accessor out of range");
+    }
+  };
+
   const readFloatAccessor = (accIdx: number, expectedComps: number): Float32Array => {
     const acc = accs[accIdx];
     const bv = bvs[acc.bufferView ?? 0];
     const stride = bv.byteStride ?? expectedComps * 4;
     const base = (bv.byteOffset ?? 0) + (acc.byteOffset ?? 0);
+    checkRange(base, acc.count, stride, expectedComps * 4);
     const out = new Float32Array(acc.count * expectedComps);
     const dv = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
     for (let i = 0; i < acc.count; i++) {
@@ -135,6 +144,8 @@ export function parseGlb(buffer: ArrayBuffer): ParsedGlbScene {
     const acc = accs[accIdx];
     const bv = bvs[acc.bufferView ?? 0];
     const base = (bv.byteOffset ?? 0) + (acc.byteOffset ?? 0);
+    const size = acc.componentType === 5125 ? 4 : acc.componentType === 5123 ? 2 : 1;
+    checkRange(base, acc.count, size, size);
     const out = new Uint32Array(acc.count);
     const dv = new DataView(bin.buffer, bin.byteOffset, bin.byteLength);
     for (let i = 0; i < acc.count; i++) {
@@ -188,9 +199,12 @@ export function parseGlb(buffer: ArrayBuffer): ParsedGlbScene {
   const nodes = jsonChunk.nodes ?? [];
   const meshes = jsonChunk.meshes ?? [];
 
+  // glTF nodes form a forest (one parent each): visiting each once stops cycles and DAG blow-up.
+  const visited = new Set<number>();
   const visitNode = (nodeIdx: number, parentMat: Float32Array) => {
     const node = nodes[nodeIdx];
-    if (!node) return;
+    if (!node || visited.has(nodeIdx)) return;
+    visited.add(nodeIdx);
     let local: Float32Array;
     if (node.matrix && node.matrix.length === 16) {
       local = new Float32Array(node.matrix);

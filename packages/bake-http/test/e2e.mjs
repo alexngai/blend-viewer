@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { HttpBakeProvider } from "../dist/index.js";
+// Client side comes from the published package (build it first: npm --prefix ../blend-viewer run build)
+import { HttpBakeProvider } from "../../blend-viewer/dist/bake-http.js";
 import { createBakeServer } from "../worker/server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));

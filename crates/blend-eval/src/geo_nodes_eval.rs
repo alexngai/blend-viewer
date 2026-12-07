@@ -32,15 +32,20 @@ fn empty_mesh(name: &str, materials: Vec<Option<usize>>) -> MeshData {
 }
 
 /// Evaluates a compiled `GeoNodeOp` DAG into a single `MeshData`.
+/// `None` means the graph outgrew the triangle budget (e.g. chained Joins amplifying k^d).
 pub fn evaluate_geometry_nodes(
     host_mesh: &MeshData,
     ops: &[GeoNodeOp],
     output: usize,
     max_triangles: usize,
-) -> MeshData {
+) -> Option<MeshData> {
     if ops.is_empty() || output >= ops.len() {
-        return host_mesh.clone();
+        return Some(host_mesh.clone());
     }
+    // Every intermediate value stays alive in `vals`, so budget each value and their sum.
+    let size = |m: &MeshData| m.corner_verts.len() + m.positions.len();
+    let max_elems = max_triangles.saturating_mul(4);
+    let mut spent = 0usize;
     let mut vals: Vec<GeoValue> = Vec::with_capacity(ops.len());
 
     for op in ops {
@@ -120,6 +125,9 @@ pub fn evaluate_geometry_nodes(
                 let mut joined = empty_mesh(&host_mesh.name, Vec::new());
                 for &idx in inputs {
                     if let Some(src) = vals.get(idx) {
+                        if size(&joined) + size(&src.mesh) > max_elems {
+                            return None;
+                        }
                         append_mesh(&mut joined, &src.mesh, None);
                     }
                 }
@@ -250,10 +258,15 @@ pub fn evaluate_geometry_nodes(
                 }
             }
         };
+        spent = spent.saturating_add(size(&v.mesh) + v.points.as_ref().map_or(0, |p| p.len()));
+        if spent > max_elems.saturating_mul(4) {
+            return None;
+        }
         vals.push(v);
     }
 
-    vals.into_iter()
+    let out = vals
+        .into_iter()
         .nth(output)
         .map(|g| {
             let mut m = g.mesh;
@@ -262,7 +275,8 @@ pub fn evaluate_geometry_nodes(
             }
             m
         })
-        .unwrap_or_else(|| host_mesh.clone())
+        .unwrap_or_else(|| host_mesh.clone());
+    Some(out)
 }
 
 /// Applies baked `PTCacheMem` vertex positions (e.g. Cloth / SoftBody) at the current frame.

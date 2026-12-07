@@ -45,8 +45,9 @@ pub fn extract_curve(
     let fill_back = (flag & CU_BACK) != 0;
     let fill_caps = (flag & CU_FILL_CAPS) != 0;
 
-    let bevel_depth = sanitize(view.get_f32("ext1").unwrap_or(0.0), 0.0).max(0.0);
-    let extrude = sanitize(view.get_f32("ext2").unwrap_or(0.0), 0.0).max(0.0);
+    // RNA `extrude` is stored in `ext1`, `bevel_depth` in `ext2` (`rna_curve.cc`).
+    let extrude = sanitize(view.get_f32("ext1").unwrap_or(0.0), 0.0).max(0.0);
+    let bevel_depth = sanitize(view.get_f32("ext2").unwrap_or(0.0), 0.0).max(0.0);
     let bevel_resolution = view
         .get_int_any("bevresol")
         .unwrap_or(4)
@@ -59,7 +60,7 @@ pub fn extract_curve(
     let mut splines = Vec::new();
     for (_, nview) in view.iter_listbase("nurb") {
         let ntype = nview.get_int_any("type").unwrap_or(CU_BEZIER as i64) as i32;
-        let pntsu = nview.get_int_any("pntsu").unwrap_or(0).max(0) as usize;
+        let pntsu = nview.get_count("pntsu").unwrap_or(0);
         if pntsu == 0 {
             continue;
         }
@@ -79,7 +80,7 @@ pub fn extract_curve(
             let Some(bezt_bid) = nview.deref_block("bezt") else {
                 continue;
             };
-            let mut pts = Vec::with_capacity(pntsu);
+            let mut pts = Vec::new();
             for i in 0..pntsu {
                 let Some(bt) = blend
                     .block_view_at(bezt_bid, i)
@@ -122,8 +123,8 @@ pub fn extract_curve(
             let Some(bp_bid) = nview.deref_block("bp") else {
                 continue;
             };
-            let mut pts4 = Vec::with_capacity(pntsu);
-            let mut radii = Vec::with_capacity(pntsu);
+            let mut pts4 = Vec::new();
+            let mut radii = Vec::new();
             for i in 0..pntsu {
                 let Some(bp) = blend
                     .block_view_at(bp_bid, i)
@@ -203,8 +204,8 @@ pub fn extract_font(
 
     let body = view.get_str("str").unwrap_or_else(|| "Text".to_string());
     let font_size = sanitize(view.get_f32("fsize").unwrap_or(1.0), 1.0).clamp(0.01, 1000.0);
-    let extrude = sanitize(view.get_f32("ext2").unwrap_or(0.0), 0.0).max(0.0);
-    let bevel_depth = sanitize(view.get_f32("ext1").unwrap_or(0.0), 0.0).max(0.0);
+    let extrude = sanitize(view.get_f32("ext1").unwrap_or(0.0), 0.0).max(0.0);
+    let bevel_depth = sanitize(view.get_f32("ext2").unwrap_or(0.0), 0.0).max(0.0);
     let spacing = sanitize(view.get_f32("spacing").unwrap_or(1.0), 1.0).clamp(0.2, 5.0);
     let line_dist = sanitize(view.get_f32("linedist").unwrap_or(1.0), 1.0).clamp(0.2, 5.0);
     let align_x = view.get_int_any("spacemode").unwrap_or(0).clamp(0, 2) as u8;

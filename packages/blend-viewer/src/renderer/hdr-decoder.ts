@@ -48,11 +48,17 @@ export function decodeRadianceHdr(bytes: Uint8Array): DecodedHdrImage | null {
 
   const resLine = readLine();
   if (!resLine) return null;
-  const match = resLine.match(/[-+]Y\s+(\d+)\s+[-+]X\s+(\d+)/);
+  const match = resLine.match(/([-+])Y\s+(\d+)\s+([-+])X\s+(\d+)/);
   if (!match) return null;
-  const height = parseInt(match[1], 10);
-  const width = parseInt(match[2], 10);
+  const height = parseInt(match[2], 10);
+  const width = parseInt(match[4], 10);
   if (width <= 0 || height <= 0 || width > 8192 || height > 4096) return null;
+  // RLE packs at most ~16 pixels per byte: refuse headers that claim far more than the data holds
+  // (otherwise a 55-byte file allocates ~850 MiB below).
+  if (width * height > (len - pos) * 16) return null;
+  // Standard orientation is "-Y h +X w" (top-down, left-right); flip the other two.
+  const flipY = match[1] === "+";
+  const flipX = match[3] === "-";
 
   const out = new Float32Array(width * height * 4);
   const scanline = new Uint8Array(width * 4);
@@ -98,12 +104,13 @@ export function decodeRadianceHdr(bytes: Uint8Array): DecodedHdrImage | null {
       pos += avail;
     }
 
-    const rowBase = y * width * 4;
-    for (let x = 0; x < width; x++) {
-      const r = scanline[x * 4];
-      const g = scanline[x * 4 + 1];
-      const b = scanline[x * 4 + 2];
-      const e = scanline[x * 4 + 3];
+    const rowBase = (flipY ? height - 1 - y : y) * width * 4;
+    for (let sx = 0; sx < width; sx++) {
+      const x = flipX ? width - 1 - sx : sx;
+      const r = scanline[sx * 4];
+      const g = scanline[sx * 4 + 1];
+      const b = scanline[sx * 4 + 2];
+      const e = scanline[sx * 4 + 3];
       const dst = rowBase + x * 4;
       if (e > 0) {
         const scale = Math.pow(2.0, e - 128 - 8);

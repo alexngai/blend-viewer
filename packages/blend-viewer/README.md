@@ -4,6 +4,19 @@ Embeddable, clean-room **pure-Rust → WebAssembly** `.blend` parser/evaluator a
 
 Drop any Blender `2.8 – 5.x` `.blend` file (uncompressed, Gzip, or Zstd) directly into the browser — **zero backend required**, **zero runtime npm dependencies**, **zero WASM imports**, and **< 300 KB gzipped** total (JS + WASM).
 
+<table>
+  <tr>
+    <td width="50%"><img src="https://raw.githubusercontent.com/alexngai/blend-viewer/main/docs/images/hdri.jpg" alt="Chrome and gold spheres and a glowing ring lit by an HDRI"><br><sub>HDRI image-based lighting, bloom and AgX tone mapping</sub></td>
+    <td width="50%"><img src="https://raw.githubusercontent.com/alexngai/blend-viewer/main/docs/images/shading.jpg" alt="Clearcoat and glass spheres on a procedural brick floor"><br><sub>Node materials and shadow maps</sub></td>
+  </tr>
+  <tr>
+    <td><img src="https://raw.githubusercontent.com/alexngai/blend-viewer/main/docs/images/geonodes.jpg" alt="Instanced trees from Geometry Nodes and a baked cloth banner"><br><sub>Geometry Nodes instancing and baked cloth</sub></td>
+    <td><img src="https://raw.githubusercontent.com/alexngai/blend-viewer/main/docs/images/rigging.jpg" alt="Skinned arm bent by IK next to constrained objects"><br><sub>Skinning, IK, shape keys and constraints</sub></td>
+  </tr>
+</table>
+
+Screenshots of `<blend-viewer>` rendering `.blend` files in the browser. More in the [gallery](https://github.com/alexngai/blend-viewer#gallery).
+
 ---
 
 ## Highlights
@@ -90,7 +103,7 @@ const pngBlob = await viewer.screenshot("image/png");
 
 ### 3. React / Next.js / Vite
 
-In Vite, Webpack 5, and esbuild, `blend-viewer` automatically resolves `blend_wasm.wasm` via `import.meta.url`. In SSR frameworks (Next.js, Nuxt, SvelteKit), import `blend-viewer` inside a client effect or dynamic import:
+In Vite, Webpack 5, and esbuild, `blend-viewer` automatically resolves `blend_wasm.wasm` via `import.meta.url`. Vite's dev-server dependency pre-bundling moves the JS away from the `.wasm`; if it 404s under `vite dev`, add `optimizeDeps: { exclude: ["blend-viewer"] }` to your Vite config or point the `wasm-src` attribute at a copy you serve. In SSR frameworks (Next.js, Nuxt, SvelteKit), import `blend-viewer` inside a client effect or dynamic import:
 
 ```tsx
 import { useEffect, useRef } from "react";
@@ -122,9 +135,7 @@ Use the side-effect-free `blend-viewer/engine` subpath to inspect `.blend` files
 import { readFile } from "node:fs/promises";
 import { BlendWasmEngine } from "blend-viewer/engine";
 
-const wasmBytes = await readFile(
-  new URL("./node_modules/blend-viewer/wasm/blend_wasm.wasm", import.meta.url)
-);
+const wasmBytes = await readFile(new URL(import.meta.resolve("blend-viewer/wasm")));
 const engine = await BlendWasmEngine.instantiate(wasmBytes);
 
 const blendBytes = await readFile("./scene.blend");
@@ -140,13 +151,19 @@ session.dispose();
 ### 5. Resolving Unpacked External Textures (`assetResolver`)
 
 ```ts
+const assetBase = new URL("/assets/", location.href);
+
 viewer.assetResolver = async (filepath) => {
-  // e.g. filepath === "//textures/albedo.png"
-  const clean = filepath.replace(/^\/\//, "");
-  const res = await fetch(`/assets/${clean}`);
+  // e.g. filepath === "//textures/albedo.png". It comes from the .blend file, so treat it as
+  // untrusted: resolve it, then refuse anything that escapes assetBase ("..", "/etc", "https:").
+  const url = new URL(filepath.replace(/^\/\//, "").replaceAll("\\", "/"), assetBase);
+  if (!url.href.startsWith(assetBase.href)) return null;
+  const res = await fetch(url);
   return res.ok ? res.blob() : null;
 };
 ```
+
+Set the resolver before loading (or pass it in `loadUrl(url, { assetResolver })`); setting it later re-requests the missing textures.
 
 ### 6. Optional Server-Side Bake Fallback (`blend-viewer/bake-http`)
 

@@ -1,6 +1,34 @@
-# blend-view
+# blend-viewer
 
 Clean-room, pure-Rust → WebAssembly `.blend` reader/evaluator and embeddable `<blend-viewer>` Web Component.
+
+## Gallery
+
+Each image is a `<blend-viewer>` screenshot of a `.blend` file from the [fixture corpus](fixtures/generate_corpus.py), parsed and rendered in the browser with no Blender or server involved. Run the demo (`packages/blend-viewer/demo/`) to open the same scenes.
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/images/hdri.jpg" alt="Chrome and gold spheres and a glowing ring on a glossy floor, lit by an HDRI"><br><sub><b>HDRI lighting and post-processing</b>: packed Radiance <code>.hdr</code> skybox, mipmapped image-based lighting, HDR bloom and AgX tone mapping.</sub></td>
+    <td width="50%"><img src="docs/images/shading.jpg" alt="Red clearcoat sphere, glass sphere and vertex-painted cube on a procedural brick floor"><br><sub><b>Node materials and shadows</b>: a procedural Brick texture, clearcoat paint, glass through a Mix Shader and PCF sun shadows.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/geonodes.jpg" alt="Forest of instanced trees on a grid, a smooth sphere and a cloth banner"><br><sub><b>Geometry Nodes and baked physics</b>: points distributed on a grid with trees instanced on them, a subdivided sphere and a baked cloth banner.</sub></td>
+    <td><img src="docs/images/modifiers.jpg" alt="Cube carved by a boolean, lattice-deformed block, faceted sphere and wave surface"><br><sub><b>Modifiers</b>: Boolean difference, Lattice deform, Decimate, Ocean surface and a volume proxy.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/rigging.jpg" alt="Skinned arm bent by IK, shape-key stretched block and constrained objects"><br><sub><b>Animation and rigging</b>: 2-bone IK on a skinned arm, a shape key stretching a cube, Track To and Copy Location constraints, at frame 20.</sub></td>
+    <td><img src="docs/images/procedural.jpg" alt="Sphere with blue and cream noise pattern next to a teal cube"><br><sub><b>Procedural shader graphs</b>: Noise → Color Ramp → Bump and Voronoi node trees, transpiled to GLSL.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/shadows.jpg" alt="Subsurface-shaded head, cloudy volume sphere and patterned sphere on a floor"><br><sub><b>Lights and Cycles nodes</b>: sun and spot shadows, subsurface scattering, a noise-driven volume and Magic texture.</sub></td>
+    <td><img src="docs/images/geometry.jpg" alt="Fused metaball blob, a twisted box and an icosphere turned into a lattice of struts"><br><sub><b>More geometry</b>: fused metaballs, a SimpleDeform twist and the Wireframe modifier.</sub></td>
+  </tr>
+</table>
+
+<img src="docs/images/shading-modes.jpg" alt="The same flange model in material, clay and wireframe shading"><br>
+<sub>Shading modes on the same file: <code>material</code>, <code>clay</code> and <code>wireframe</code>.</sub>
+
+## Features
 
 - **Zero-import WASM binary:** `259.1 KB` gzipped — zero WASI, zero `wasm-bindgen`, zero image codecs in WASM.
 - **Total embed payload (JS + WASM gzipped):** `298.6 KB` (`39.5 KB` custom WebGL2 + Shadow DOM Web Component + `259.1 KB` WASM).
@@ -12,7 +40,7 @@ Clean-room, pure-Rust → WebAssembly `.blend` reader/evaluator and embeddable `
 - **Progressive Fidelity Wave 2 (Milestone 4):**
   - **`bNodeTree` → GLSL ES 3.0 Subset Transpiler** (`UVMap`, `TexCoord`, `Mapping`, `ImageTexture`, `Mix`/`MixRGB`, `ColorRamp`, `Math`, `VectorMath`, `Separate/CombineXYZ`, `Bump`, `NormalMap`, procedural 3D `Noise`, `Voronoi`, `Checker`, `Gradient`).
   - **Armature Skinning & Timeline Animation** (`bArmature`, `bPoseChannel`, `MDeformVert`, classic + Blender 4.4+ layered Actions, GPU LBS skinning, interactive Timeline Playback Bar).
-  - **Optional HTTP Bake Provider (`@blend-viewer/bake-http`)** with stateless headless-Blender worker + SHA-256 disk cache.
+  - **Optional HTTP Bake Provider (`blend-viewer/bake-http`)** with a reference headless-Blender worker (`packages/bake-http`) + SHA-256 disk cache.
 - **Shading, Lighting & Rendering (Milestone 5):**
   - **World Background & IBL Tinting** (`Scene.world` / `ShaderNodeBackground`), **1024×1024 PCF Directional Shadow Mapping** (including GPU-skinned shadow casters), **Clearcoat & Glass/Transmission** on `Principled BSDF`, **Multi-BSDF & Extra Nodes** (`MixShader`, `AddShader`, `Glass`, `Glossy`/`Anisotropic`, `Transparent`, `Translucent`, `LayerWeight`, `Fresnel`, `NewGeometry`, `Wave`, `Brick`, `WhiteNoise`, `AmbientOcclusion`, `VertexColor`, `Attribute`, `NodeGroup`), **Vertex Colors / Color Attributes**, and back-to-front transparent draw sorting.
 - **Geometry & Object Types (Milestone 6):**
@@ -40,7 +68,7 @@ Clean-room, pure-Rust → WebAssembly `.blend` reader/evaluator and embeddable `
 ## Workspace Layout
 
 ```text
-blend-view/
+blend-viewer/
 ├── Cargo.toml                  # Workspace (opt-level="z", lto=true, codegen-units=1)
 ├── crates/
 │   ├── blend-dna/              # Decompression (zstd/gzip), v0/v1 headers, BHead, per-ID DATA table, SDNA, TEST thumbnail
@@ -50,7 +78,7 @@ blend-view/
 │   └── blend-wasm/             # Zero-import wasm32-unknown-unknown C-ABI
 ├── packages/
 │   ├── blend-viewer/           # Publishable `blend-viewer` npm package (Web Component, WebGL2 renderer, `blend-viewer/engine`, `blend-viewer/bake-http`, WASM)
-│   └── bake-http/              # Reference stateless headless-Blender HTTP bake worker + Dockerfile (private)
+│   └── bake-http/              # Reference headless-Blender bake worker + Dockerfile (private; client is `blend-viewer/bake-http`)
 ├── docs/
 │   └── API.md                  # Full TypeScript API, entry points, diagnostics & bundler guide
 ├── fixtures/

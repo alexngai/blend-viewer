@@ -193,7 +193,9 @@ type AssetResolver = (
 ) => Promise<Blob | ArrayBuffer | Uint8Array | string | null>;
 ```
 
-When a `.blend` references unpacked external textures (e.g. `//textures/brick.png` or `//hdri/studio.hdr`), `<blend-viewer>` calls `assetResolver(filepath)` and decodes the returned `Blob`, `ArrayBuffer`, `Uint8Array`, or URL `string` (including Radiance `.hdr` images).
+When a `.blend` references unpacked external textures (e.g. `//textures/brick.png` or `//hdri/studio.hdr`), `<blend-viewer>` calls `assetResolver(filepath)` and decodes the returned `Blob`, `ArrayBuffer`, `Uint8Array`, or URL `string` (including Radiance `.hdr` images). Each unpacked image is listed in `manifest.packedImages` with `byteLen: 0` and its `filepath`.
+
+The path is read from the `.blend` file, so treat it as untrusted input: resolve it against a fixed base URL and return `null` for anything that lands outside it (`..`, absolute paths, other schemes). The package README has an example.
 
 ### `BakeProvider` & `HttpBakeProvider`
 
@@ -209,7 +211,7 @@ viewer.bakeProvider = new HttpBakeProvider({
 });
 ```
 
-A reference stateless headless-Blender HTTP bake worker + `Dockerfile` is included in `packages/bake-http/` in the repository.
+A reference stateless headless-Blender HTTP bake worker + `Dockerfile` is included in `packages/bake-http/` in the repository. It treats uploads as untrusted: Blender runs with embedded scripts disabled, a stripped environment, a timeout (`BAKE_TIMEOUT_MS`, 120 s) and a concurrency cap (`MAX_CONCURRENT_BAKES` 2, `MAX_QUEUED_BAKES` 16, then `503`), and the GLB cache is size-capped (`CACHE_MAX_BYTES`, 2 GiB). Set `BAKE_TOKEN` to require `Authorization: Bearer <token>`. A token placed in browser code is visible to every visitor, so it gates casual use, not a determined caller; also restrict `CORS_ORIGIN`. Run the worker in its own container with memory and PID limits (see the Dockerfile header).
 
 ---
 

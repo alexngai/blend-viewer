@@ -88,7 +88,14 @@ pub extern "C" fn bv_load(
     let load_opts: LoadOptionsJson = if !options_json_ptr.is_null() && options_json_len > 0 {
         // SAFETY: caller allocated options JSON slice.
         let opt_bytes = unsafe { slice::from_raw_parts(options_json_ptr, options_json_len) };
-        serde_json::from_slice(opt_bytes).unwrap_or_default()
+        // Reject bad options instead of silently dropping every limit (e.g. a value > u32::MAX).
+        match serde_json::from_slice(opt_bytes) {
+            Ok(o) => o,
+            Err(e) => {
+                set_last_error(format!("invalid load options: {e}"));
+                return 0;
+            }
+        }
     } else {
         LoadOptionsJson::default()
     };

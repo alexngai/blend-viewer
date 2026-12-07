@@ -257,4 +257,56 @@ mod tests {
         assert_eq!(scene.objects[0].matrix_world[13], 2.0);
         assert_eq!(scene.objects[0].matrix_world[14], 3.0);
     }
+
+    /// Blender 5.x files don't store the world matrix: it is rebuilt from loc/rot/scale and the
+    /// parent chain (`parent_world * parentinv * local`).
+    #[test]
+    fn rebuilds_parented_world_matrix_without_stored_obmat() {
+        let mut b = SynthBlendBuilder::new_v1_blender5(500);
+        b.add_struct("ID", 64, vec![("char", "name[64]")]);
+        let obj_nr = b.add_struct(
+            "Object",
+            184,
+            vec![
+                ("ID", "id"),
+                ("short", "type"),
+                ("short", "rotmode"),
+                ("void", "*data"),
+                ("Object", "*parent"),
+                ("float", "loc[3]"),
+                ("float", "rot[3]"),
+                ("float", "size[3]"),
+                ("float", "parentinv[4][4]"),
+            ],
+        );
+        let object = |name: &[u8], parent: u64, loc: [f32; 3], rot: [f32; 3], size: f32, inv_z: f32| {
+            let mut ob = vec![0u8; 184];
+            ob[..name.len()].copy_from_slice(name);
+            ob[66..68].copy_from_slice(&1i16.to_le_bytes()); // rotmode XYZ Euler
+            ob[76..84].copy_from_slice(&parent.to_le_bytes());
+            let floats = loc.into_iter().chain(rot).chain([size; 3]);
+            for (i, v) in floats.enumerate() {
+                ob[84 + i * 4..88 + i * 4].copy_from_slice(&v.to_le_bytes());
+            }
+            let mut inv = [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+            inv[14] = inv_z;
+            for (i, v) in inv.into_iter().enumerate() {
+                ob[120 + i * 4..124 + i * 4].copy_from_slice(&v.to_le_bytes());
+            }
+            ob
+        };
+        let half_pi = std::f32::consts::FRAC_PI_2;
+        b.add_block(*b"OB\0\0", obj_nr, 0x1000, 1, object(b"OBParent", 0, [0.0, 0.0, 2.0], [0.0, 0.0, half_pi], 1.0, 0.0));
+        b.add_block(*b"OB\0\0", obj_nr, 0x2000, 1, object(b"OBChild", 0x1000, [1.0, 0.0, 0.0], [0.0; 3], 2.0, -1.0));
+
+        let bytes = b.build();
+        let file = BlendFile::parse(&bytes, &ParseOptions::default()).unwrap();
+        let scene = extract_scene(&file, 0.0);
+        let child = scene.objects.iter().find(|o| o.name == "Child").unwrap();
+        let m = child.matrix_world;
+        // Parent rotates the child's +X (scaled by 2) onto +Y; translation (1,0,-1) -> (0,1,-1) + (0,0,2).
+        for (got, want) in [m[0], m[1], m[2], m[12], m[13], m[14]].into_iter().zip([0.0, 2.0, 0.0, 0.0, 1.0, 1.0]) {
+            assert!((got - want).abs() < 1e-5, "matrix_world = {m:?}");
+        }
+    }
 }

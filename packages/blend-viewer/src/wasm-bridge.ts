@@ -24,7 +24,10 @@ const textEncoder = new TextEncoder();
 export interface LoadedBlendSession {
   readonly handle: number;
   readonly manifest: ViewerManifest;
-  /** Zero-copy view into WASM linear memory for the packed geometry arena. */
+  /**
+   * Zero-copy view into WASM linear memory for the packed geometry arena. Use it immediately:
+   * the view detaches when the engine grows its memory (e.g. on the next `load`).
+   */
   getGeometryArena(): Uint8Array;
   /** Copies a packed image slice into a Blob for lazy `createImageBitmap` decoding. */
   getPackedImageBlob(imageId: number): Blob | null;
@@ -37,6 +40,33 @@ export interface LoadedBlendSession {
 }
 
 export const DEFAULT_WASM_URL: URL = new URL("../wasm/blend_wasm.wasm", import.meta.url);
+
+/** Compiled modules by URL: many viewers (or a fresh instance after a trap) skip re-fetch + compile. */
+const moduleCache = new Map<string, Promise<WebAssembly.Module>>();
+
+function compileFromUrl(url: string): Promise<WebAssembly.Module> {
+  let p = moduleCache.get(url);
+  if (!p) {
+    p = (async () => {
+      const resp = await fetch(url);
+      if (!resp.ok) {
+        throw new Error(`Failed to fetch blend_wasm.wasm (${resp.status} ${resp.statusText})`);
+      }
+      try {
+        return await WebAssembly.compileStreaming(resp.clone());
+      } catch {
+        // No streaming support, or the server sent a non-`application/wasm` Content-Type
+        return WebAssembly.compile(await resp.arrayBuffer());
+      }
+    })();
+    p.catch(() => moduleCache.delete(url)); // retry next time
+    moduleCache.set(url, p);
+  }
+  return p;
+}
+
+/** JSON-safe usize for the wasm32 side: serde rejects floats, negatives and values over u32. */
+const toU32 = (v: number) => Math.min(Math.max(Math.floor(v), 0), 0xffffffff);
 
 export class BlendWasmEngine {
   private readonly exports: BlendWasmExports;
@@ -65,24 +95,7 @@ export class BlendWasmEngine {
       const res = await WebAssembly.instantiate(buf, {});
       instance = res.instance;
     } else {
-      const resp = await fetch(source);
-      if (!resp.ok) {
-        throw new Error(`Failed to fetch blend_wasm.wasm (${resp.status} ${resp.statusText})`);
-      }
-      if (typeof WebAssembly.instantiateStreaming === "function") {
-        try {
-          const res = await WebAssembly.instantiateStreaming(resp.clone(), {});
-          instance = res.instance;
-        } catch {
-          const buf = await resp.arrayBuffer();
-          const res = await WebAssembly.instantiate(buf, {});
-          instance = res.instance;
-        }
-      } else {
-        const buf = await resp.arrayBuffer();
-        const res = await WebAssembly.instantiate(buf, {});
-        instance = res.instance;
-      }
+      instance = await WebAssembly.instantiate(await compileFromUrl(String(source)), {});
     }
     return new BlendWasmEngine(instance.exports as unknown as BlendWasmExports);
   }
@@ -102,13 +115,17 @@ export class BlendWasmEngine {
     if (options && (options.maxDecompressedBytes !== undefined || options.maxTriangles !== undefined)) {
       const wasmOpts = {
         ...(options.maxDecompressedBytes !== undefined
-          ? { maxDecompressedBytes: options.maxDecompressedBytes }
+          ? { maxDecompressedBytes: toU32(options.maxDecompressedBytes) }
           : {}),
-        ...(options.maxTriangles !== undefined ? { maxTriangles: options.maxTriangles } : {}),
+        ...(options.maxTriangles !== undefined ? { maxTriangles: toU32(options.maxTriangles) } : {}),
       };
       const encoded = textEncoder.encode(JSON.stringify(wasmOpts));
       optsLen = encoded.byteLength;
       optsPtr = exports.bv_alloc(optsLen);
+      if (!optsPtr) {
+        exports.bv_dealloc(inPtr, bytes.byteLength);
+        throw new Error("WASM allocation failed for load options");
+      }
       new Uint8Array(exports.memory.buffer, optsPtr, optsLen).set(encoded);
     }
 
@@ -134,8 +151,15 @@ export class BlendWasmEngine {
 
     const manPtr = exports.bv_get_manifest_ptr(handle);
     const manLen = exports.bv_get_manifest_len(handle);
-    const manifestJson = textDecoder.decode(new Uint8Array(exports.memory.buffer, manPtr, manLen));
-    const manifest = JSON.parse(manifestJson) as ViewerManifest;
+    let manifest: ViewerManifest;
+    try {
+      manifest = JSON.parse(
+        textDecoder.decode(new Uint8Array(exports.memory.buffer, manPtr, manLen))
+      ) as ViewerManifest;
+    } catch (err) {
+      exports.bv_free(handle);
+      throw err;
+    }
     manifest.diagnostics.stats.parseMs = Math.round((performance.now() - t0) * 100) / 100;
 
     let disposed = false;
@@ -187,7 +211,11 @@ export class BlendWasmEngine {
       dispose: () => {
         if (!disposed) {
           disposed = true;
-          exports.bv_free(handle);
+          try {
+            exports.bv_free(handle);
+          } catch {
+            // The instance trapped on a later load; its memory goes with the instance.
+          }
         }
       },
     };

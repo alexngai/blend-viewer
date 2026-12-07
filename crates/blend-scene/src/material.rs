@@ -477,14 +477,28 @@ impl MaterialContext {
 
         let Some(pf) = pf_view else {
             let missing = if !filepath.is_empty() {
-                filepath
+                filepath.clone()
             } else {
-                name
+                name.clone()
             };
             if !self.missing_external_files.contains(&missing) {
                 self.missing_external_files.push(missing);
             }
-            return None;
+            if filepath.is_empty() {
+                return None;
+            }
+            // Unpacked: keep a pixel-less slot so materials reference it and the JS
+            // `assetResolver` can fill it in from `filepath`.
+            let idx = self.packed_images.len();
+            self.packed_images.push(PackedImageData {
+                mime_type: sniff_image_mime(&[], &filepath),
+                name,
+                filepath,
+                byte_len: 0,
+                bytes: Vec::new(),
+            });
+            self.img_map.insert(img_bid, idx);
+            return Some(idx);
         };
 
         let size = pf.get_int_any("size").unwrap_or(0).max(0) as usize;
@@ -502,6 +516,7 @@ impl MaterialContext {
         let idx = self.packed_images.len();
         self.packed_images.push(PackedImageData {
             name,
+            filepath,
             mime_type,
             byte_len: bytes.len(),
             bytes,
@@ -654,5 +669,34 @@ fn sanitize_nonneg(v: f32) -> f32 {
         v.max(0.0)
     } else {
         0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blend_dna::synth::SynthBlendBuilder;
+    use blend_dna::{Endianness, ParseOptions};
+
+    #[test]
+    fn unpacked_image_gets_a_pixelless_slot_for_the_asset_resolver() {
+        let mut b = SynthBlendBuilder::new_v0(8, Endianness::Little, 305);
+        b.add_struct("ID", 66, vec![("char", "name[66]")]);
+        let image = b.add_struct("Image", 1098, vec![("ID", "id"), ("char", "name[1024]"), ("void", "*packedfile")]);
+        let mut im = vec![0u8; 1098];
+        im[..8].copy_from_slice(b"IMbrick\0");
+        im[66..66 + 19].copy_from_slice(b"//tex\\brick_COL.jpg");
+        b.add_block(*b"IM\0\0", image, 0x10, 1, im);
+        let bytes = b.build();
+        let blend = BlendFile::parse(&bytes, &ParseOptions::default()).unwrap();
+        let bid = blend.blocks_by_code(b"IM\0\0").next().unwrap();
+
+        let mut ctx = MaterialContext::new();
+        assert_eq!(ctx.resolve_image(&blend, bid), Some(0));
+        assert_eq!(ctx.resolve_image(&blend, bid), Some(0), "cached, not duplicated");
+        let img = &ctx.packed_images[0];
+        assert_eq!((img.filepath.as_str(), img.byte_len), ("//tex\\brick_COL.jpg", 0));
+        assert_eq!(img.mime_type, "image/jpeg");
+        assert_eq!(ctx.missing_external_files, vec!["//tex\\brick_COL.jpg".to_string()]);
     }
 }

@@ -19,6 +19,7 @@ const CD_PROP_BOOL: i32 = 50;
 
 // Blender 5.0+ AttributeStorage enums (`DNA_attribute_types.h` / `BKE_attribute_storage.hh`)
 const ATTR_DOMAIN_POINT: i32 = 0;
+const ATTR_DOMAIN_EDGE: i32 = 1;
 const ATTR_DOMAIN_FACE: i32 = 2;
 const ATTR_DOMAIN_CORNER: i32 = 3;
 
@@ -40,24 +41,16 @@ pub fn extract_mesh(
     // Extract mesh-level material slots (`Material **mat`, `short totcol`)
     let materials = extract_material_slots(blend, &view, material_resolver);
 
-    // Try Era 3 (Blender 5.0+ AttributeStorage) first
-    if let Some(mut mesh) = try_extract_era3_attribute_storage(blend, &view, &name) {
+    // Era 3 (Blender 5.0+ AttributeStorage), then Era 2 (3.6-4.x CustomData),
+    // then Era 1 (2.8-3.5 legacy mvert/mpoly/mloop)
+    let found = try_extract_era3_attribute_storage(blend, &view, &name)
+        .or_else(|| try_extract_era2_customdata(blend, &view, &name))
+        .or_else(|| try_extract_era1_legacy(blend, &view, &name));
+    if let Some(mut mesh) = found {
         mesh.materials = materials;
         attach_deform_data(blend, &view, &mut mesh);
-        return Some(mesh);
-    }
-
-    // Try Era 2 (Blender 3.6-4.x CustomData generic layers)
-    if let Some(mut mesh) = try_extract_era2_customdata(blend, &view, &name) {
-        mesh.materials = materials;
-        attach_deform_data(blend, &view, &mut mesh);
-        return Some(mesh);
-    }
-
-    // Fallback to Era 1 (Blender 2.8-3.5 legacy mvert/mpoly/mloop)
-    if let Some(mut mesh) = try_extract_era1_legacy(blend, &view, &name) {
-        mesh.materials = materials;
-        attach_deform_data(blend, &view, &mut mesh);
+        // File topology is untrusted: every modifier indexes it directly.
+        mesh.sanitize();
         return Some(mesh);
     }
 
@@ -90,7 +83,7 @@ fn attach_deform_data(blend: &BlendFile<'_>, view: &StructView<'_>, mesh: &mut M
     }
 
     // Also extract loose/profile edges for faceless meshes (e.g., Screw modifier profiles)
-    if mesh.face_count() == 0 && !mesh.positions.is_empty() {
+    if mesh.face_count() == 0 && !mesh.positions.is_empty() && mesh.edges.is_empty() {
         let elayers = read_customdata_layers(blend, view, "edge_data", "edata");
         let edge_count = view
             .get_int_any("edges_num")
@@ -268,7 +261,7 @@ fn read_rgba_color_block(
 ) -> Vec<[f32; 4]> {
     let data = blend.block_data(bid);
     if layer_type == CD_PROP_BYTE_COLOR {
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::new();
         for chunk in data.chunks_exact(4).take(count) {
             // MLoopCol stores sRGB u8 RGBA -> convert RGB to linear for PBR
             let s2l = |c: u8| ((c as f32) / 255.0).powf(2.2);
@@ -282,7 +275,7 @@ fn read_rgba_color_block(
         out
     } else {
         let h = blend.header();
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::new();
         for chunk in data.chunks_exact(16).take(count) {
             out.push([
                 sanitize(h.read_f32(&chunk[0..4])).clamp(0.0, 10.0),
@@ -328,7 +321,7 @@ fn extract_colors_from_layers(
         .find(|l| l.active != 0)
         .or_else(|| vert_layers.first())
     {
-        let vcount = corner_verts.iter().copied().max().unwrap_or(0) as usize + 1;
+        let vcount = (corner_verts.iter().copied().max().unwrap_or(0) as usize).saturating_add(1);
         let vcols = read_rgba_color_block(blend, chosen.data_bid, chosen.layer_type, vcount);
         if !vcols.is_empty() {
             let mut out = Vec::with_capacity(corner_verts.len());
@@ -346,10 +339,11 @@ pub fn extract_material_slots(
     owner_view: &StructView<'_>,
     material_resolver: &mut dyn FnMut(BlockId) -> usize,
 ) -> Vec<Option<usize>> {
+    // Blender caps material slots at MAXMAT (32767); a hostile count must not size `vec!`.
     let totcol = owner_view
         .get_int_any("totcol")
         .unwrap_or(0)
-        .max(0) as usize;
+        .clamp(0, 32767) as usize;
     if totcol == 0 {
         return Vec::new();
     }
@@ -442,40 +436,46 @@ fn try_extract_era3_attribute_storage(
     name: &str,
 ) -> Option<MeshData> {
     let storage = view.sub_struct("attribute_storage")?;
-    let attr_num = storage.get_int_any("dna_attributes_num")?.max(0) as usize;
+    let attr_num = storage.get_count("dna_attributes_num")?;
     if attr_num == 0 {
         return None;
     }
     let attrs_bid = storage.deref_block("dna_attributes")?;
 
     let vert_count = view
-        .get_int_any("verts_num")
-        .or_else(|| view.get_int_any("totvert"))
-        .unwrap_or(0)
-        .max(0) as usize;
+        .get_count("verts_num")
+        .or_else(|| view.get_count("totvert"))
+        .unwrap_or(0);
     let face_count = view
-        .get_int_any("faces_num")
-        .or_else(|| view.get_int_any("totpoly"))
-        .unwrap_or(0)
-        .max(0) as usize;
+        .get_count("faces_num")
+        .or_else(|| view.get_count("totpoly"))
+        .unwrap_or(0);
     let corner_count = view
-        .get_int_any("corners_num")
-        .or_else(|| view.get_int_any("totloop"))
-        .unwrap_or(0)
-        .max(0) as usize;
+        .get_count("corners_num")
+        .or_else(|| view.get_count("totloop"))
+        .unwrap_or(0);
+
+    let face_offsets = read_face_offsets(blend, view, face_count).unwrap_or_else(|| vec![0]);
+    let actual_faces = face_offsets.len().saturating_sub(1);
 
     let mut positions: Option<Vec<[f32; 3]>> = None;
     let mut corner_verts: Option<Vec<u32>> = None;
     let mut corner_uvs: Option<Vec<[f32; 2]>> = None;
     let mut face_sharp: Option<Vec<bool>> = None;
     let mut face_mat_idx: Option<Vec<u16>> = None;
+    let mut edges: Vec<[u32; 2]> = Vec::new();
+    let edge_count = view
+        .get_count("edges_num")
+        .or_else(|| view.get_count("totedge"))
+        .unwrap_or(0)
+        .min(200_000);
 
     for i in 0..attr_num {
         let Some(attr) = blend
             .block_view_at(attrs_bid, i)
             .or_else(|| blend.block_view_as(attrs_bid, "Attribute", i))
         else {
-            continue;
+            break;
         };
         let attr_name = attr.get_str("name").unwrap_or_default();
         let data_type = attr.get_int_any("data_type").unwrap_or(-1) as i32;
@@ -513,22 +513,31 @@ fn try_extract_era3_attribute_storage(
             positions = Some(read_vec3_block(blend, payload_bid, vert_count));
         } else if attr_name == ".corner_vert" && (domain == ATTR_DOMAIN_CORNER || domain < 0) {
             corner_verts = Some(read_u32_block(blend, payload_bid, corner_count));
+        } else if attr_name == ".edge_verts" && actual_faces == 0 && (domain == ATTR_DOMAIN_EDGE || domain < 0) {
+            // Loose/profile edges of faceless meshes (Skin, Screw); same rule as the CustomData path.
+            let ints = blend.block_i32s(payload_bid);
+            edges = ints
+                .chunks_exact(2)
+                .take(edge_count)
+                .filter(|p| p[0] >= 0 && p[1] >= 0)
+                .map(|p| [p[0] as u32, p[1] as u32])
+                .collect();
         } else if attr_name == "sharp_face" && (domain == ATTR_DOMAIN_FACE || domain < 0) {
             if is_single {
                 let val = blend.block_data(payload_bid).first().copied().unwrap_or(0) != 0;
-                face_sharp = Some(vec![val; face_count]);
+                face_sharp = Some(vec![val; actual_faces]);
             } else {
-                face_sharp = Some(read_bool_block(blend, payload_bid, face_count));
+                face_sharp = Some(read_bool_block(blend, payload_bid, actual_faces));
             }
         } else if attr_name == "material_index" && (domain == ATTR_DOMAIN_FACE || domain < 0) {
             if is_single {
                 let val = blend.block_i32s(payload_bid).first().copied().unwrap_or(0).max(0) as u16;
-                face_mat_idx = Some(vec![val; face_count]);
+                face_mat_idx = Some(vec![val; actual_faces]);
             } else {
                 let vals = blend.block_i32s(payload_bid);
                 face_mat_idx = Some(
                     vals.into_iter()
-                        .take(face_count)
+                        .take(actual_faces)
                         .map(|v| v.max(0) as u16)
                         .collect(),
                 );
@@ -546,8 +555,6 @@ fn try_extract_era3_attribute_storage(
 
     let positions = positions?;
     let corner_verts = corner_verts.unwrap_or_default();
-    let face_offsets = read_face_offsets(blend, view, face_count).unwrap_or_else(|| vec![0]);
-    let actual_faces = face_offsets.len().saturating_sub(1);
     let mut sharp = face_sharp.unwrap_or_else(|| vec![false; actual_faces]);
     sharp.resize(actual_faces, false);
     let mut mats = face_mat_idx.unwrap_or_else(|| vec![0; actual_faces]);
@@ -566,7 +573,7 @@ fn try_extract_era3_attribute_storage(
         mesh_era: 3,
         vertex_group_names: Vec::new(),
         deform_weights: Vec::new(),
-        edges: Vec::new(),
+        edges,
         shape_keys: Vec::new(),
     })
 }
@@ -590,7 +597,7 @@ fn read_customdata_layers(
     else {
         return Vec::new();
     };
-    let totlayer = cd.get_int_any("totlayer").unwrap_or(0).max(0) as usize;
+    let totlayer = cd.get_count("totlayer").unwrap_or(0);
     if totlayer == 0 {
         return Vec::new();
     }
@@ -603,7 +610,7 @@ fn read_customdata_layers(
             .block_view_at(layers_bid, i)
             .or_else(|| blend.block_view_as(layers_bid, "CustomDataLayer", i))
         else {
-            continue;
+            break;
         };
         let layer_type = layer.get_int_any("type").unwrap_or(-1) as i32;
         let name = layer.get_str("name").unwrap_or_default();
@@ -627,20 +634,17 @@ fn try_extract_era2_customdata(
     name: &str,
 ) -> Option<MeshData> {
     let vert_count = view
-        .get_int_any("verts_num")
-        .or_else(|| view.get_int_any("totvert"))
-        .unwrap_or(0)
-        .max(0) as usize;
+        .get_count("verts_num")
+        .or_else(|| view.get_count("totvert"))
+        .unwrap_or(0);
     let face_count = view
-        .get_int_any("faces_num")
-        .or_else(|| view.get_int_any("totpoly"))
-        .unwrap_or(0)
-        .max(0) as usize;
+        .get_count("faces_num")
+        .or_else(|| view.get_count("totpoly"))
+        .unwrap_or(0);
     let corner_count = view
-        .get_int_any("corners_num")
-        .or_else(|| view.get_int_any("totloop"))
-        .unwrap_or(0)
-        .max(0) as usize;
+        .get_count("corners_num")
+        .or_else(|| view.get_count("totloop"))
+        .unwrap_or(0);
 
     let vlayers = read_customdata_layers(blend, view, "vert_data", "vdata");
     let players = read_customdata_layers(blend, view, "face_data", "pdata");
@@ -662,14 +666,15 @@ fn try_extract_era2_customdata(
     {
         read_u32_block(blend, l.data_bid, corner_count)
     } else if let Some(mloop_bid) = view.deref_block("mloop") {
-        let mut verts = Vec::with_capacity(corner_count);
+        let mut verts = Vec::new();
         for i in 0..corner_count {
-            if let Some(ml) = blend
+            let Some(ml) = blend
                 .block_view_at(mloop_bid, i)
                 .or_else(|| blend.block_view_as(mloop_bid, "MLoop", i))
-            {
-                verts.push(ml.get_int_any("v").unwrap_or(0).max(0) as u32);
-            }
+            else {
+                break;
+            };
+            verts.push(ml.get_int_any("v").unwrap_or(0).max(0) as u32);
         }
         verts
     } else {
@@ -737,14 +742,14 @@ fn read_legacy_mpoly_offsets(
     face_count: usize,
 ) -> Option<Vec<u32>> {
     let mpoly_bid = view.deref_block("mpoly")?;
-    let mut offsets = Vec::with_capacity(face_count + 1);
+    let mut offsets = Vec::new();
     let mut acc = 0u32;
     offsets.push(0);
     for i in 0..face_count {
         let mp = blend
             .block_view_at(mpoly_bid, i)
             .or_else(|| blend.block_view_as(mpoly_bid, "MPoly", i))?;
-        let totloop = mp.get_int_any("totloop").unwrap_or(0).max(0) as u32;
+        let totloop = mp.get_count("totloop").unwrap_or(0).min(u32::MAX as usize) as u32;
         acc = acc.saturating_add(totloop);
         offsets.push(acc);
     }
@@ -785,15 +790,16 @@ fn extract_uvs_from_layers(
         .find(|l| l.active != 0)
         .or_else(|| mloopuv_layers.first())
     {
-        let mut uvs = Vec::with_capacity(corner_count);
+        let mut uvs = Vec::new();
         for i in 0..corner_count {
-            if let Some(uv_view) = blend
+            let Some(uv_view) = blend
                 .block_view_at(chosen.data_bid, i)
                 .or_else(|| blend.block_view_as(chosen.data_bid, "MLoopUV", i))
-            {
-                let uv = uv_view.get_f32_array::<2>("uv").unwrap_or([0.0, 0.0]);
-                uvs.push([sanitize(uv[0]), sanitize(uv[1])]);
-            }
+            else {
+                break;
+            };
+            let uv = uv_view.get_f32_array::<2>("uv").unwrap_or([0.0, 0.0]);
+            uvs.push([sanitize(uv[0]), sanitize(uv[1])]);
         }
         if uvs.len() == corner_count {
             return Some(uvs);
@@ -811,19 +817,16 @@ fn try_extract_era1_legacy(
 ) -> Option<MeshData> {
     let mvert_bid = view.deref_block("mvert")?;
     let vert_count = view
-        .get_int_any("totvert")
-        .unwrap_or(0)
-        .max(0) as usize;
+        .get_count("totvert")
+        .unwrap_or(0);
     let poly_count = view
-        .get_int_any("totpoly")
-        .unwrap_or(0)
-        .max(0) as usize;
+        .get_count("totpoly")
+        .unwrap_or(0);
     let loop_count = view
-        .get_int_any("totloop")
-        .unwrap_or(0)
-        .max(0) as usize;
+        .get_count("totloop")
+        .unwrap_or(0);
 
-    let mut positions = Vec::with_capacity(vert_count);
+    let mut positions = Vec::new();
     for i in 0..vert_count {
         let mv = blend
             .block_view_at(mvert_bid, i)
@@ -832,22 +835,23 @@ fn try_extract_era1_legacy(
         positions.push([sanitize(co[0]), sanitize(co[1]), sanitize(co[2])]);
     }
 
-    let mut raw_loops = Vec::with_capacity(loop_count);
+    let mut raw_loops = Vec::new();
     if let Some(mloop_bid) = view.deref_block("mloop") {
         for i in 0..loop_count {
-            if let Some(ml) = blend
+            let Some(ml) = blend
                 .block_view_at(mloop_bid, i)
                 .or_else(|| blend.block_view_as(mloop_bid, "MLoop", i))
-            {
-                raw_loops.push(ml.get_int_any("v").unwrap_or(0).max(0) as u32);
-            }
+            else {
+                break;
+            };
+            raw_loops.push(ml.get_int_any("v").unwrap_or(0).max(0) as u32);
         }
     }
 
-    let mut face_offsets = Vec::with_capacity(poly_count + 1);
-    let mut corner_verts = Vec::with_capacity(loop_count);
-    let mut face_sharp = Vec::with_capacity(poly_count);
-    let mut face_material_indices = Vec::with_capacity(poly_count);
+    let mut face_offsets = Vec::new();
+    let mut corner_verts = Vec::new();
+    let mut face_sharp = Vec::new();
+    let mut face_material_indices = Vec::new();
     face_offsets.push(0);
 
     if let Some(mpoly_bid) = view.deref_block("mpoly") {
@@ -859,7 +863,7 @@ fn try_extract_era1_legacy(
                 break;
             };
             let loopstart = mp.get_int_any("loopstart").unwrap_or(0).max(0) as usize;
-            let totloop = mp.get_int_any("totloop").unwrap_or(0).max(0) as usize;
+            let totloop = mp.get_count("totloop").unwrap_or(0);
             let mat_nr = mp.get_int_any("mat_nr").unwrap_or(0).max(0) as u16;
             let flag = mp.get_int_any("flag").unwrap_or(0) as i32;
 

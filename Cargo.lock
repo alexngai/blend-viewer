@@ -32,6 +32,7 @@ dependencies = [
 name = "blend-eval"
 version = "0.1.0"
 dependencies = [
+ "blend-dna",
  "blend-scene",
  "serde",
  "serde_json",

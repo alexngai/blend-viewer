@@ -11,7 +11,7 @@ import type {
 import type { LoadedBlendSession } from "../wasm-bridge.js";
 import { type EvaluatedFrame, mat4Mul, SceneAnimator } from "./animation.js";
 import { parseGlb } from "./glb-loader.js";
-import { buildHdrHalfFloatMips, decodeRadianceHdr } from "./hdr-decoder.js";
+import { buildHdrHalfFloatMips, decodeRadianceHdr, type HalfFloatMipLevel } from "./hdr-decoder.js";
 import {
   mat3NormalFromMat4,
   mat4InvertRigidOrAffine,
@@ -211,11 +211,19 @@ export class WebGL2Renderer {
 
   private session: LoadedBlendSession | null = null;
   private glbImageBlobs: Blob[] | null = null;
-  private assetResolver: ((filepath: string) => Promise<Blob | ArrayBuffer | Uint8Array | string | null>) | null = null;
+  /** Resolver for unpacked image paths. Assign directly to skip the reload `setAssetResolver` does. */
+  assetResolver: ((filepath: string) => Promise<Blob | ArrayBuffer | Uint8Array | string | null>) | null = null;
   private textures = new Map<number, WebGLTexture>();
   private hdrTextureMaxMip = new Map<number, number>();
   private loadingTextures = new Set<number>();
   private texturesRequested = false;
+  /** Bumped by `clearGpuScene`: async texture loads from an older scene are dropped. */
+  private sceneGen = 0;
+  /** Bound for shader-graph textures that are missing or still loading (unbound samples black). */
+  private readonly whiteTex: WebGLTexture | null;
+  private contextLost = false;
+  /** Called after the browser restores a lost context; GPU state must be rebuilt from scratch. */
+  onContextRestored: (() => void) | null = null;
 
   private shading: ResolvedShadingMode = "clay";
   private activeSceneCamera: number | null = null;
@@ -319,6 +327,11 @@ export class WebGL2Renderer {
       "uCameraPos",
       "uGridFadeRadius",
     ]);
+
+    this.whiteTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.whiteTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
+    gl.bindTexture(gl.TEXTURE_2D, null);
 
     this.buildGrid(1.0, 20);
     this.bindInputEvents();
@@ -868,10 +881,9 @@ export class WebGL2Renderer {
     gl.deleteProgram(this.silhouetteProg.program);
     gl.deleteProgram(this.wireProg.program);
     gl.deleteProgram(this.gridProg.program);
-    for (const p of this.graphProgs.values()) {
-      if (p) gl.deleteProgram(p.program);
-    }
-    this.graphProgs.clear();
+    if (this.whiteTex) gl.deleteTexture(this.whiteTex);
+    // Free the context now rather than at GC: browsers cap live WebGL contexts (~16).
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
   }
 
   private initShadowMap(): void {
@@ -1065,12 +1077,19 @@ export class WebGL2Renderer {
     this.hdrTextureMaxMip.clear();
     this.loadingTextures.clear();
     this.texturesRequested = false;
+    this.sceneGen++;
+    // Generated shader-graph programs are per file; don't let them pile up across loads.
+    for (const p of this.graphProgs.values()) {
+      if (p) gl.deleteProgram(p.program);
+    }
+    this.graphProgs.clear();
   }
 
   /** Sets an optional external asset resolver hook for unpacked texture paths. */
   setAssetResolver(
     resolver: ((filepath: string) => Promise<Blob | ArrayBuffer | Uint8Array | string | null>) | null
   ): void {
+    if (resolver === this.assetResolver) return;
     this.assetResolver = resolver;
     if (resolver && this.session && this.shading === "material") {
       this.texturesRequested = false;
@@ -1078,7 +1097,11 @@ export class WebGL2Renderer {
     }
   }
 
-  /** Lazily decodes packed image slices (LDR via `createImageBitmap`, `.hdr` RGBE via clean-room half-float mip pyramid). */
+  /**
+   * Lazily decodes images: packed slices from the session or baked GLB, else unpacked paths via
+   * `assetResolver`. LDR goes through `createImageBitmap`; Radiance `.hdr` through the
+   * clean-room half-float mip pyramid.
+   */
   private ensureTexturesLoaded(): void {
     if (this.texturesRequested) return;
     this.texturesRequested = true;
@@ -1100,100 +1123,72 @@ export class WebGL2Renderer {
       }
     }
 
+    const gen = this.sceneGen;
     for (const id of needed) {
       if (this.textures.has(id) || this.loadingTextures.has(id)) continue;
 
       const meta = this.session?.manifest.packedImages[id];
-      if (meta && meta.mimeType === "image/vnd.radiance" && this.session) {
-        const raw = this.session.getPackedImageBytes(id);
-        if (raw && raw.length > 0) {
-          const decoded = decodeRadianceHdr(raw);
-          if (decoded) {
-            const mips = buildHdrHalfFloatMips(decoded);
-            const gl = this.gl;
-            const tex = gl.createTexture()!;
-            gl.bindTexture(gl.TEXTURE_2D, tex);
-            gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-            for (let lvl = 0; lvl < mips.length; lvl++) {
-              const m = mips[lvl];
-              gl.texImage2D(
-                gl.TEXTURE_2D,
-                lvl,
-                gl.RGBA16F,
-                m.width,
-                m.height,
-                0,
-                gl.RGBA,
-                gl.HALF_FLOAT,
-                m.data
-              );
-            }
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, mips.length - 1);
-            this.textures.set(id, tex);
-            this.hdrTextureMaxMip.set(id, Math.max(mips.length - 1, 1));
-            this.dirty = true;
-            continue;
-          }
-        }
-      }
-
-      const blob = this.session
+      const packed = this.session
         ? this.session.getPackedImageBlob(id)
         : this.glbImageBlobs?.[id] ?? null;
-
-      let blobPromise: Promise<Blob | null> | null = null;
-      if (blob && blob.size > 0) {
-        blobPromise = Promise.resolve(blob);
-      } else if (this.assetResolver && meta?.name) {
-        const resolver = this.assetResolver;
-        blobPromise = resolver(meta.name)
-          .then(async (res) => {
-            if (!res) return null;
-            if (res instanceof Blob) return res;
-            if (typeof res === "string") {
-              const r = await fetch(res);
-              return r.ok ? r.blob() : null;
-            }
-            const copy = new Uint8Array(res instanceof Uint8Array ? res : new Uint8Array(res));
-            return new Blob([copy]);
-          })
-          .catch(() => null);
+      let source: Promise<Blob | null> | null = null;
+      if (packed && packed.size > 0) {
+        source = Promise.resolve(packed);
+      } else if (this.assetResolver && meta?.filepath) {
+        source = resolveAsset(this.assetResolver, meta.filepath);
       }
-      if (!blobPromise) continue;
+      if (!source) continue;
 
+      const isHdr = meta?.mimeType === "image/vnd.radiance";
       this.loadingTextures.add(id);
-      blobPromise
-        .then((resolvedBlob) => (resolvedBlob ? createImageBitmap(resolvedBlob) : null))
-        .then((bitmap) => {
-          if (!bitmap) return;
-          if (this.disposed) {
-            bitmap.close();
+      source
+        .then((blob) => (blob ? decodeImage(blob, isHdr) : null))
+        .then((img) => {
+          if (!img) return;
+          if (this.disposed || gen !== this.sceneGen) {
+            // Finished after the scene changed: never upload into the new file's slot.
+            if (!Array.isArray(img)) img.close();
             return;
           }
-          const gl = this.gl;
-          const tex = gl.createTexture()!;
-          gl.bindTexture(gl.TEXTURE_2D, tex);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
-          gl.generateMipmap(gl.TEXTURE_2D);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
-          bitmap.close();
-          this.textures.set(id, tex);
-          this.dirty = true;
+          this.uploadTexture(id, img);
         })
         .catch(() => {
           // Gracefully ignore unsupported image formats
         })
         .finally(() => {
-          this.loadingTextures.delete(id);
+          if (gen === this.sceneGen) this.loadingTextures.delete(id);
         });
     }
+  }
+
+  private uploadTexture(id: number, img: ImageBitmap | HalfFloatMipLevel[]): void {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    if (!tex) {
+      if (!Array.isArray(img)) img.close();
+      return;
+    }
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (Array.isArray(img)) {
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      for (let lvl = 0; lvl < img.length; lvl++) {
+        const m = img[lvl];
+        gl.texImage2D(gl.TEXTURE_2D, lvl, gl.RGBA16F, m.width, m.height, 0, gl.RGBA, gl.HALF_FLOAT, m.data);
+      }
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, img.length - 1);
+      this.hdrTextureMaxMip.set(id, Math.max(img.length - 1, 1));
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+      img.close();
+    }
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    this.textures.set(id, tex);
+    this.dirty = true;
   }
 
   private buildGrid(step: number, halfCount: number): void {
@@ -1823,7 +1818,7 @@ export class WebGL2Renderer {
           const tex = this.textures.get(tid);
           const unit = 8 + gi;
           gl.activeTexture(gl.TEXTURE0 + unit);
-          gl.bindTexture(gl.TEXTURE_2D, tex ?? null);
+          gl.bindTexture(gl.TEXTURE_2D, tex ?? this.whiteTex);
           gl.uniform1i(prog.uniforms[`uGTex${gi}`], unit);
         }
       }
@@ -1898,33 +1893,51 @@ export class WebGL2Renderer {
   private startLoop(): void {
     const tick = (now: number) => {
       if (this.disposed) return;
-      if (this.isPlaying && this.animator && this.animator.hasAnimation) {
-        const dt = Math.min((now - (this.lastTickMs || now)) * 0.001, 0.1);
-        this.lastTickMs = now;
-        const span = Math.max(1, this.animator.frameEnd - this.animator.frameStart);
-        let next = this.currentFrame + dt * this.animator.fps;
-        if (next > this.animator.frameEnd) {
-          next = this.animator.frameStart + ((next - this.animator.frameStart) % span);
-        }
-        this.currentFrame = next;
-        this.applyAnimationFrame(next);
-        this.onFrameChange?.(next);
-        this.dirty = true;
-      } else {
-        this.lastTickMs = now;
-      }
-      if (this.dirty) {
-        this.dirty = false;
-        this.render();
-      }
+      // Schedule first: an exception below must not stop the viewer for good.
       this.rafId = requestAnimationFrame(tick);
+      if (this.contextLost) return;
+      try {
+        this.frame(now);
+      } catch (err) {
+        this.isPlaying = false; // don't rethrow the same animation error 60x per second
+        console.error("blend-viewer: frame failed", err);
+      }
     };
     this.rafId = requestAnimationFrame(tick);
+  }
+
+  private frame(now: number): void {
+    if (this.isPlaying && this.animator && this.animator.hasAnimation) {
+      const dt = Math.min((now - (this.lastTickMs || now)) * 0.001, 0.1);
+      this.lastTickMs = now;
+      const span = Math.max(1, this.animator.frameEnd - this.animator.frameStart);
+      let next = this.currentFrame + dt * this.animator.fps;
+      if (next > this.animator.frameEnd) {
+        next = this.animator.frameStart + ((next - this.animator.frameStart) % span);
+      }
+      this.currentFrame = next;
+      this.applyAnimationFrame(next);
+      this.onFrameChange?.(next);
+      this.dirty = true;
+    } else {
+      this.lastTickMs = now;
+    }
+    if (this.dirty) {
+      this.dirty = false;
+      this.render();
+    }
   }
 
   private bindInputEvents(): void {
     const c = this.canvas;
     c.addEventListener("contextmenu", (e) => e.preventDefault());
+    c.addEventListener("webglcontextlost", (e) => {
+      e.preventDefault(); // opt in to webglcontextrestored
+      this.contextLost = true;
+    });
+    c.addEventListener("webglcontextrestored", () => {
+      if (!this.disposed) this.onContextRestored?.();
+    });
 
     c.addEventListener("pointerdown", (e) => {
       c.setPointerCapture(e.pointerId);
@@ -2064,4 +2077,29 @@ function transformCenter(
     center: [cx, cy, cz],
     radius: Math.max(Math.hypot(dx, dy, dz) * 0.5, 0.25),
   };
+}
+
+/** Runs a user `assetResolver` and normalizes its result to a Blob (`null` on any failure). */
+async function resolveAsset(
+  resolver: (filepath: string) => Promise<Blob | ArrayBuffer | Uint8Array | string | null>,
+  filepath: string
+): Promise<Blob | null> {
+  try {
+    const res = await resolver(filepath);
+    if (!res) return null;
+    if (res instanceof Blob) return res;
+    if (typeof res === "string") {
+      const r = await fetch(res);
+      return r.ok ? r.blob() : null;
+    }
+    return new Blob([new Uint8Array(res instanceof Uint8Array ? res : new Uint8Array(res))]);
+  } catch {
+    return null;
+  }
+}
+
+async function decodeImage(blob: Blob, isHdr: boolean): Promise<ImageBitmap | HalfFloatMipLevel[] | null> {
+  if (!isHdr) return createImageBitmap(blob);
+  const hdr = decodeRadianceHdr(new Uint8Array(await blob.arrayBuffer()));
+  return hdr ? buildHdrHalfFloatMips(hdr) : null;
 }

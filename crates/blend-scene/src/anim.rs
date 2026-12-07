@@ -8,7 +8,7 @@ use blend_dna::{BlendFile, BlockId, StructView};
 use crate::ir::{
     ActionData, ArmatureData, BoneData, ChannelProperty, ChannelTarget, ConstraintData,
     ConstraintKind, DriverData, DriverVarData, FCurveCycles, FCurveData, Keyframe, NlaStripData,
-    PoseChannelData, Timeline, TransformChannels, UnsupportedAnimation,
+    PoseChannelData, Timeline, TransformChannels,
 };
 
 // `Bone.flag`: `BONE_NO_DEFORM = 1 << 12`
@@ -38,7 +38,7 @@ fn finite4(v: [f32; 4], d: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-fn read_mat4_or_identity(view: &StructView<'_>, field: &str) -> [f32; 16] {
+pub(crate) fn read_mat4_or_identity(view: &StructView<'_>, field: &str) -> [f32; 16] {
     let Some(m) = view.get_f32_array::<16>(field) else {
         return IDENTITY_MAT4;
     };
@@ -99,6 +99,78 @@ pub fn extract_object_transform(view: &StructView<'_>) -> TransformChannels {
 /// Reads `Object.parentinv` (defaulting to identity if absent or all-zero).
 pub fn extract_parent_inverse(view: &StructView<'_>) -> [f32; 16] {
     read_mat4_or_identity(view, "parentinv")
+}
+
+/// Composes an object's local matrix (column-major) from its transform channels, matching
+/// Blender's `BKE_object_to_mat4` and the viewer's `composeBlenderMatrix`.
+pub(crate) fn compose_local_matrix(t: &TransformChannels) -> [f32; 16] {
+    let euler = |e: [f32; 3], mode: i16| -> [f32; 9] {
+        let (sx, cx) = e[0].sin_cos();
+        let (sy, cy) = e[1].sin_cos();
+        let (sz, cz) = e[2].sin_cos();
+        let rx = [1.0, 0.0, 0.0, 0.0, cx, sx, 0.0, -sx, cx];
+        let ry = [cy, 0.0, -sy, 0.0, 1.0, 0.0, sy, 0.0, cy];
+        let rz = [cz, sz, 0.0, -sz, cz, 0.0, 0.0, 0.0, 1.0];
+        let (a, b, c) = match mode {
+            2 => (ry, rz, rx),
+            3 => (rz, rx, ry),
+            4 => (rx, rz, ry),
+            5 => (ry, rx, rz),
+            6 => (rx, ry, rz),
+            _ => (rz, ry, rx),
+        };
+        mul3(&mul3(&a, &b), &c)
+    };
+    let quat = |q: [f32; 4]| -> [f32; 9] {
+        let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+        if len < 1e-8 {
+            return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        }
+        let (w, x, y, z) = (q[0] / len, q[1] / len, q[2] / len, q[3] / len);
+        [
+            1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y),
+            2.0 * (x * y - w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + w * x),
+            2.0 * (x * z + w * y), 2.0 * (y * z - w * x), 1.0 - 2.0 * (x * x + y * y),
+        ]
+    };
+    let mut rot = match t.rotation_mode {
+        0 => quat(t.rotation_quaternion),
+        -1 => {
+            let [angle, ax, ay, az] = t.rotation_axis_angle;
+            let len = (ax * ax + ay * ay + az * az).sqrt();
+            if len < 1e-6 {
+                quat([1.0, 0.0, 0.0, 0.0])
+            } else {
+                let (s, c) = (angle * 0.5).sin_cos();
+                quat([c, ax / len * s, ay / len * s, az / len * s])
+            }
+        }
+        mode => euler(t.rotation_euler, mode),
+    };
+    // ponytail: delta rotation is applied as XYZ Euler for every mode (Blender uses a delta quat/axis
+    // for quaternion/axis-angle objects); matches the JS animator.
+    if t.delta_rotation_euler != [0.0; 3] {
+        rot = mul3(&euler(t.delta_rotation_euler, 1), &rot);
+    }
+    let mut m = IDENTITY_MAT4;
+    for col in 0..3 {
+        let s = t.scale[col] * t.delta_scale[col];
+        for row in 0..3 {
+            m[col * 4 + row] = rot[col * 3 + row] * s;
+        }
+        m[12 + col] = t.location[col] + t.delta_location[col];
+    }
+    m
+}
+
+fn mul3(a: &[f32; 9], b: &[f32; 9]) -> [f32; 9] {
+    let mut out = [0.0f32; 9];
+    for col in 0..3 {
+        for row in 0..3 {
+            out[col * 3 + row] = (0..3).map(|k| a[k * 3 + row] * b[col * 3 + k]).sum();
+        }
+    }
+    out
 }
 
 /// Extracts a `bArmature` datablock into a parent-before-child [`ArmatureData`].
@@ -226,35 +298,45 @@ pub fn extract_timeline(scene_view: &StructView<'_>) -> Option<Timeline> {
     })
 }
 
-/// Extracts an ID datablock's active `AnimData.action` (or NLA strip actions), supporting
-/// classic `bAction.curves` as well as Blender 4.4+ layered Actions / ActionSlots.
+/// Actions extracted so far (or found empty), keyed by `(bAction, slot_handle)`. Objects,
+/// shape keys and NLA strips share actions; checking before extracting also keeps a hostile
+/// file that aliases one large action from many places from multiplying the work.
+#[derive(Default)]
+pub struct ActionCache {
+    pub actions: Vec<ActionData>,
+    index: HashMap<(BlockId, i32), Option<usize>>,
+}
+
+impl ActionCache {
+    pub fn get_or_extract(&mut self, blend: &BlendFile<'_>, act_bid: BlockId, slot: i32) -> Option<usize> {
+        if let Some(&hit) = self.index.get(&(act_bid, slot)) {
+            return hit;
+        }
+        let mut fcurves = Vec::new();
+        let mut name = "Action".to_string();
+        if let Some(act_view) = blend.block_view(act_bid) {
+            name = act_view.id_name().unwrap_or(name);
+            collect_action_fcurves(blend, &act_view, slot, &mut fcurves);
+        }
+        let idx = (!fcurves.is_empty()).then(|| {
+            self.actions.push(ActionData { name, fcurves });
+            self.actions.len() - 1
+        });
+        self.index.insert((act_bid, slot), idx);
+        idx
+    }
+}
+
+/// Resolves an ID datablock's active `AnimData.action` (classic `bAction.curves` or Blender
+/// 4.4+ layered Actions / ActionSlots) to an index in `cache.actions`.
 pub fn extract_object_action(
     blend: &BlendFile<'_>,
     id_view: &StructView<'_>,
-    owner_name: &str,
-    unsupported: &mut Vec<UnsupportedAnimation>,
-) -> Option<(BlockId, i32, ActionData)> {
+    cache: &mut ActionCache,
+) -> Option<usize> {
     let adt = id_view.deref_struct("adt")?;
-    let _ = (owner_name, unsupported);
-
-    let mut fcurves = Vec::new();
-    let mut primary_bid = None;
     let slot_handle = adt.get_int_any("slot_handle").unwrap_or(0) as i32;
-    let mut action_name = "Action".to_string();
-
-    if let Some(act_bid) = adt.deref_block("action") {
-        primary_bid = Some(act_bid);
-        if let Some(act_view) = blend.block_view(act_bid) {
-            action_name = act_view.id_name().unwrap_or_else(|| "Action".to_string());
-            collect_action_fcurves(blend, &act_view, slot_handle, &mut fcurves);
-        }
-    }
-
-    if fcurves.is_empty() {
-        return None;
-    }
-
-    Some((primary_bid?, slot_handle, ActionData { name: action_name, fcurves }))
+    cache.get_or_extract(blend, adt.deref_block("action")?, slot_handle)
 }
 
 fn collect_action_fcurves(
@@ -284,12 +366,14 @@ fn extract_layered_action_fcurves(
     let Some(layers_bid) = act_view.deref_block("layer_array") else {
         return;
     };
+    // Each block once: aliased pointer arrays would otherwise multiply the nested loops.
+    let mut seen = HashSet::new();
     let layer_ptrs = blend.block_ptrs(layers_bid);
     for &lptr in layer_ptrs.iter().take(layer_num) {
         if lptr == 0 {
             continue;
         }
-        let Some(lbid) = blend.resolve_ptr(act_view.owner_id(), lptr) else {
+        let Some(lbid) = blend.resolve_ptr(act_view.owner_id(), lptr).filter(|b| seen.insert(*b)) else {
             continue;
         };
         let Some(lview) = blend
@@ -306,7 +390,7 @@ fn extract_layered_action_fcurves(
             if sptr == 0 {
                 continue;
             }
-            let Some(sbid) = blend.resolve_ptr(act_view.owner_id(), sptr) else {
+            let Some(sbid) = blend.resolve_ptr(act_view.owner_id(), sptr).filter(|b| seen.insert(*b)) else {
                 continue;
             };
             let Some(sview) = blend
@@ -327,7 +411,7 @@ fn extract_layered_action_fcurves(
                 if cptr == 0 {
                     continue;
                 }
-                let Some(cbid) = blend.resolve_ptr(act_view.owner_id(), cptr) else {
+                let Some(cbid) = blend.resolve_ptr(act_view.owner_id(), cptr).filter(|b| seen.insert(*b)) else {
                     continue;
                 };
                 let Some(cbview) = blend
@@ -348,7 +432,7 @@ fn extract_layered_action_fcurves(
                     if fptr == 0 {
                         continue;
                     }
-                    let Some(fbid) = blend.resolve_ptr(act_view.owner_id(), fptr) else {
+                    let Some(fbid) = blend.resolve_ptr(act_view.owner_id(), fptr).filter(|b| seen.insert(*b)) else {
                         continue;
                     };
                     if let Some(fview) = blend
@@ -886,48 +970,38 @@ pub fn attach_pose_constraints(
 }
 
 /// Extracts all unmuted multi-track NLA strips from `Object.adt.nla_tracks`,
-/// registering each strip's `bAction` via `register_action`.
+/// resolving each strip's `bAction` through the shared `ActionCache`.
 pub fn extract_object_nla_strips(
     blend: &BlendFile<'_>,
     ob_view: &StructView<'_>,
-    register_action: &mut dyn FnMut(BlockId, i32, ActionData) -> usize,
+    cache: &mut ActionCache,
 ) -> Vec<NlaStripData> {
     let Some(adt) = ob_view.deref_struct("adt") else {
         return Vec::new();
     };
     let mut out = Vec::new();
+    let mut seen_strips = HashSet::new(); // tracks may alias one strip chain
     for (_tbid, track) in adt.iter_listbase("nla_tracks") {
         let tflag = track.get_int_any("flag").unwrap_or(0);
         // NLATRACK_MUTED = 1 << 2
         if (tflag & 4) != 0 {
             continue;
         }
-        for (_sbid, strip) in track.iter_listbase("strips") {
+        for (sbid, strip) in track.iter_listbase("strips") {
+            if !seen_strips.insert(sbid) {
+                continue;
+            }
             let sflag = strip.get_int_any("flag").unwrap_or(0);
             // NLASTRIP_FLAG_MUTED = 1 << 12
             if (sflag & (1 << 12)) != 0 {
                 continue;
             }
-            let Some(act_bid) = strip.deref_block("act") else {
+            let Some(action_index) = strip
+                .deref_block("act")
+                .and_then(|act_bid| cache.get_or_extract(blend, act_bid, 0))
+            else {
                 continue;
             };
-            let Some(act_view) = blend.block_view(act_bid) else {
-                continue;
-            };
-            let mut fcurves = Vec::new();
-            collect_action_fcurves(blend, &act_view, 0, &mut fcurves);
-            if fcurves.is_empty() {
-                continue;
-            }
-            let act_name = act_view.id_name().unwrap_or_else(|| "NlaAction".to_string());
-            let action_index = register_action(
-                act_bid,
-                0,
-                ActionData {
-                    name: act_name,
-                    fcurves,
-                },
-            );
             let start = finite(strip.get_f32("start").unwrap_or(1.0), 1.0);
             let end = finite(strip.get_f32("end").unwrap_or(start + 1.0), start + 1.0);
             let action_start = finite(strip.get_f32("actstart").unwrap_or(1.0), 1.0);

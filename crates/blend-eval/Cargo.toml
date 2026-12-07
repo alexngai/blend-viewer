@@ -13,3 +13,6 @@ glb = ["dep:serde_json"]
 blend-scene.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+blend-dna.workspace = true
